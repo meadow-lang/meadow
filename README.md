@@ -77,6 +77,15 @@ meadowup show        # what is installed, and where
 meadowup uninstall   # remove it and undo the PATH entry
 ```
 
+`meadowup` installs [Idyll](https://github.com/meadow-lang/idyll) too, a
+language built on Meadow: `meadowup install idyll`. Idyll's archive says
+which `meadow` it needs, and if none installed will do, `meadowup` installs
+one beside your default meadow and points Idyll at it, in `idyll.meadow`
+beside `idyll`, rather than change which meadow is on your `PATH`. Idyll is
+built for x86-64 Linux, x86-64 Windows and ARM macOS, with builds for Intel
+macOS and ARM Linux that are experimental; there are none for ARM Windows or
+Android.
+
 <details>
 <summary>Options</summary>
 
@@ -97,12 +106,34 @@ curl -fsSL https://raw.githubusercontent.com/meadow-lang/meadow/master/scripts/m
 meadowup install 0.2.0                    # a particular release
 meadowup install nightly                  # master's latest build, and follow it
 meadowup default stable                   # follow the releases again
-meadowup update                           # bring the toolchain forward
+meadowup update                           # bring every toolchain forward
 meadowup update --force                   # install again even if current
 meadowup install --no-modify-path         # leave profiles and PATH alone
+meadowup install idyll                    # Idyll, and a meadow it can run
+meadowup install idyll nightly            # Idyll's nightly build
+meadowup list                             # every toolchain installed
+meadowup default meadow stable-0.4.0      # the meadow on the PATH
+meadowup remove meadow nightly-2026-11-28-84c9bd8
+meadowup update idyll                     # just Idyll
 meadowup show                             # what is installed, and where
 meadowup uninstall
 ```
+
+**Toolchains side by side.** Each toolchain installed is kept in
+`~/.meadow/toolchains/<language>/<name>`, and the default one of each
+language is copied into `~/.meadow/bin`. A name says what the toolchain was
+built from: `stable-0.4.0` for a release, and for a nightly, whose tag moves
+to a new build each day, the release's day and commit,
+`nightly-2026-11-28-84c9bd8` — so an older nightly is kept only if it is
+installed here, since GitHub keeps only the newest. `local` is what
+`--from` installed. `install` keeps the default it replaces, to go back to
+with `meadowup default`; `update` replaces it. `default stable` or
+`default nightly` follows that channel and makes the newest of it that is
+installed the default. The default is a copy rather than a link because
+MeadowBoot finds its library beside its own executable, and on macOS a link
+reports its own path. An install from before toolchains side by side is the
+default meadow as it stands, and is copied under `toolchains/` the first
+time `install` or `default` puts another meadow in its place in `bin`.
 
 **Building from source.** `scripts/install.sh` builds `meadow` (the compiler,
 build system and language server) and `meadowup` from the checkout it is in.

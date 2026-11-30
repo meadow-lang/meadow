@@ -41,7 +41,8 @@ On Windows, download `meadowup-x86_64.exe` from the
 
 Either way, `meadowup` installs itself and `meadow` into `~/.meadow/bin`, and
 `meadowup update` keeps them current. To build from a checkout instead, run
-`scripts/install.sh` in it.
+`scripts/install.sh` in it. `meadowup install idyll` installs Idyll, a
+language built on Meadow, the same way.
 
 ### Your first program
 

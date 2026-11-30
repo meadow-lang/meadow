@@ -1,33 +1,39 @@
-//! `meadowup` — installs and updates the Meadow toolchain.
+//! `meadowup` — installs and updates Meadow, and the languages built on it.
 //!
 //! The division is rustup's, and for rustup's reasons:
 //!
-//! * **`meadowup`** looks after the *toolchain* — which version of Meadow is on
-//!   this machine, and where. It is a program of its own with no Meadow crates
-//!   behind it, because it has to work before Meadow is installed at all.
+//! * **`meadowup`** looks after the *toolchains* — which versions of Meadow,
+//!   and of Idyll, are on this machine, and where. It is a program of its
+//!   own with no Meadow crates behind it, because it has to work before
+//!   Meadow is installed at all.
 //! * **`meadow`** is the build system, the way `cargo` is. It builds packages
 //!   and knows nothing about installing itself.
 //!
 //! ```text
-//! meadowup install            put the latest Meadow on this machine
-//! meadowup install 0.2.0      that release, or `stable`, or `nightly`
-//! meadowup update             bring it, and meadowup itself, up to date
-//! meadowup default nightly    follow the nightly builds from now on
-//! meadowup show               what is installed, and where
-//! meadowup which              the path to the meadow binary
-//! meadowup uninstall          remove it and undo the PATH entry
+//! meadowup install              put the latest Meadow on this machine
+//! meadowup install 0.2.0        that release, or `stable`, or `nightly`
+//! meadowup install idyll        Idyll, and a Meadow it can run if need be
+//! meadowup update               bring everything, and meadowup itself, up to date
+//! meadowup default nightly      follow the nightly builds from now on
+//! meadowup default idyll <tc>   make a toolchain the one on the PATH
+//! meadowup list                 every toolchain installed
+//! meadowup remove meadow <tc>   take one away
+//! meadowup show                 what is installed, and where
+//! meadowup which                the path to the meadow binary
+//! meadowup uninstall            remove it all and undo the PATH entry
 //! ```
 //!
-//! Everything lives under `$MEADOW_HOME` (`~/.meadow`), and `bin` inside it is
-//! what joins the `PATH`. A release of MeadowBoot is installed whole in
-//! `bin`, MeadowBoot as `meadow` and the Rust compiler as `meadow-rust` beside
-//! it: see `meadowup::toolchain` for the layout and why.
+//! A channel or a version with no language before it is Meadow's, as it was
+//! before there were others. Everything lives under `$MEADOW_HOME`
+//! (`~/.meadow`), and `bin` inside it is what joins the `PATH`, holding each
+//! language's default toolchain: see `meadowup::toolchains` for where the
+//! others are kept, and `meadowup::toolchain` for how Meadow's is laid out.
 
-use meadowup::toolchain::{self, Archive};
+use meadowup::lang::Lang;
+use meadowup::release::GitHub;
+use meadowup::toolchains::{self, Build, Manager, Note, Request, number};
 use meadowup::ui::{self, bold};
-use meadowup::{
-    Channel, NIGHTLY_TAG, Provenance, bin_dir, exe_name, home, path, release, up_name, version_of,
-};
+use meadowup::{Provenance, bin_dir, exe_name, home, path, up_name, version_of};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -56,13 +62,47 @@ fn main() -> ExitCode {
     code
 }
 
-struct Args {
-    /// A release tag, rather than the newest.
+/// What was asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Command {
+    /// `install [lang] [channel|version]`.
+    Install {
+        lang: Lang,
+        wanted: Option<String>,
+    },
+    /// `update [lang] [channel|version]`: with no language, every language
+    /// installed, Meadow first.
+    Update {
+        lang: Option<Lang>,
+        wanted: Option<String>,
+    },
+    /// `default [lang] [toolchain|channel]`: with nothing after, the channel
+    /// followed.
+    Default {
+        lang: Lang,
+        which: Option<String>,
+    },
+    List,
+    /// `remove [lang] <toolchain>`.
+    Remove {
+        lang: Lang,
+        name: String,
+    },
+    Show,
+    Which {
+        lang: Lang,
+    },
+    Uninstall,
+    Help,
+    Version,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Options {
+    /// A release tag, rather than the newest: `--version`.
     version: Option<String>,
-    /// What was written after the command with no `--` before it: a version
-    /// or a channel to install, or the channel `default` is given.
-    named: Option<String>,
-    /// Re-install even when this version is already here.
+    /// Re-install even when this version is already here; remove a meadow
+    /// even when an Idyll needs it.
     force: bool,
     /// Leave shell profiles and the registry alone.
     modify_path: bool,
@@ -73,295 +113,293 @@ struct Args {
 }
 
 fn run(argv: &[String]) -> Result<(), String> {
-    let (command, rest) = match argv.split_first() {
-        None => {
-            help();
-            return Ok(());
-        }
-        Some((c, rest)) => (c.as_str(), rest),
-    };
-    let args = parse(rest)?;
+    let (command, opts) = parse(argv)?;
     match command {
-        "install" => install(&args, false),
-        "update" => install(&args, true),
-        "default" => default(&args),
-        "show" => show(&args),
-        "which" => which(&args),
-        "uninstall" => uninstall(&args),
-        "help" | "--help" | "-h" => {
+        Command::Install { lang, wanted } => install(lang, wanted, false, &opts),
+        Command::Update { lang, wanted } => update(lang, wanted, &opts),
+        Command::Default { lang, which } => default(lang, which, &opts),
+        Command::List => list(&opts),
+        Command::Remove { lang, name } => remove(lang, &name, &opts),
+        Command::Show => show(&opts),
+        Command::Which { lang } => which(lang, &opts),
+        Command::Uninstall => uninstall(&opts),
+        Command::Help => {
             help();
             Ok(())
         }
-        "--version" | "-V" => {
+        Command::Version => {
             println!("meadowup {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        other => Err(format!(
-            "`{other}` is not a meadowup command. Try `meadowup help`."
-        )),
     }
 }
 
-fn parse(argv: &[String]) -> Result<Args, String> {
-    let mut args = Args {
+/// Read the command line: the command, then options and the words after it.
+fn parse(argv: &[String]) -> Result<(Command, Options), String> {
+    let mut opts = Options {
         version: None,
-        named: None,
         force: false,
         modify_path: true,
         home: home(),
         from: None,
     };
-    let mut it = argv.iter();
+    let Some((command, rest)) = argv.split_first() else {
+        return Ok((Command::Help, opts));
+    };
+    let mut words: Vec<String> = Vec::new();
+    let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--version" => {
-                args.version = Some(
+                opts.version = Some(
                     it.next()
                         .ok_or("`--version` needs a tag, e.g. `--version v0.2.0`")?
                         .clone(),
                 );
             }
-            "--force" => args.force = true,
-            "--no-modify-path" => args.modify_path = false,
+            "--force" => opts.force = true,
+            "--no-modify-path" => opts.modify_path = false,
             "--from" => {
-                args.from = Some(PathBuf::from(
+                opts.from = Some(PathBuf::from(
                     it.next()
                         .ok_or("`--from` needs a directory holding the binaries")?,
                 ));
             }
-            other if !other.starts_with('-') && args.named.is_none() => {
-                args.named = Some(other.to_string());
-            }
+            other if !other.starts_with('-') => words.push(other.to_string()),
             other => return Err(format!("`{other}` is not an option here")),
         }
     }
-    Ok(args)
+    // A language first, if one is named; then at most one word more.
+    let lang = words.first().and_then(|w| Lang::named(w));
+    let after: &[String] = if lang.is_some() { &words[1..] } else { &words };
+    let at_most = |n: usize| match after.get(n) {
+        Some(extra) => Err(format!("`{extra}` is not an option here")),
+        None => Ok(()),
+    };
+    let one = after.first().cloned();
+    let cmd = match command.as_str() {
+        "install" => {
+            at_most(1)?;
+            Command::Install {
+                lang: lang.unwrap_or(Lang::Meadow),
+                wanted: opts.version.clone().or(one),
+            }
+        }
+        "update" => {
+            at_most(1)?;
+            Command::Update {
+                lang,
+                wanted: opts.version.clone().or(one),
+            }
+        }
+        "default" => {
+            at_most(1)?;
+            Command::Default {
+                lang: lang.unwrap_or(Lang::Meadow),
+                which: one,
+            }
+        }
+        "remove" => {
+            at_most(1)?;
+            let lang = lang.unwrap_or(Lang::Meadow);
+            let name = one.ok_or_else(|| {
+                format!(
+                    "which {} toolchain? `meadowup list` says what is installed",
+                    lang.name()
+                )
+            })?;
+            Command::Remove { lang, name }
+        }
+        "which" => {
+            at_most(0)?;
+            Command::Which {
+                lang: lang.unwrap_or(Lang::Meadow),
+            }
+        }
+        "list" | "show" | "uninstall" => {
+            if let Some(extra) = words.first() {
+                return Err(format!("`{extra}` is not an option here"));
+            }
+            match command.as_str() {
+                "list" => Command::List,
+                "show" => Command::Show,
+                _ => Command::Uninstall,
+            }
+        }
+        "help" | "--help" | "-h" => Command::Help,
+        "--version" | "-V" => Command::Version,
+        other => {
+            return Err(format!(
+                "`{other}` is not a meadowup command. Try `meadowup help`."
+            ));
+        }
+    };
+    Ok((cmd, opts))
 }
 
-/// The version in what `meadow --version` says: `0.2.0` of
-/// `meadow 0.2.0`.
-fn number(said: &str) -> &str {
-    said.split_whitespace().nth(1).unwrap_or(said)
+/// Say a note as rustup would.
+fn say(note: Note) {
+    match note {
+        Note::Info(s) => ui::info(s),
+        Note::Warn(s) => ui::warn(s),
+    }
 }
 
-/// `meadowup default <channel>`: which releases `update` follows from now
-/// on. With no channel, the one it follows now.
-fn default(args: &Args) -> Result<(), String> {
-    let Some(name) = &args.named else {
-        println!("{}", meadowup::channel(&args.home).name());
+/// `meadowup update`: the language named, or every one installed, Meadow
+/// first -- which is installed if it is not, as `update` always has.
+fn update(lang: Option<Lang>, wanted: Option<String>, opts: &Options) -> Result<(), String> {
+    if let Some(lang) = lang {
+        return install(lang, wanted, true, opts);
+    }
+    install(Lang::Meadow, wanted.clone(), true, opts)?;
+    // A channel or version named is Meadow's, and `--from` holds one
+    // language's binaries.
+    // One that cannot be updated is said, and the others are updated still.
+    let mut failed = Vec::new();
+    if wanted.is_none() && opts.from.is_none() {
+        for lang in Lang::all().filter(|l| *l != Lang::Meadow) {
+            if toolchains::installed(&opts.home, lang).is_empty() {
+                continue;
+            }
+            if let Err(e) = install(lang, None, true, opts) {
+                ui::warn(format!("could not update {}: {e}", lang.name()));
+                failed.push(lang.name());
+            }
+        }
+    }
+    match failed.as_slice() {
+        [] => Ok(()),
+        names => Err(format!("could not update {}", names.join(", "))),
+    }
+}
+
+/// `meadowup default [lang] [toolchain|channel]`.
+fn default(lang: Lang, which: Option<String>, opts: &Options) -> Result<(), String> {
+    let Some(which) = which else {
+        println!("{}", toolchains::channel(&opts.home, lang).name());
         return Ok(());
     };
-    let channel = Channel::named(name)
-        .ok_or_else(|| format!("`{name}` is not a channel: there are `stable` and `nightly`"))?;
-    meadowup::set_channel(&args.home, channel)
-        .map_err(|e| format!("could not record the channel: {e}"))?;
-    ui::info(format!("following the {} channel", bold(channel.name())));
-    ui::info("`meadowup update` installs its newest build");
+    let target = meadowup::target_triple().unwrap_or("unknown");
+    let mut note = say;
+    let mut m = Manager::new(opts.home.clone(), target, &GitHub, &mut note);
+    m.set_default(lang, &which)?;
     Ok(())
 }
 
-/// Put the toolchain in place.
+/// Put a toolchain in place.
 ///
-/// `updating` only changes what is *said*: installing and updating do the same
-/// thing, which is to make the newest release the one that is here.
+/// `updating` changes what is *said*, and that the default it replaces is
+/// taken away rather than kept beside it.
 ///
 /// What it says follows rustup: what it is about to do, the download as a
 /// progress bar, each component as it goes in, and a line at the end saying
 /// what changed.
-fn install(args: &Args, updating: bool) -> Result<(), String> {
-    let bin = bin_dir(&args.home);
-    let meadow = bin.join(exe_name());
-    let before = version_of(&meadow);
-
-    // `--from` is a directory that already holds the binaries -- built from
-    // source, or an unpacked archive. Nothing is looked up and nothing is
-    // fetched, so this is the offline install too.
-    // A download is removed when `download` is dropped -- below, or on any
-    // early return that a failed install takes.
-    let (unpacked, download, provenance) = match &args.from {
-        Some(dir) => {
-            if !dir.is_dir() {
-                return Err(format!("{} is not a directory", dir.display()));
-            }
-            ui::info(format!("installing from {}", dir.display()));
-            (dir.clone(), None, Provenance::Local)
-        }
-        None => {
-            let target = meadowup::target_triple()?;
-            // A channel named here is the one followed from here on: there
-            // is one toolchain in a home, so installing nightly is switching
-            // to it.
-            let asked = args.version.as_deref().or(args.named.as_deref());
-            let channel = match asked.and_then(Channel::named) {
-                Some(c) => {
-                    meadowup::set_channel(&args.home, c)
-                        .map_err(|e| format!("could not record the channel: {e}"))?;
-                    c
-                }
-                None => meadowup::channel(&args.home),
-            };
-            let tag = match asked {
-                Some(t) if Channel::named(t).is_none() => meadowup::tag_for(t),
-                _ if channel == Channel::Nightly => NIGHTLY_TAG.to_string(),
-                _ => {
-                    ui::info("checking for the latest release");
-                    let tag = release::latest_tag()?;
-                    ui::info(format!("latest release is {}", bold(&tag)));
-                    tag
-                }
-            };
-            // A nightly is told from the last by the day and the commit in
-            // its release's name, which `meadow --version` says too.
-            let nightly = (tag == NIGHTLY_TAG).then(|| {
-                ui::info("checking for the latest nightly");
-                release::release_name(&tag)
-            });
-            let nightly = match nightly {
-                Some(Ok(name)) => {
-                    ui::info(format!("latest nightly is {}", bold(&name)));
-                    Some(name)
-                }
-                Some(Err(e)) => return Err(e),
-                None => None,
-            };
-            let wanted = match &nightly {
-                Some(name) => name.as_str(),
-                None => tag.trim_start_matches('v'),
-            };
-            let same = |have: &str| match &nightly {
-                Some(name) => name
-                    .split_whitespace()
-                    .last()
-                    .is_some_and(|commit| have.contains(commit)),
-                None => number(have) == wanted,
-            };
-            // Already this version: say so rather than downloading it again --
-            // unless an older meadowup installed it, which may have left the
-            // Rust compiler alone where the release's toolchain belongs.
-            if !args.force
-                && meadowup::recorded_whole(&args.home)
-                && let Some(have) = &before
-                && same(have)
-            {
-                println!();
-                println!("  {} unchanged - {have}", bold("meadow"));
-                // A build from source shares its version with the release it
-                // followed, so "unchanged" alone would hide which is here.
-                if meadowup::provenance(&args.home) == Some(Provenance::Local) {
-                    println!();
-                    ui::info(format!(
-                        "this is a local build, not the {tag} release; \
-                         `meadowup update --force` replaces it with the release"
-                    ));
-                }
-                println!();
-                return Ok(());
-            }
-            match &before {
-                Some(have) => ui::info(format!(
-                    "{} meadow {} -> {}",
-                    if updating { "updating" } else { "replacing" },
-                    number(have),
-                    bold(wanted)
-                )),
-                None => ui::info(format!("installing meadow {}", bold(wanted))),
-            }
-            ui::info(format!("downloading toolchain for {}", bold(target)));
-            let (dir, _) = release::fetch(&tag, target, "meadowup-install")?;
-            (dir.to_path_buf(), Some(dir), Provenance::Release(tag))
-        }
+fn install(
+    lang: Lang,
+    wanted: Option<String>,
+    updating: bool,
+    opts: &Options,
+) -> Result<(), String> {
+    let bin = bin_dir(&opts.home);
+    let exe = bin.join(lang.exe());
+    let before = version_of(&exe);
+    let first = !bin.join(exe_name()).exists();
+    // `--from` fetches nothing, so it needs no published build for here.
+    let target = match &opts.from {
+        Some(_) => meadowup::target_triple().unwrap_or("unknown"),
+        None => meadowup::target_triple()?,
     };
-
-    std::fs::create_dir_all(&bin).map_err(|e| format!("could not make {}: {e}", bin.display()))?;
-
-    // The toolchain: MeadowBoot as `meadow` and what it finds beside itself,
-    // or, from an older release or for a target MeadowBoot is not built for,
-    // the Rust `meadow` alone (`meadowup::toolchain`).
-    let Some(archive) = Archive::read(&unpacked) else {
-        return Err(format!(
-            "{} holds no {}, so there is nothing to install",
-            unpacked.display(),
-            exe_name()
-        ));
+    let req = Request {
+        lang,
+        wanted,
+        from: opts.from.clone(),
+        force: opts.force,
+        updating,
     };
-    for (component, len) in toolchain::install(&archive, &bin)? {
-        ui::info(format!(
-            "installed component '{}' ({})",
-            bold(component),
-            ui::size(len)
-        ));
+    let mut note = say;
+    let mut m = Manager::new(opts.home.clone(), target, &GitHub, &mut note);
+    let out = m.install(&req)?;
+    drop(m);
+
+    if !out.changed {
+        let have = before.clone().unwrap_or_else(|| out.build.describe());
+        println!();
+        println!("  {} unchanged - {have}", bold(lang.name()));
+        for n in &out.notes {
+            println!();
+            ui::info(n);
+        }
+        println!();
+        return Ok(());
     }
-    // meadowup too: a release carries it, and leaving it behind would strand
-    // the machine on a version that cannot update itself.
-    let put = |component: &str, file: &str, dest: &Path| -> Result<bool, String> {
-        let Some(found) = release::find(&unpacked, file) else {
-            return Ok(false);
-        };
-        let len = toolchain::place(&found, dest)?;
-        ui::info(format!(
-            "installed component '{}' ({})",
-            bold(component),
-            ui::size(len)
-        ));
-        Ok(true)
-    };
-    // meadowup itself. The release's copy is preferred over the running one --
-    // it is the one being installed, and on an update it is the newer. A
-    // release that predates meadowup carries none, and then the program that is
-    // running puts itself in place instead, which is what makes a downloaded
-    // meadowup all anyone needs to fetch.
-    if !put("meadowup", up_name(), &bin.join(up_name()))? {
+
+    // meadowup itself. The release's copy is preferred over the running one
+    // (see `Manager::install`). A release that predates meadowup carries
+    // none, and then the program that is running puts itself in place
+    // instead, which is what makes a downloaded meadowup all anyone needs to
+    // fetch.
+    if !out.meadowup {
         install_self(&bin)?;
     }
-    // Only what was downloaded is cleared away; a `--from` directory is the
-    // caller's, and removing it would take their build with it.
-    drop(download);
-    if let Err(e) = meadowup::record(&args.home, &provenance) {
-        ui::warn(format!("could not record what was installed: {e}"));
-    }
-
-    if args.modify_path {
+    if opts.modify_path {
         match path::add(&bin) {
             Ok(true) => ui::info(format!("added {} to your PATH", bin.display())),
             Ok(false) => {}
             Err(e) => ui::warn(format!("could not update PATH: {e}")),
         }
     }
+    for name in &out.removed {
+        ui::info(format!(
+            "removed {} {name}, which this replaces",
+            lang.name()
+        ));
+    }
 
     // What changed, in one line, as rustup ends.
-    let after = version_of(&meadow);
-    let from = match &provenance {
-        Provenance::Local => " (local build)",
-        Provenance::Release(_) => "",
+    let after = version_of(&exe);
+    let from = match out.build.record.as_ref().map(|r| &r.provenance) {
+        Some(Provenance::Local) => " (local build)",
+        _ => "",
     };
+    let lname = bold(lang.name());
     println!();
     match (&before, &after) {
         (Some(b), Some(a)) if b != a => {
-            println!(
-                "  {} updated - {a}{from} (from {})",
-                bold("meadow"),
-                number(b)
-            )
+            println!("  {lname} updated - {a}{from} (from {})", number(b))
         }
-        (Some(_), Some(a)) => println!("  {} reinstalled - {a}{from}", bold("meadow")),
-        (None, Some(a)) => println!("  {} installed - {a}{from}", bold("meadow")),
-        (_, None) => println!("  {} installed", bold("meadow")),
+        (Some(_), Some(a)) => println!("  {lname} reinstalled - {a}{from}"),
+        (None, Some(a)) => println!("  {lname} installed - {a}{from}"),
+        (_, None) => println!("  {lname} installed - {}", out.build.name),
+    }
+    for b in &out.also {
+        println!(
+            "  {} installed - {} ({})",
+            bold(b.lang.name()),
+            b.describe(),
+            if b.default {
+                "the default"
+            } else {
+                "beside the default, for this"
+            }
+        );
     }
     println!();
-    if before.is_none() {
+    if first && bin.join(exe_name()).exists() {
         println!("  meadow                   start the REPL");
         println!("  meadow run <path>        build and run a package");
         println!("  meadow add <url>         add a dependency");
         println!("  meadow test              run a package's @test functions");
         println!("  meadowup update          bring the toolchain up to date");
         println!();
-        if args.modify_path {
+    }
+    if before.is_none() {
+        if opts.modify_path {
             if cfg!(windows) {
-                println!("Open a new terminal, then run `meadow`.");
+                println!("Open a new terminal, then run `{}`.", lang.name());
             } else {
                 println!(
                     "Open a new shell, or run:  . \"{}\"",
-                    meadowup::env_file(&args.home).display()
+                    meadowup::env_file(&opts.home).display()
                 );
             }
         } else {
@@ -385,23 +423,78 @@ fn install_self(bin: &Path) -> Result<(), String> {
     if std::fs::canonicalize(&running).ok() == std::fs::canonicalize(&dest).ok() {
         return Ok(());
     }
-    toolchain::place(&running, &dest)?;
+    meadowup::toolchain::place(&running, &dest)?;
     ui::info(format!("installing component '{}'", bold("meadowup")));
     Ok(())
 }
 
-fn show(args: &Args) -> Result<(), String> {
-    let bin = bin_dir(&args.home);
-    println!("home       {}", args.home.display());
+/// A toolchain's line in `list` and `show`.
+fn line(b: &Build, home: &Path) -> String {
+    let mut said = vec![b.describe()];
+    if b.default {
+        said.push("default".to_string());
+    }
+    if b.legacy() {
+        said.push("in bin only".to_string());
+    }
+    let mut text = format!("  {:<40} {}", b.name, said.join(", "));
+    if let Some(dir) = &b.dir
+        && let Some(meadow) = toolchains::linked_meadow(dir, b.lang)
+    {
+        let bin_meadow = bin_dir(home).join(exe_name());
+        if std::path::absolute(&bin_meadow).ok() != Some(meadow.clone()) {
+            text.push_str(&format!("\n  {:<40} runs {}", "", meadow.display()));
+        }
+    }
+    text
+}
+
+/// `meadowup list`: every toolchain of every language.
+fn list(opts: &Options) -> Result<(), String> {
+    let mut any = false;
+    for lang in Lang::all() {
+        let builds = toolchains::installed(&opts.home, lang);
+        if builds.is_empty() {
+            continue;
+        }
+        any = true;
+        println!("{}", bold(lang.name()));
+        for b in &builds {
+            println!("{}", line(b, &opts.home));
+        }
+    }
+    if !any {
+        println!(
+            "nothing is installed in {}. Run `meadowup install`.",
+            opts.home.display()
+        );
+    }
+    Ok(())
+}
+
+/// `meadowup remove [lang] <toolchain>`.
+fn remove(lang: Lang, name: &str, opts: &Options) -> Result<(), String> {
+    let target = meadowup::target_triple().unwrap_or("unknown");
+    let mut note = say;
+    let mut m = Manager::new(opts.home.clone(), target, &GitHub, &mut note);
+    m.remove(lang, name, opts.force)
+}
+
+fn show(opts: &Options) -> Result<(), String> {
+    let bin = bin_dir(&opts.home);
+    println!("home       {}", opts.home.display());
     println!("binaries   {}", bin.display());
     println!(
         "target     {}",
         meadowup::target_triple().unwrap_or("unknown")
     );
-    println!("channel    {}", meadowup::channel(&args.home).name());
+    println!(
+        "channel    {}",
+        toolchains::channel(&opts.home, Lang::Meadow).name()
+    );
     println!(
         "source     {}",
-        match meadowup::provenance(&args.home) {
+        match meadowup::provenance(&opts.home) {
             Some(Provenance::Release(tag)) => format!("release {tag}"),
             Some(Provenance::Local) => "a local build".to_string(),
             None => "unknown".to_string(),
@@ -416,8 +509,26 @@ fn show(args: &Args) -> Result<(), String> {
             Some(v) if component == "meadow-rust" => println!("{v} (the Rust front end, {file})"),
             Some(v) => println!("{v}"),
             None if at.exists() => println!("{component} (would not say its version)"),
-            None if component == "meadow-rust" => {}
+            None if component == "meadow-rust" || component == "idyll" => {}
             None => println!("{component} (not installed)"),
+        }
+    }
+    let all = toolchains::list(&opts.home);
+    if !all.is_empty() {
+        println!();
+        println!("{}", bold("installed toolchains"));
+        println!("--------------------");
+        for lang in Lang::all() {
+            for b in all.iter().filter(|b| b.lang == lang) {
+                println!("{} {}", lang.name(), line(b, &opts.home).trim_start());
+            }
+            if lang != Lang::Meadow && all.iter().any(|b| b.lang == lang) {
+                println!(
+                    "{} follows {}",
+                    lang.name(),
+                    toolchains::channel(&opts.home, lang).name()
+                );
+            }
         }
     }
     Ok(())
@@ -425,51 +536,66 @@ fn show(args: &Args) -> Result<(), String> {
 
 /// What an install puts in `bin` that says its version: `meadow`; the Rust
 /// front end beside MeadowBoot, where a release of MeadowBoot was installed;
-/// and meadowup.
-fn components() -> [(&'static str, String); 3] {
-    [
+/// meadowup; and the other languages' executables.
+fn components() -> Vec<(&'static str, String)> {
+    let mut all = vec![
         ("meadow", exe_name().to_string()),
-        ("meadow-rust", toolchain::rust_name()),
+        ("meadow-rust", meadowup::toolchain::rust_name()),
         ("meadowup", up_name().to_string()),
-    ]
+    ];
+    for lang in Lang::all().filter(|l| *l != Lang::Meadow) {
+        all.push((lang.name(), lang.exe()));
+    }
+    all
 }
 
-fn which(args: &Args) -> Result<(), String> {
-    let at = bin_dir(&args.home).join(exe_name());
+fn which(lang: Lang, opts: &Options) -> Result<(), String> {
+    let at = bin_dir(&opts.home).join(lang.exe());
     if !at.exists() {
         return Err(format!(
-            "meadow is not installed at {}. Run `meadowup install`.",
-            at.display()
+            "{} is not installed at {}. Run `meadowup install{}`.",
+            lang.name(),
+            at.display(),
+            if lang == Lang::Meadow {
+                String::new()
+            } else {
+                format!(" {}", lang.name())
+            }
         ));
     }
     println!("{}", at.display());
     Ok(())
 }
 
-fn uninstall(args: &Args) -> Result<(), String> {
-    if !args.home.exists() {
+fn uninstall(opts: &Options) -> Result<(), String> {
+    if !opts.home.exists() {
         return Err(format!(
             "meadow is not installed at {}",
-            args.home.display()
+            opts.home.display()
         ));
     }
-    if args.modify_path {
-        match path::remove(&bin_dir(&args.home)) {
+    if opts.modify_path {
+        match path::remove(&bin_dir(&opts.home)) {
             Ok(true) => ui::info("removing the PATH entry"),
             Ok(false) => {}
             Err(e) => ui::warn(format!("could not update PATH: {e}")),
         }
     }
+    let langs: Vec<Lang> = Lang::all()
+        .filter(|l| *l == Lang::Meadow || !toolchains::installed(&opts.home, *l).is_empty())
+        .collect();
     for (component, file) in components() {
-        if bin_dir(&args.home).join(file).exists() {
+        if bin_dir(&opts.home).join(file).exists() {
             ui::info(format!("removing component '{}'", bold(component)));
         }
     }
-    std::fs::remove_dir_all(&args.home)
-        .map_err(|e| format!("could not remove {}: {e}", args.home.display()))?;
-    ui::info(format!("removing {}", args.home.display()));
+    std::fs::remove_dir_all(&opts.home)
+        .map_err(|e| format!("could not remove {}: {e}", opts.home.display()))?;
+    ui::info(format!("removing {}", opts.home.display()));
     println!();
-    println!("  {} uninstalled", bold("meadow"));
+    for lang in langs {
+        println!("  {} uninstalled", bold(lang.name()));
+    }
     println!();
     println!("Open a new shell for the PATH change to take.");
     Ok(())
@@ -477,26 +603,37 @@ fn uninstall(args: &Args) -> Result<(), String> {
 
 fn help() {
     println!(
-        "meadowup {} — installs and updates Meadow",
+        "meadowup {} — installs and updates Meadow, and Idyll",
         env!("CARGO_PKG_VERSION")
     );
     println!();
     println!("USAGE");
-    println!("  meadowup <command> [options]");
+    println!("  meadowup <command> [language] [options]");
     println!();
     println!("COMMANDS");
     println!("  install      put the latest Meadow on this machine, or the version");
-    println!("               or channel named: `install 0.2.0`, `install nightly`");
-    println!("  update       bring Meadow, and meadowup itself, up to date");
-    println!("  default      the channel `update` follows: `stable` or `nightly`");
+    println!("               or channel named: `install 0.2.0`, `install nightly`.");
+    println!("               `install idyll` installs Idyll, and a Meadow it can");
+    println!("               run if none installed will do");
+    println!("  update       bring every language installed, and meadowup itself,");
+    println!("               up to date; `update idyll` just that one");
+    println!("  default      the channel `update` follows, `stable` or `nightly`, or");
+    println!("               the toolchain on the PATH: `default idyll <toolchain>`");
+    println!("  list         every toolchain installed, and which is the default");
+    println!("  remove       take a toolchain away: `remove meadow <toolchain>`");
     println!("  show         what is installed, and where");
-    println!("  which        the path to the meadow binary");
-    println!("  uninstall    remove Meadow and undo the PATH entry");
+    println!("  which        the path to the meadow binary, or `which idyll`");
+    println!("  uninstall    remove everything and undo the PATH entry");
+    println!();
+    println!("LANGUAGES");
+    println!("  meadow       the default when none is named");
+    println!("  idyll        built on Meadow; not built for ARM Windows or Android");
     println!();
     println!("OPTIONS");
     println!("  --version <TAG>      a particular release, not the newest");
     println!("  --from <DIR>         take the binaries from here, fetching nothing");
-    println!("  --force              install again even if it is already here");
+    println!("  --force              install again even if it is already here, or");
+    println!("                       remove a meadow an installed Idyll needs");
     println!("  --no-modify-path     leave shell profiles and the registry alone");
     println!();
     println!("`meadow` itself is the build system: `meadow build`, `meadow run`,");
@@ -507,4 +644,159 @@ fn help() {
         "MEADOW_HOME overrides where everything goes (now: {}).",
         home().display()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd(args: &[&str]) -> Result<Command, String> {
+        let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        parse(&argv).map(|(c, _)| c)
+    }
+
+    fn install(lang: Lang, wanted: Option<&str>) -> Command {
+        Command::Install {
+            lang,
+            wanted: wanted.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_bare_channel_or_version_is_meadows_as_it_always_was() {
+        assert_eq!(cmd(&["install"]), Ok(install(Lang::Meadow, None)));
+        assert_eq!(
+            cmd(&["install", "nightly"]),
+            Ok(install(Lang::Meadow, Some("nightly")))
+        );
+        assert_eq!(
+            cmd(&["install", "0.2.0"]),
+            Ok(install(Lang::Meadow, Some("0.2.0")))
+        );
+        assert_eq!(
+            cmd(&["install", "--version", "v0.2.0"]),
+            Ok(install(Lang::Meadow, Some("v0.2.0")))
+        );
+        assert_eq!(
+            cmd(&["default", "nightly"]),
+            Ok(Command::Default {
+                lang: Lang::Meadow,
+                which: Some("nightly".into())
+            })
+        );
+        assert_eq!(
+            cmd(&["default"]),
+            Ok(Command::Default {
+                lang: Lang::Meadow,
+                which: None
+            })
+        );
+        assert_eq!(
+            cmd(&["update"]),
+            Ok(Command::Update {
+                lang: None,
+                wanted: None
+            })
+        );
+        assert_eq!(
+            cmd(&["update", "nightly"]),
+            Ok(Command::Update {
+                lang: None,
+                wanted: Some("nightly".into())
+            })
+        );
+        assert_eq!(cmd(&["which"]), Ok(Command::Which { lang: Lang::Meadow }));
+    }
+
+    #[test]
+    fn a_language_comes_first_and_the_rest_follows_it() {
+        assert_eq!(cmd(&["install", "idyll"]), Ok(install(Lang::Idyll, None)));
+        assert_eq!(
+            cmd(&["install", "idyll", "nightly"]),
+            Ok(install(Lang::Idyll, Some("nightly")))
+        );
+        assert_eq!(
+            cmd(&["install", "meadow", "0.4.0"]),
+            Ok(install(Lang::Meadow, Some("0.4.0")))
+        );
+        assert_eq!(
+            cmd(&["default", "idyll", "stable"]),
+            Ok(Command::Default {
+                lang: Lang::Idyll,
+                which: Some("stable".into())
+            })
+        );
+        assert_eq!(
+            cmd(&["default", "meadow", "nightly-2026-11-28-84c9bd8"]),
+            Ok(Command::Default {
+                lang: Lang::Meadow,
+                which: Some("nightly-2026-11-28-84c9bd8".into())
+            })
+        );
+        assert_eq!(
+            cmd(&["update", "idyll"]),
+            Ok(Command::Update {
+                lang: Some(Lang::Idyll),
+                wanted: None
+            })
+        );
+        assert_eq!(
+            cmd(&["remove", "idyll", "stable-0.1.0-alpha-2026-11-30-0adc4ed"]),
+            Ok(Command::Remove {
+                lang: Lang::Idyll,
+                name: "stable-0.1.0-alpha-2026-11-30-0adc4ed".into()
+            })
+        );
+        assert_eq!(
+            cmd(&["remove", "stable-0.4.0"]),
+            Ok(Command::Remove {
+                lang: Lang::Meadow,
+                name: "stable-0.4.0".into()
+            })
+        );
+        assert_eq!(
+            cmd(&["which", "idyll"]),
+            Ok(Command::Which { lang: Lang::Idyll })
+        );
+        assert_eq!(cmd(&["list"]), Ok(Command::List));
+    }
+
+    #[test]
+    fn options_are_read_wherever_they_are() {
+        let argv: Vec<String> = [
+            "install",
+            "--force",
+            "idyll",
+            "--no-modify-path",
+            "--from",
+            "x",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (c, o) = parse(&argv).unwrap();
+        assert_eq!(c, install(Lang::Idyll, None));
+        assert!(o.force && !o.modify_path);
+        assert_eq!(o.from, Some(PathBuf::from("x")));
+    }
+
+    #[test]
+    fn what_does_not_fit_is_refused() {
+        assert!(cmd(&["install", "idyll", "nightly", "extra"]).is_err());
+        assert!(cmd(&["install", "nightly", "extra"]).is_err());
+        assert!(
+            cmd(&["remove", "idyll"])
+                .unwrap_err()
+                .contains("which idyll toolchain")
+        );
+        assert!(cmd(&["list", "meadow"]).is_err());
+        assert!(cmd(&["install", "--bogus"]).is_err());
+        assert!(
+            cmd(&["frobnicate"])
+                .unwrap_err()
+                .contains("not a meadowup command")
+        );
+        assert_eq!(cmd(&[]), Ok(Command::Help));
+        assert_eq!(cmd(&["--version"]), Ok(Command::Version));
+    }
 }

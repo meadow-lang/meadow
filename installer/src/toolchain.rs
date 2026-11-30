@@ -30,6 +30,11 @@
 //! to join the `PATH` -- or be reached through a link, which macOS reports
 //! as the program's own path, and MeadowBoot would look beside the link for
 //! its library.
+//!
+//! That is the default toolchain. Others are kept beside it under
+//! `~/.meadow/toolchains/meadow/<name>`, each laid out as `bin` is, and the
+//! one made the default is copied into `bin` ([`Archive::Installed`]); see
+//! [`crate::toolchains`].
 
 use std::path::{Path, PathBuf};
 
@@ -80,6 +85,11 @@ pub enum Archive {
     Single(PathBuf),
     /// A MeadowBoot toolchain, whose files are in this directory.
     Toolchain(PathBuf),
+    /// A toolchain already installed in this directory, laid out as `bin`
+    /// is: MeadowBoot as `meadow`, the Rust compiler as `meadow-rust`. What
+    /// `~/.meadow/toolchains/meadow/<name>` holds, and what is copied from
+    /// there into `bin` when it becomes the default.
+    Installed(PathBuf),
 }
 
 impl Archive {
@@ -91,33 +101,28 @@ impl Archive {
         }
         crate::release::find(dir, &meadow_name()).map(Archive::Single)
     }
+
+    /// The toolchain installed in `dir`, if there is one.
+    pub fn installed(dir: &Path) -> Option<Archive> {
+        dir.join(meadow_name())
+            .is_file()
+            .then(|| Archive::Installed(dir.to_path_buf()))
+    }
 }
 
-/// One component as it was put in place: its name and its size.
-pub type Placed = (String, u64);
+/// Where each part of a toolchain is to be copied from.
+struct Parts {
+    /// What becomes `meadow`.
+    meadow: PathBuf,
+    /// What becomes `meadow-rust`, if anything does.
+    rust: Option<PathBuf>,
+    /// `meadow-host` and `lib/`, for a MeadowBoot toolchain.
+    host_lib: Option<(PathBuf, PathBuf)>,
+}
 
-/// Put what `archive` holds in `bin`: MeadowBoot as `meadow` and everything
-/// beside it, or the Rust `meadow` alone. Whatever a toolchain put there
-/// before and this one does not have is taken away, so that an archive of
-/// the Rust compiler alone leaves no MeadowBoot's library beside it. What
-/// was installed is answered, in order, for saying.
-pub fn install(archive: &Archive, bin: &Path) -> Result<Vec<Placed>, String> {
-    std::fs::create_dir_all(bin).map_err(|e| format!("could not make {}: {e}", bin.display()))?;
-    let mut placed = Vec::new();
-    match archive {
-        Archive::Single(meadow) => {
-            placed.push((
-                "meadow".to_string(),
-                place(meadow, &bin.join(meadow_name()))?,
-            ));
-            // A toolchain's, from an install before this one.
-            remove(&bin.join(rust_name()));
-            remove(&bin.join(host_name()));
-            remove_dir(&bin.join(LIB))?;
-        }
-        Archive::Toolchain(root) => {
-            let boot = root.join(boot_name());
-            let rust = root.join(meadow_name());
+impl Parts {
+    fn of(archive: &Archive) -> Result<Parts, String> {
+        let toolchain = |root: &Path, boot: PathBuf, rust: PathBuf| {
             let host = root.join(host_name());
             let lib = root.join(LIB);
             for (what, there) in [("MeadowBoot", &boot), ("meadow-host", &host)] {
@@ -131,24 +136,80 @@ pub fn install(archive: &Archive, bin: &Path) -> Result<Vec<Placed>, String> {
                     root.display()
                 ));
             }
+            Ok(Parts {
+                meadow: boot,
+                rust: rust.is_file().then_some(rust),
+                host_lib: Some((host, lib)),
+            })
+        };
+        match archive {
+            Archive::Single(meadow) => Ok(Parts {
+                meadow: meadow.clone(),
+                rust: None,
+                host_lib: None,
+            }),
+            Archive::Toolchain(root) => {
+                toolchain(root, root.join(boot_name()), root.join(meadow_name()))
+            }
+            // Installed, a toolchain is told from the Rust `meadow` alone by
+            // the back end beside it.
+            Archive::Installed(dir) if dir.join(host_name()).is_file() => {
+                toolchain(dir, dir.join(meadow_name()), dir.join(rust_name()))
+            }
+            Archive::Installed(dir) => Ok(Parts {
+                meadow: dir.join(meadow_name()),
+                rust: None,
+                host_lib: None,
+            }),
+        }
+    }
+}
+
+/// One component as it was put in place: its name and its size.
+pub type Placed = (String, u64);
+
+/// Put what `archive` holds in `bin`: MeadowBoot as `meadow` and everything
+/// beside it, or the Rust `meadow` alone. Whatever a toolchain put there
+/// before and this one does not have is taken away, so that an archive of
+/// the Rust compiler alone leaves no MeadowBoot's library beside it. What
+/// was installed is answered, in order, for saying.
+///
+/// `bin` is `~/.meadow/bin` or a directory under `~/.meadow/toolchains`:
+/// the layout is the same in both.
+pub fn install(archive: &Archive, bin: &Path) -> Result<Vec<Placed>, String> {
+    // Everything is checked before anything is touched.
+    let parts = Parts::of(archive)?;
+    std::fs::create_dir_all(bin).map_err(|e| format!("could not make {}: {e}", bin.display()))?;
+    let mut placed = Vec::new();
+    match &parts.host_lib {
+        None => {
+            placed.push((
+                "meadow".to_string(),
+                place(&parts.meadow, &bin.join(meadow_name()))?,
+            ));
+            // A toolchain's, from an install before this one.
+            remove(&bin.join(rust_name()));
+            remove(&bin.join(host_name()));
+            remove_dir(&bin.join(LIB))?;
+        }
+        Some((host, lib)) => {
             // The library first: a MeadowBoot put in place before it would
             // run, if it were run, with the last toolchain's library.
-            placed.push(("lib".to_string(), replace_dir(&lib, &bin.join(LIB))?));
+            placed.push(("lib".to_string(), replace_dir(lib, &bin.join(LIB))?));
             placed.push((
                 "meadow-host".to_string(),
-                place(&host, &bin.join(host_name()))?,
+                place(host, &bin.join(host_name()))?,
             ));
-            if rust.is_file() {
-                placed.push((
+            match &parts.rust {
+                Some(rust) => placed.push((
                     "meadow-rust".to_string(),
-                    place(&rust, &bin.join(rust_name()))?,
-                ));
-            } else {
-                remove(&bin.join(rust_name()));
+                    place(rust, &bin.join(rust_name()))?,
+                )),
+                None => remove(&bin.join(rust_name())),
             }
             placed.push((
                 "meadow".to_string(),
-                place(&boot, &bin.join(meadow_name()))?,
+                place(&parts.meadow, &bin.join(meadow_name()))?,
             ));
         }
     }
@@ -171,7 +232,7 @@ pub fn place(from: &Path, dest: &Path) -> Result<u64, String> {
 }
 
 /// Take `file` away, or move it aside where it is in use.
-fn remove(file: &Path) {
+pub fn remove(file: &Path) {
     if let Some(backup) = crate::displace(file) {
         let _ = std::fs::remove_file(backup);
     }
@@ -183,7 +244,7 @@ fn aside(dir: &Path) -> PathBuf {
 }
 
 /// Take the directory `dir` away: moved aside, then removed.
-fn remove_dir(dir: &Path) -> Result<(), String> {
+pub fn remove_dir(dir: &Path) -> Result<(), String> {
     let old = aside(dir);
     let _ = std::fs::remove_dir_all(&old);
     if dir.exists() {
@@ -206,7 +267,8 @@ fn replace_dir(from: &Path, dest: &Path) -> Result<u64, String> {
     copy_dir(from, dest)
 }
 
-fn copy_dir(from: &Path, dest: &Path) -> Result<u64, String> {
+/// Copy the directory `from` to `dest`, which is made if need be. Its size.
+pub fn copy_dir(from: &Path, dest: &Path) -> Result<u64, String> {
     std::fs::create_dir_all(dest).map_err(|e| format!("could not make {}: {e}", dest.display()))?;
     let entries =
         std::fs::read_dir(from).map_err(|e| format!("could not read {}: {e}", from.display()))?;
@@ -356,6 +418,30 @@ mod tests {
         for gone in [rust_name(), host_name().to_string(), LIB.to_string()] {
             assert!(!bin.join(&gone).exists(), "{gone} was left");
         }
+    }
+
+    #[test]
+    fn an_installed_toolchain_is_copied_into_bin_as_it_is() {
+        let dir = scratch_dir("meadowup-installed").unwrap();
+        let unpacked = toolchain(&dir.join("unpacked"), "a", &["Prelude.mw"]);
+        let kept = dir.join("toolchains/meadow/stable-a");
+        install(&Archive::read(&unpacked).unwrap(), &kept).unwrap();
+        let bin = dir.join("bin");
+        let placed = install(&Archive::installed(&kept).unwrap(), &bin).unwrap();
+        let names: Vec<&str> = placed.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["lib", "meadow-host", "meadow-rust", "meadow"]);
+        for file in [meadow_name(), rust_name(), host_name().to_string()] {
+            assert_eq!(read(&bin.join(&file)), read(&kept.join(&file)), "{file}");
+        }
+        assert_eq!(read(&bin.join("lib/Std/src/Prelude.mw")), "a");
+
+        // And the Rust `meadow` alone, installed, is that alone.
+        let single = dir.join("toolchains/meadow/stable-old");
+        write(&single.join(meadow_name()), "rust old");
+        install(&Archive::installed(&single).unwrap(), &bin).unwrap();
+        assert_eq!(read(&bin.join(meadow_name())), "rust old");
+        assert!(!bin.join(LIB).exists());
+        assert_eq!(Archive::installed(&dir.join("nowhere")), None);
     }
 
     #[test]
