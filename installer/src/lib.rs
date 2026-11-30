@@ -1,7 +1,11 @@
 //! The Meadow toolchain's installer, behind `meadowup`.
 //!
-//! Everything here is about *getting Meadow onto a machine*: where it goes,
-//! how a release is fetched, and how the `bin` directory joins the `PATH`.
+//! Everything here is about *getting Meadow onto a machine*, and the
+//! languages built on it (see [`lang`]): where they go, how a release is
+//! fetched, and how the `bin` directory joins the `PATH`. The operations on
+//! what is installed -- install, list, the default, remove, update -- are
+//! [`toolchains::Manager`]'s, for the command line and anything else that
+//! manages a home.
 //! Neither the compiler nor the build tool depends on any of it -- `meadowup`
 //! has to work before Meadow is installed at all, which is why it is a separate
 //! program with no Meadow crates behind it, and why it is the thing people
@@ -60,34 +64,91 @@ pub enum Provenance {
     Local,
 }
 
-fn provenance_file(home: &Path) -> PathBuf {
-    home.join("toolchain")
+/// The record of where the meadow in `bin` came from: `~/.meadow/toolchain`.
+/// Each toolchain under `~/.meadow/toolchains` has one of its own, of the
+/// same form, and this one is a copy of the default meadow's.
+pub fn provenance_file(home: &Path) -> PathBuf {
+    home.join(RECORD)
 }
+
+/// What a record file is called, in `home` and in each toolchain's
+/// directory.
+pub const RECORD: &str = "toolchain";
 
 /// What the last install into `home` said it was. `None` for an install that
 /// predates the record.
 pub fn provenance(home: &Path) -> Option<Provenance> {
-    let text = std::fs::read_to_string(provenance_file(home)).ok()?;
-    let line = text.lines().next()?.trim();
-    match line.split_once(' ') {
-        Some(("release", tag)) => Some(Provenance::Release(tag.trim().to_string())),
-        _ if line == "local" => Some(Provenance::Local),
-        _ => None,
-    }
+    read_record(&provenance_file(home)).map(|r| r.provenance)
 }
 
 /// Record what was just installed into `home`.
 pub fn record(home: &Path, what: &Provenance) -> std::io::Result<()> {
-    let line = match what {
-        Provenance::Release(tag) => format!("release {tag}"),
-        Provenance::Local => "local".to_string(),
-    };
-    std::fs::write(
-        provenance_file(home),
-        format!(
-            "{line}\n{WHOLE}\n# Written by meadowup: where the installed toolchain came from.\n"
-        ),
+    write_record(
+        &provenance_file(home),
+        &Record {
+            provenance: what.clone(),
+            name: None,
+            whole: true,
+        },
     )
+}
+
+/// A record file, read.
+///
+/// The first line is the provenance, and is all a meadowup older than
+/// toolchains side by side reads; the others are each a word and what
+/// follows it, and a line a reader does not know is skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    pub provenance: Provenance,
+    /// The release's name, where it says more than its tag: `nightly
+    /// 2026-11-28 84c9bd8`, the day and commit a moving tag pointed at.
+    pub name: Option<String>,
+    /// Whether all of a release's toolchain was installed (see
+    /// [`recorded_whole`]).
+    pub whole: bool,
+}
+
+/// Read the record file `file`.
+pub fn read_record(file: &Path) -> Option<Record> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let mut lines = text.lines().map(str::trim);
+    let first = lines.next()?;
+    let provenance = match first.split_once(' ') {
+        Some(("release", tag)) => Provenance::Release(tag.trim().to_string()),
+        _ if first == "local" => Provenance::Local,
+        _ => return None,
+    };
+    let mut record = Record {
+        provenance,
+        name: None,
+        whole: false,
+    };
+    for line in lines {
+        if line == WHOLE {
+            record.whole = true;
+        } else if let Some(name) = line.strip_prefix("name ") {
+            record.name = Some(name.trim().to_string()).filter(|n| !n.is_empty());
+        }
+    }
+    Some(record)
+}
+
+/// Write `record` to the file `file`.
+pub fn write_record(file: &Path, record: &Record) -> std::io::Result<()> {
+    let mut text = match &record.provenance {
+        Provenance::Release(tag) => format!("release {tag}\n"),
+        Provenance::Local => "local\n".to_string(),
+    };
+    if record.whole {
+        text.push_str(WHOLE);
+        text.push('\n');
+    }
+    if let Some(name) = &record.name {
+        text.push_str(&format!("name {name}\n"));
+    }
+    text.push_str("# Written by meadowup: where the installed toolchain came from.\n");
+    std::fs::write(file, text)
 }
 
 /// The line a record carries when the meadowup that wrote it installs all of
@@ -221,8 +282,13 @@ pub fn valid_tag(tag: &str) -> bool {
 
 /// A directory of this run's own, under the system's temporary one, removed
 /// when the [`Scratch`] is dropped.
+///
+/// Each call has a directory of its own, so that an install that fetches two
+/// releases -- an Idyll and the Meadow it needs -- keeps both.
 pub fn scratch_dir(prefix: &str) -> Result<Scratch, String> {
-    let dir = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
     Ok(Scratch(dir))
@@ -287,8 +353,11 @@ pub fn version_of(exe: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub mod lang;
 pub mod release;
+pub mod requires;
 pub mod toolchain;
+pub mod toolchains;
 pub mod ui;
 
 /// True when this process owns its console, which on Windows means it was
@@ -634,6 +703,27 @@ mod provenance_tests {
 
         record(&home, &Provenance::Local).unwrap();
         assert_eq!(provenance(&home), Some(Provenance::Local));
+    }
+
+    #[test]
+    fn a_record_with_a_name_reads_back_and_reads_as_before_to_an_older_reader() {
+        let home = scratch_dir("meadowup-named").unwrap();
+        let file = provenance_file(&home);
+        let rec = Record {
+            provenance: Provenance::Release("nightly".into()),
+            name: Some("nightly 2026-11-28 84c9bd8".into()),
+            whole: true,
+        };
+        write_record(&file, &rec).unwrap();
+        assert_eq!(read_record(&file), Some(rec));
+        // What an older meadowup reads of it: the first line, and `whole`.
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text.lines().next(), Some("release nightly"));
+        assert!(recorded_whole(&home));
+        assert_eq!(
+            provenance(&home),
+            Some(Provenance::Release("nightly".into()))
+        );
     }
 
     #[test]

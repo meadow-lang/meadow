@@ -204,6 +204,34 @@ last release is under _Unreleased_.
 
 ### Added
 
+- `meadowup` installs Idyll as well as Meadow, and keeps more than one
+  toolchain of each side by side. `meadowup install idyll [stable|nightly]`
+  installs Idyll, a language built on Meadow, from `meadow-lang/idyll`'s
+  releases; `meadowup list` shows every toolchain installed,
+  `meadowup default <lang> <toolchain|channel>` makes one the default, and
+  `meadowup remove <lang> <toolchain>` takes one away. `meadowup update`
+  updates every language installed, or just the one named. A channel or
+  version with no language before it is Meadow's, so `install nightly`,
+  `install 0.2.0`, `default nightly` and `update` do what they did.
+  Toolchains are kept in `~/.meadow/toolchains/<lang>/<name>`, named for
+  what they were built from: `stable-0.4.0`, or for a build of a tag that
+  moves, the release's name, `nightly-2026-11-28-84c9bd8`. The default is
+  copied into `~/.meadow/bin`, never linked, so `bin` holds the default
+  meadow exactly as before and an existing install keeps working as it is:
+  it is the default meadow, and is copied under `toolchains/` only when
+  `install` or `default` puts another in its place. `install` keeps the
+  default it replaces; `update` replaces it, as it always has. A nightly,
+  and Idyll's stable tag, which moves too, is the same build as one
+  installed when its commit is. An Idyll's `requires` file says which
+  meadow it runs -- `meadow 0.5.0` for a stable release at least that, or
+  `meadow nightly 2026-11-27` for a nightly built that day or later -- and
+  when none installed will do, `meadowup` installs one: the newest of the
+  channel meadow follows if it will, else the newest nightly, beside the
+  default meadow rather than in its place unless there was none. Beside
+  each `idyll` is `idyll.meadow`, the path of the meadow it is to run.
+  Idyll is not built for ARM Windows or Android, and `meadowup` says so.
+  A downloaded archive with a link in it is refused, since what is
+  installed is copied by following paths.
 - MeadowBoot runs tests itself, the standard library's too: `meadowboot test
   --std` builds the library with `@cfg(test)` and runs its 385 tests, where
   it handed them to the Rust `meadow` before. `--test-threads`, `--no-capture`

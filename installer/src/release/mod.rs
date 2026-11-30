@@ -5,7 +5,7 @@
 //! only job is to install another one should not carry a TLS stack to do it.
 
 use super::ui::Progress;
-use super::{REPO, Scratch, archive_ext, scratch_dir, valid_tag};
+use super::{Scratch, scratch_dir, valid_tag};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -26,60 +26,129 @@ fn api(url: &str) -> Command {
     curl
 }
 
-/// The tag of the newest release.
-pub fn latest_tag() -> Result<String, String> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let out = api(&url)
-        .output()
-        .map_err(|e| format!("could not run curl: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "could not ask GitHub for the latest release: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let body = String::from_utf8_lossy(&out.stdout);
-    field(&body, "tag_name").ok_or_else(|| "GitHub named no release".to_string())
+/// A published release, as GitHub describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    /// Its tag: `v0.4.0`, `nightly`.
+    pub tag: String,
+    /// Its name: for a nightly, `nightly 2026-10-05 892808f` -- the day and
+    /// the commit it was built from, which is how one nightly is told from
+    /// the next. `None` where GitHub was not asked, or did not say.
+    pub name: Option<String>,
+    /// The files it has, by name. `None` where that is not known, which is
+    /// not the same as none.
+    pub assets: Option<Vec<String>>,
 }
 
-/// What the release published under `tag` is called: for the nightly one,
-/// `nightly 2026-10-05 892808f` -- the day and the commit it was built from,
-/// which is how one nightly is told from the next.
-pub fn release_name(tag: &str) -> Result<String, String> {
-    if !valid_tag(tag) {
-        return Err(format!("`{tag}` is not a release tag"));
+impl Release {
+    /// A release known only by its tag.
+    pub fn tagged(tag: &str) -> Release {
+        Release {
+            tag: tag.to_string(),
+            name: None,
+            assets: None,
+        }
     }
-    let url = format!("https://api.github.com/repos/{REPO}/releases/tags/{tag}");
-    let out = api(&url)
-        .output()
-        .map_err(|e| format!("could not run curl: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "could not ask GitHub for the {tag} release: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+
+    /// Whether it has the file `asset`; `true` where that is not known.
+    pub fn may_have(&self, asset: &str) -> bool {
+        self.assets
+            .as_ref()
+            .is_none_or(|all| all.iter().any(|a| a == asset))
     }
-    let body = String::from_utf8_lossy(&out.stdout);
-    field(&body, "name").ok_or_else(|| format!("GitHub named no {tag} release"))
+
+    /// Read out of GitHub's JSON for one release.
+    pub fn from_json(json: &str) -> Option<Release> {
+        let tag = field(json, "tag_name")?;
+        let assets = fields(json, "browser_download_url")
+            .into_iter()
+            .filter_map(|url| url.rsplit('/').next().map(str::to_string))
+            .collect();
+        Some(Release {
+            tag,
+            name: field(json, "name").filter(|n| !n.is_empty()),
+            assets: Some(assets),
+        })
+    }
 }
 
-/// Download and unpack the release `tag` for `target`, answering the directory
-/// it was unpacked into -- removed when it is dropped, so a failed download
-/// takes its partial archive with it -- and how many bytes were fetched.
+/// Where releases come from: GitHub, or in a test, a directory.
+pub trait Releases {
+    /// The release `tag` of `repo`, or with `None` its newest -- the newest
+    /// that is not a pre-release, which is what `/releases/latest` answers.
+    fn lookup(&self, repo: &str, tag: Option<&str>) -> Result<Release, String>;
+
+    /// Download and unpack `asset` of the release `tag` of `repo`,
+    /// answering the directory it was unpacked into, removed when it is
+    /// dropped.
+    fn fetch(&self, repo: &str, tag: &str, asset: &str) -> Result<Scratch, String>;
+}
+
+/// Releases on GitHub, through `curl` and `tar`.
+pub struct GitHub;
+
+impl Releases for GitHub {
+    fn lookup(&self, repo: &str, tag: Option<&str>) -> Result<Release, String> {
+        let url = match tag {
+            None => format!("https://api.github.com/repos/{repo}/releases/latest"),
+            Some(tag) => {
+                if !valid_tag(tag) {
+                    return Err(format!("`{tag}` is not a release tag"));
+                }
+                format!("https://api.github.com/repos/{repo}/releases/tags/{tag}")
+            }
+        };
+        let what = match tag {
+            None => "the latest release".to_string(),
+            Some(tag) => format!("the {tag} release"),
+        };
+        let out = api(&url)
+            .output()
+            .map_err(|e| format!("could not run curl: {e}"))?;
+        if !out.status.success() {
+            let said = String::from_utf8_lossy(&out.stderr);
+            // `curl -f` says the status, and a 404 is a release that is not
+            // there: none published yet, or a tag that names none.
+            if said.contains("error: 404") {
+                return Err(match tag {
+                    None => format!("{repo} has published no release yet"),
+                    Some(tag) => format!("{repo} has published no release tagged {tag}"),
+                });
+            }
+            return Err(format!(
+                "could not ask GitHub for {what} of {repo}: {}",
+                said.trim()
+            ));
+        }
+        let body = String::from_utf8_lossy(&out.stdout);
+        Release::from_json(&body).ok_or_else(|| format!("GitHub named no {what} of {repo}"))
+    }
+
+    fn fetch(&self, repo: &str, tag: &str, asset: &str) -> Result<Scratch, String> {
+        fetch(repo, tag, asset, "meadowup-install").map(|(dir, _)| dir)
+    }
+}
+
+/// Download and unpack `asset` of the release `repo` published as `tag`,
+/// answering the directory it was unpacked into -- removed when it is
+/// dropped, so a failed download takes its partial archive with it -- and
+/// how many bytes were fetched.
 ///
 /// The download is drawn as a progress bar. `curl` does the fetching and this
 /// watches the file grow -- which is all a bar needs, and keeps an HTTP library
 /// out of a program whose only job is installing another one.
-pub fn fetch(tag: &str, target: &str, into: &str) -> Result<(Scratch, u64), String> {
+pub fn fetch(repo: &str, tag: &str, asset: &str, into: &str) -> Result<(Scratch, u64), String> {
     if !valid_tag(tag) {
         return Err(format!("`{tag}` is not a release tag"));
     }
-    let ext = archive_ext();
-    // As `release.yml` names them: the tag is in the URL, not in the file.
-    let name = format!("meadow-{target}.{ext}");
-    let url = format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
+    if !valid_tag(asset) {
+        return Err(format!("`{asset}` is not a release file"));
+    }
+    // As the release workflows name them: the tag is in the URL, not in the
+    // file.
+    let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
     let dir = scratch_dir(into)?;
-    let archive = dir.join(&name);
+    let archive = dir.join(asset);
 
     let total = content_length(&url);
     let mut child = Command::new(curl())
@@ -113,8 +182,8 @@ pub fn fetch(tag: &str, target: &str, into: &str) -> Result<(Scratch, u64), Stri
             let _ = err.read_to_string(&mut said);
         }
         return Err(format!(
-            "no build of {tag} for {target}.\n\
-             Looked for {name}{}",
+            "no build of {tag} for this machine in {repo}.\n\
+             Looked for {asset}{}",
             match said.trim() {
                 "" => String::new(),
                 s => format!(" ({s})"),
@@ -124,6 +193,10 @@ pub fn fetch(tag: &str, target: &str, into: &str) -> Result<(Scratch, u64), Stri
     let fetched = grown();
     bar.finish(fetched);
     unpack(&archive, &dir)?;
+    // What is installed is looked for by name under `dir`; the archive
+    // itself is not part of what it holds.
+    let _ = std::fs::remove_file(&archive);
+    contained(&dir)?;
     Ok((dir, fetched))
 }
 
@@ -156,6 +229,11 @@ fn lengths(headers: &str) -> Option<u64> {
 }
 
 /// Unpack `archive` into `dir`.
+///
+/// `tar` itself keeps an archive's files inside `dir`: GNU tar and bsdtar
+/// both refuse a member named with `..` or an absolute path unless told
+/// otherwise, and nothing here tells them. [`contained`] then checks what
+/// they made.
 fn unpack(archive: &Path, dir: &Path) -> Result<(), String> {
     // `tar` reads zip files on Windows, where it is bsdtar.
     let out = Command::new("tar")
@@ -171,6 +249,34 @@ fn unpack(archive: &Path, dir: &Path) -> Result<(), String> {
             archive.display(),
             String::from_utf8_lossy(&out.stderr).trim()
         ));
+    }
+    Ok(())
+}
+
+/// Refuse what was unpacked into `dir` if any of it is a link.
+///
+/// An archive is a download, and what is installed from it is copied by
+/// following paths: a link in one could point anywhere on the machine, and
+/// the copy would take what it points to. No release has one, so any link
+/// is refused rather than followed or judged.
+pub fn contained(dir: &Path) -> Result<(), String> {
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("could not read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("could not read {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "the archive holds a link, {}, which is not installed: \
+                 a release has none",
+                path.display()
+            ));
+        }
+        if meta.is_dir() {
+            contained(&path)?;
+        }
     }
     Ok(())
 }
@@ -199,6 +305,21 @@ pub fn find(dir: &Path, name: &str) -> Option<PathBuf> {
 /// `curl` on this system.
 fn curl() -> &'static str {
     if cfg!(windows) { "curl.exe" } else { "curl" }
+}
+
+/// Every string value of the field `name`, in order: the assets' URLs, which
+/// are each in an object of their own in a release's list of them.
+fn fields(json: &str, name: &str) -> Vec<String> {
+    let key = format!("\"{name}\"");
+    let mut out = Vec::new();
+    let mut rest = json;
+    while let Some(at) = rest.find(&key) {
+        if let Some(value) = field(rest, name) {
+            out.push(value);
+        }
+        rest = &rest[at + key.len()..];
+    }
+    out
 }
 
 /// One string field of a flat JSON object.
@@ -252,6 +373,65 @@ mod tests {
             lengths("HTTP/2 200\r\ntransfer-encoding: chunked\r\n"),
             None
         );
+    }
+
+    #[test]
+    fn a_release_is_read_with_its_name_and_its_files() {
+        let json = r#"{"url":"x","author":{"login":"bot"},"tag_name":"nightly","name":"nightly 2026-11-28 84c9bd8","assets":[{"name":"idyll-x86_64-unknown-linux-gnu.tar.gz","browser_download_url":"https://github.com/meadow-lang/idyll/releases/download/nightly/idyll-x86_64-unknown-linux-gnu.tar.gz"},{"name":"idyll.vsix","browser_download_url":"https://github.com/meadow-lang/idyll/releases/download/nightly/idyll.vsix"}]}"#;
+        let r = Release::from_json(json).unwrap();
+        assert_eq!(r.tag, "nightly");
+        assert_eq!(r.name.as_deref(), Some("nightly 2026-11-28 84c9bd8"));
+        assert_eq!(
+            r.assets.as_deref().unwrap(),
+            ["idyll-x86_64-unknown-linux-gnu.tar.gz", "idyll.vsix"]
+        );
+        assert!(r.may_have("idyll-x86_64-unknown-linux-gnu.tar.gz"));
+        assert!(!r.may_have("idyll-aarch64-unknown-linux-gnu.tar.gz"));
+        assert!(Release::tagged("v1").may_have("anything"));
+    }
+
+    #[test]
+    fn an_archive_laid_out_as_idylls_unpacks_to_what_is_looked_for() {
+        // Flat, as Idyll's release workflow makes it: the executable and
+        // `requires`, and nothing else.
+        let src = crate::scratch_dir("meadowup-archive-src").unwrap();
+        let exe = crate::lang::exe("idyll");
+        std::fs::write(src.join(&exe), "idyll").unwrap();
+        std::fs::write(src.join("requires"), "meadow nightly 2026-11-27\n").unwrap();
+        let out = crate::scratch_dir("meadowup-archive").unwrap();
+        let archive = out.join("idyll-x86_64-unknown-linux-gnu.tar.gz");
+        let made = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&*src)
+            .arg(&exe)
+            .arg("requires")
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let into = crate::scratch_dir("meadowup-archive-into").unwrap();
+        unpack(&archive, &into).unwrap();
+        contained(&into).unwrap();
+        assert_eq!(find(&into, &exe), Some(into.join(&exe)));
+        assert_eq!(
+            std::fs::read_to_string(find(&into, "requires").unwrap()).unwrap(),
+            "meadow nightly 2026-11-27\n"
+        );
+    }
+
+    #[test]
+    fn an_unpacked_archive_with_a_link_in_it_is_refused() {
+        let dir = crate::scratch_dir("meadowup-contained").unwrap();
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("a/b/idyll"), "x").unwrap();
+        assert!(contained(&dir).is_ok());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc", dir.join("a/escape")).unwrap();
+            let err = contained(&dir).unwrap_err();
+            assert!(err.contains("link"), "{err}");
+        }
     }
 
     #[test]

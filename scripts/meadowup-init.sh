@@ -86,8 +86,9 @@ Downloads meadowup and runs `meadowup install`, which installs Meadow.
 
 Afterwards, meadowup manages the installation:
 
-    meadowup update       bring the toolchain up to date
-    meadowup show         what is installed, and where
+    meadowup update          bring the toolchain up to date
+    meadowup show            what is installed, and where
+    meadowup install idyll   Idyll, a language built on Meadow
     meadowup uninstall
 
 MEADOW_HOME overrides where everything goes. To build from source, run

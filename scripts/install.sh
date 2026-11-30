@@ -110,8 +110,9 @@ takes a few minutes.
 
 Afterwards, `meadowup` looks after the installation:
 
-    meadowup update       move on to the latest release
-    meadowup show         what is installed, and where
+    meadowup update          move on to the latest release
+    meadowup show            what is installed, and where
+    meadowup install idyll   Idyll, a language built on Meadow
     meadowup uninstall
 
 MEADOW_HOME overrides where everything goes. To install a release rather
