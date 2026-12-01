@@ -33,7 +33,7 @@ use meadowup::lang::Lang;
 use meadowup::release::GitHub;
 use meadowup::toolchains::{self, Build, Manager, Note, Request, number};
 use meadowup::ui::{self, bold};
-use meadowup::{Provenance, bin_dir, exe_name, home, path, up_name, version_of};
+use meadowup::{Provenance, bin_dir, exe_name, home, path, uninstall, up_name, version_of};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -121,18 +121,37 @@ fn run(argv: &[String]) -> Result<(), String> {
     }
     opts.home = home()?;
     // What changes a home is done by one meadowup at a time. `uninstall`
-    // takes the lock itself, as it takes the lock file away.
-    let changes = match &command {
-        Command::Install { .. } | Command::Update { .. } | Command::Remove { .. } => true,
-        Command::Default { which, .. } => which.is_some(),
-        _ => false,
+    // takes the lock itself, as it takes the lock file away. Only an
+    // install makes a home that is not there.
+    let (changes, installs) = match &command {
+        Command::Install { .. } | Command::Update { .. } => (true, true),
+        Command::Remove { .. } => (true, false),
+        Command::Default { which, .. } => (which.is_some(), false),
+        _ => (false, false),
     };
-    let _lock = if changes {
-        Some(meadowup::lock(&opts.home)?)
-    } else {
-        None
-    };
-    run_in(command, &opts)
+    if !changes {
+        return run_in(command, &opts);
+    }
+    let new_home = !opts.home.exists();
+    let lock = meadowup::lock(&opts.home, installs)?;
+    if let Some(w) = &lock.warning {
+        ui::warn(w);
+    }
+    let done = run_in(command, &opts);
+    drop(lock);
+    if done.is_err() && new_home {
+        undo_new_home(&opts.home);
+    }
+    done
+}
+
+/// Take away a home a failed install made, if nothing was installed in it:
+/// the lock file, the scratch directory, and the home itself, if that is
+/// all there is.
+fn undo_new_home(home: &Path) {
+    let _ = std::fs::remove_file(home.join(meadowup::LOCK));
+    let _ = std::fs::remove_dir(home.join(meadowup::SCRATCH));
+    let _ = std::fs::remove_dir(home);
 }
 
 fn run_in(command: Command, opts: &Options) -> Result<(), String> {
@@ -302,8 +321,9 @@ fn default(lang: Lang, which: Option<String>, opts: &Options) -> Result<(), Stri
         return Ok(());
     };
     let target = meadowup::target_triple().unwrap_or("unknown");
+    let github = GitHub::new(&opts.home);
     let mut note = say;
-    let mut m = Manager::new(opts.home.clone(), target, &GitHub, &mut note);
+    let mut m = Manager::new(opts.home.clone(), target, &github, &mut note);
     m.set_default(lang, &which)?;
     Ok(())
 }
@@ -338,8 +358,9 @@ fn install(
         force: opts.force,
         updating,
     };
+    let github = GitHub::new(&opts.home);
     let mut note = say;
-    let mut m = Manager::new(opts.home.clone(), target, &GitHub, &mut note);
+    let mut m = Manager::new(opts.home.clone(), target, &github, &mut note);
     let out = m.install(&req)?;
     drop(m);
 
@@ -497,8 +518,9 @@ fn list(opts: &Options) -> Result<(), String> {
 /// `meadowup remove [lang] <toolchain>`.
 fn remove(lang: Lang, name: &str, opts: &Options) -> Result<(), String> {
     let target = meadowup::target_triple().unwrap_or("unknown");
+    let github = GitHub::new(&opts.home);
     let mut note = say;
-    let mut m = Manager::new(opts.home.clone(), target, &GitHub, &mut note);
+    let mut m = Manager::new(opts.home.clone(), target, &github, &mut note);
     m.remove(lang, name, opts.force)
 }
 
@@ -590,41 +612,70 @@ fn which(lang: Lang, opts: &Options) -> Result<(), String> {
 }
 
 fn uninstall(opts: &Options) -> Result<(), String> {
-    if !opts.home.exists() {
+    let as_given = &opts.home;
+    let Ok(meta) = std::fs::symlink_metadata(as_given) else {
+        return Err(format!("meadow is not installed at {}", as_given.display()));
+    };
+    // A home that is a link is cleared where it points, and then the link
+    // is what goes.
+    let linked = meta.file_type().is_symlink();
+    let home = if linked {
+        std::fs::canonicalize(as_given)
+            .map_err(|e| format!("could not follow the link {}: {e}", as_given.display()))?
+    } else {
+        as_given.clone()
+    };
+    if !uninstall::is_meadow_home(&home) {
         return Err(format!(
-            "meadow is not installed at {}",
-            opts.home.display()
+            "{} does not look like a Meadow home -- it has no {}, nor the record of an \
+             install with bin/{} beside it -- so nothing was taken away",
+            as_given.display(),
+            uninstall::MARKER,
+            up_name()
         ));
     }
-    let lock = meadowup::lock(&opts.home)?;
+    let lock = meadowup::lock(&home, false)?;
+    if let Some(w) = &lock.warning {
+        ui::warn(w);
+    }
     if opts.modify_path {
-        match path::remove(&bin_dir(&opts.home)) {
+        match path::remove(&bin_dir(as_given)) {
             Ok(true) => ui::info("removing the PATH entry"),
             Ok(false) => {}
             Err(e) => ui::warn(format!("could not update PATH: {e}")),
         }
     }
     let langs: Vec<Lang> = Lang::all()
-        .filter(|l| *l == Lang::Meadow || !toolchains::installed(&opts.home, *l).is_empty())
+        .filter(|l| *l == Lang::Meadow || !toolchains::installed(&home, *l).is_empty())
         .collect();
     for (component, file) in components() {
-        if bin_dir(&opts.home).join(file).exists() {
+        if bin_dir(&home).join(file).exists() {
             ui::info(format!("removing component '{}'", bold(component)));
         }
     }
     // Only what meadowup and meadow made: a home may be a directory with
     // other things in it, and those are not this program's to take away.
-    let cleared = meadowup::clear_home(&opts.home)?;
+    let cleared = uninstall::clear(&home)?;
+    for k in &cleared.kept {
+        ui::warn(k);
+    }
+    // While it is still locked, where the system lets an open file go.
+    lock.remove_file(&home);
     drop(lock);
-    let _ = std::fs::remove_file(opts.home.join(meadowup::LOCK));
+    let _ = std::fs::remove_file(home.join(meadowup::LOCK));
     if cleared.left.is_empty() {
-        std::fs::remove_dir(&opts.home)
-            .map_err(|e| format!("could not remove {}: {e}", opts.home.display()))?;
-        ui::info(format!("removing {}", opts.home.display()));
+        std::fs::remove_dir(&home)
+            .map_err(|e| format!("could not remove {}: {e}", home.display()))?;
+        ui::info(format!("removing {}", home.display()));
+        if linked {
+            uninstall::remove_link(as_given)
+                .map_err(|e| format!("could not remove the link {}: {e}", as_given.display()))?;
+            ui::info(format!("removing {}, the link to it", as_given.display()));
+        }
     } else {
         ui::warn(format!(
-            "left {}, as it holds what meadowup did not put there: {}",
-            opts.home.display(),
+            "left {}, as it still holds: {}",
+            home.display(),
             cleared.left.join(", ")
         ));
     }
@@ -844,17 +895,12 @@ mod tests {
     #[test]
     fn uninstall_leaves_a_home_holding_what_meadowup_did_not_put_there() {
         let home = meadowup::scratch_dir("meadowup-uninstall").unwrap();
-        let opts = Options {
-            version: None,
-            force: false,
-            modify_path: false,
-            home: home.to_path_buf(),
-            from: None,
-        };
+        let opts = options(&home);
         let make = || {
             std::fs::create_dir_all(bin_dir(&home)).unwrap();
             std::fs::write(bin_dir(&home).join(exe_name()), "meadow").unwrap();
             std::fs::write(home.join("channel"), "stable\n").unwrap();
+            uninstall::mark(&home).unwrap();
         };
         make();
         std::fs::write(home.join("mine.txt"), "keep").unwrap();
@@ -863,7 +909,7 @@ mod tests {
             std::fs::read_to_string(home.join("mine.txt")).unwrap(),
             "keep"
         );
-        for gone in ["bin", "channel", meadowup::LOCK] {
+        for gone in ["bin", "channel", meadowup::LOCK, uninstall::MARKER] {
             assert!(!home.join(gone).exists(), "{gone} was left");
         }
 
@@ -872,5 +918,59 @@ mod tests {
         make();
         uninstall(&opts).unwrap();
         assert!(!home.exists());
+    }
+
+    fn options(home: &Path) -> Options {
+        Options {
+            version: None,
+            force: false,
+            modify_path: false,
+            home: home.to_path_buf(),
+            from: None,
+        }
+    }
+
+    #[test]
+    fn uninstall_takes_nothing_from_a_directory_meadow_did_not_make() {
+        let home = meadowup::scratch_dir("meadowup-uninstall-other").unwrap();
+        for (file, text) in [
+            ("git/myrepo/README", "mine"),
+            ("bin/myscript.sh", "mine"),
+            ("lib/python/mod.py", "mine"),
+            ("notes.txt", "mine"),
+        ] {
+            let path = home.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let err = uninstall(&options(&home)).unwrap_err();
+        assert!(err.contains("does not look like a Meadow home"), "{err}");
+        for file in [
+            "git/myrepo/README",
+            "bin/myscript.sh",
+            "lib/python/mod.py",
+            "notes.txt",
+        ] {
+            assert!(home.join(file).is_file(), "{file} was taken");
+        }
+        assert!(!home.join(meadowup::LOCK).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_through_a_home_that_is_a_link_clears_it_and_takes_the_link() {
+        let base = meadowup::scratch_dir("meadowup-uninstall-link").unwrap();
+        let real = base.join("real");
+        std::fs::create_dir_all(bin_dir(&real)).unwrap();
+        std::fs::write(bin_dir(&real).join(exe_name()), "meadow").unwrap();
+        uninstall::mark(&real).unwrap();
+        let link = base.join("home");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        uninstall(&options(&link)).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "the link was left"
+        );
+        assert!(!real.exists());
     }
 }

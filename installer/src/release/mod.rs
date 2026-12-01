@@ -5,36 +5,58 @@
 //! only job is to install another one should not carry a TLS stack to do it.
 
 use super::ui::Progress;
-use super::{Scratch, scratch_dir, valid_tag};
-use std::io::Read;
+use super::{Scratch, scratch_in, valid_tag};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-/// `curl`, run with what every call here asks of it: fail on an HTTP error,
-/// follow redirects, say only errors -- and over HTTPS alone, redirects
-/// included, so that nothing fetched can have been changed on the way.
-fn curl_https() -> Command {
-    let mut curl = Command::new(curl());
-    curl.args(["-fsSL", "--proto", "=https", "--proto-redir", "=https"]);
-    curl
+/// The system's own `curl` or `tar`.
+///
+/// On Windows, by its whole path in the system directory, which ships both
+/// (Windows 10 1803 and later): run by its name alone, a program is looked
+/// for first in the directory of the one running it -- for a meadowup just
+/// downloaded, the downloads folder, where a `curl.exe` anyone put there
+/// would run, and be handed the token. Elsewhere, from the `PATH`, as a
+/// program the system's own is: there is no one place every system keeps
+/// them.
+pub fn tool(name: &str) -> Result<PathBuf, String> {
+    if cfg!(windows) {
+        let root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|r| r.is_absolute())
+            .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+        let path = root.join("System32").join(format!("{name}.exe"));
+        if !path.is_file() {
+            return Err(format!(
+                "{} is not there: meadowup uses the {name} Windows ships with, from \
+                 Windows 10 version 1803 on",
+                path.display()
+            ));
+        }
+        Ok(path)
+    } else {
+        Ok(PathBuf::from(name))
+    }
 }
 
-/// A request to GitHub's API for `url`, and the directory holding its token
-/// for as long as the request runs.
-///
-/// With the token in `GITHUB_TOKEN`, where it is set: a CI job's unnamed
-/// requests share its runner's address's rate limit, which a busy provider's
-/// runners use up, and then GitHub answers 403.
-fn api(url: &str) -> Result<(Command, Option<Scratch>), String> {
-    let mut curl = curl_https();
-    curl.args(["-H", "Accept: application/vnd.github+json"]);
-    let held = match token() {
-        Some(token) => Some(send_token(&mut curl, &token)?),
-        None => None,
-    };
-    curl.arg(url);
-    Ok((curl, held))
+/// `curl`, run with what every call here asks of it: no `.curlrc` (`-q`,
+/// which only works first), whose `verbose` would write the request's
+/// headers -- the token among them -- where meadowup says them; fail on an
+/// HTTP error, follow redirects, say only errors; and over HTTPS alone,
+/// redirects included, so that nothing fetched can have been changed on the
+/// way.
+fn curl_https() -> Result<Command, String> {
+    let mut curl = Command::new(tool("curl")?);
+    curl.args([
+        "-q",
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+    ]);
+    Ok(curl)
 }
 
 /// The token in `GITHUB_TOKEN`, if one is set.
@@ -42,36 +64,64 @@ fn token() -> Option<String> {
     std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty())
 }
 
-/// Have `curl` send `token` as its `Authorization` header, read from a file
-/// rather than named on its command line: a command line is anyone's to
-/// read on Linux and macOS (`/proc/<pid>/cmdline`, `ps`), and a file in a
-/// directory of this run's own, made readable by its owner alone, is not.
-/// The file goes when the answer is dropped, after `curl` has run.
-fn send_token(curl: &mut Command, token: &str) -> Result<Scratch, String> {
-    if token.contains(['\r', '\n']) {
+/// Run `curl`, answering what it wrote. With a token, it is told to read a
+/// header from its standard input (`-H @-`), which is a pipe of this
+/// process's own, and is handed the token's `Authorization` header there:
+/// named on its command line, the token would be anyone's to read on Linux
+/// and macOS (`/proc/<pid>/cmdline`, `ps`), and written to a file, it could
+/// be left on disk by a meadowup that was killed. `curl` must not have been
+/// given its URL yet, as `-H` is put after what it was given.
+fn run_with_token(mut curl: Command, url: &str, token: Option<&str>) -> Result<Output, String> {
+    if token.is_some_and(|t| t.contains(['\r', '\n'])) {
         return Err("GITHUB_TOKEN holds a line break, so it is not a token".to_string());
     }
-    let dir = scratch_dir("meadowup-auth")?;
-    let file = dir.join("header");
-    let mut open = std::fs::OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-    let mut out = open
-        .open(&file)
-        .map_err(|e| format!("could not write {}: {e}", file.display()))?;
-    std::io::Write::write_all(
-        &mut out,
-        format!("Authorization: Bearer {token}\n").as_bytes(),
-    )
-    .map_err(|e| format!("could not write {}: {e}", file.display()))?;
-    drop(out);
-    // `-H @file` reads headers from the file, one to a line: curl 7.55 and
-    // later, which every system this runs on has.
-    let mut arg = std::ffi::OsString::from("@");
-    arg.push(file.as_os_str());
-    curl.arg("-H").arg(arg);
-    Ok(dir)
+    ask_for_token(&mut curl, url, token.is_some());
+    let mut child = curl
+        .spawn()
+        .map_err(|e| format!("could not run curl: {e}"))?;
+    if let Some(token) = token
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        // A header is far less than a pipe holds, and curl reads it before
+        // it writes anything, so this cannot wait on curl.
+        let _ = stdin.write_all(format!("Authorization: Bearer {token}\n").as_bytes());
+    }
+    child
+        .wait_with_output()
+        .map_err(|e| format!("could not wait for curl: {e}"))
+}
+
+/// Give `curl` its URL, and with `token`, have it read a header from its
+/// standard input, a pipe; and its other outputs piped too.
+fn ask_for_token(curl: &mut Command, url: &str, token: bool) {
+    if token {
+        curl.args(["-H", "@-"]);
+    }
+    curl.arg(url)
+        .stdin(if token { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+}
+
+/// What `curl` said, fit to be shown: an `Authorization` header in it, as a
+/// `.curlrc` asking for `verbose` would have it say, and the token anywhere,
+/// are blotted out.
+fn redact(said: &str, token: Option<&str>) -> String {
+    let lines: Vec<String> = said
+        .lines()
+        .map(|l| {
+            if l.to_ascii_lowercase().contains("authorization:") {
+                "[a line naming the token, left out]".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    let mut out = lines.join("\n");
+    if let Some(t) = token.filter(|t| t.len() >= 4) {
+        out = out.replace(t, "[GITHUB_TOKEN]");
+    }
+    out
 }
 
 /// Why a release could not be looked up.
@@ -113,6 +163,12 @@ fn lookup_failure(repo: &str, tag: Option<&str>, said: &str, token_set: bool) ->
             None => format!("{repo} has published no release yet"),
             Some(tag) => format!("{repo} has published no release tagged {tag}"),
         });
+    }
+    if said.contains("error: 401") {
+        return LookupError::Failed(format!(
+            "GitHub would not take the token in GITHUB_TOKEN to say what {what} of {repo} \
+             is ({said}): it may have expired or been revoked; set a good one, or unset it"
+        ));
     }
     if said.contains("error: 403") || said.contains("error: 429") {
         let hint = if token_set {
@@ -186,8 +242,20 @@ pub trait Releases {
     fn fetch(&self, repo: &str, tag: &str, asset: &str) -> Result<Scratch, String>;
 }
 
-/// Releases on GitHub, through `curl` and `tar`.
-pub struct GitHub;
+/// Releases on GitHub, through `curl` and `tar`, downloaded into the
+/// scratch directory of a home (see [`crate::scratch_in`]).
+pub struct GitHub {
+    home: PathBuf,
+}
+
+impl GitHub {
+    /// GitHub's releases, for installing into `home`.
+    pub fn new(home: &Path) -> GitHub {
+        GitHub {
+            home: home.to_path_buf(),
+        }
+    }
+}
 
 impl Releases for GitHub {
     fn lookup(&self, repo: &str, tag: Option<&str>) -> Result<Release, LookupError> {
@@ -206,15 +274,16 @@ impl Releases for GitHub {
             None => "the latest release".to_string(),
             Some(tag) => format!("the {tag} release"),
         };
-        let (mut curl, token_file) = api(&url).map_err(LookupError::Failed)?;
-        let out = curl
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| LookupError::Failed(format!("could not run curl: {e}")))?;
-        drop(token_file);
+        // With the token in `GITHUB_TOKEN`, where it is set: a CI job's
+        // unnamed requests share its runner's address's rate limit, which a
+        // busy provider's runners use up, and then GitHub answers 403.
+        let mut curl = curl_https().map_err(LookupError::Failed)?;
+        curl.args(["-H", "Accept: application/vnd.github+json"]);
+        let token = token();
+        let out = run_with_token(curl, &url, token.as_deref()).map_err(LookupError::Failed)?;
         if !out.status.success() {
-            let said = String::from_utf8_lossy(&out.stderr);
-            return Err(lookup_failure(repo, tag, &said, token().is_some()));
+            let said = redact(&String::from_utf8_lossy(&out.stderr), token.as_deref());
+            return Err(lookup_failure(repo, tag, &said, token.is_some()));
         }
         let body = String::from_utf8_lossy(&out.stdout);
         Release::from_json(&body)
@@ -222,7 +291,7 @@ impl Releases for GitHub {
     }
 
     fn fetch(&self, repo: &str, tag: &str, asset: &str) -> Result<Scratch, String> {
-        fetch(repo, tag, asset, "meadowup-install").map(|(dir, _)| dir)
+        fetch(repo, tag, asset, &self.home).map(|(dir, _)| dir)
     }
 }
 
@@ -234,7 +303,7 @@ impl Releases for GitHub {
 /// The download is drawn as a progress bar. `curl` does the fetching and this
 /// watches the file grow -- which is all a bar needs, and keeps an HTTP library
 /// out of a program whose only job is installing another one.
-pub fn fetch(repo: &str, tag: &str, asset: &str, into: &str) -> Result<(Scratch, u64), String> {
+pub fn fetch(repo: &str, tag: &str, asset: &str, home: &Path) -> Result<(Scratch, u64), String> {
     if !valid_tag(tag) {
         return Err(format!("`{tag}` is not a release tag"));
     }
@@ -244,11 +313,11 @@ pub fn fetch(repo: &str, tag: &str, asset: &str, into: &str) -> Result<(Scratch,
     // As the release workflows name them: the tag is in the URL, not in the
     // file.
     let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
-    let dir = scratch_dir(into)?;
+    let dir = scratch_in(home, "meadowup-install")?;
     let archive = dir.join(asset);
 
     let total = content_length(&url);
-    let mut child = curl_https()
+    let mut child = curl_https()?
         .arg("-o")
         .arg(&archive)
         .arg(&url)
@@ -279,7 +348,8 @@ pub fn fetch(repo: &str, tag: &str, asset: &str, into: &str) -> Result<(Scratch,
         if let Some(mut err) = child.stderr.take() {
             let _ = err.read_to_string(&mut said);
         }
-        let said = said.trim();
+        let said = redact(said.trim(), None);
+        let said = said.as_str();
         // Only a 404 says the file is not there; anything else is the
         // network, or GitHub, and says nothing of what the release has.
         if said.is_empty() || said.contains("error: 404") {
@@ -317,8 +387,16 @@ pub fn open(archive: &Path, dir: &Path) -> Result<(), String> {
 /// A release asset redirects to storage elsewhere, so the length that counts is
 /// the last response's -- the first is the redirect's own, which is nothing.
 fn content_length(url: &str) -> Option<u64> {
-    let out = Command::new(curl())
-        .args(["-sIL", "--proto", "=https", "--proto-redir", "=https", url])
+    let out = Command::new(tool("curl").ok()?)
+        .args([
+            "-q",
+            "-sIL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            url,
+        ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -349,7 +427,7 @@ fn lengths(headers: &str) -> Option<u64> {
 /// they made.
 fn unpack(archive: &Path, dir: &Path) -> Result<(), String> {
     // `tar` reads zip files on Windows, where it is bsdtar.
-    let out = Command::new("tar")
+    let out = Command::new(tool("tar")?)
         .arg("-xf")
         .arg(archive)
         .arg("-C")
@@ -469,11 +547,6 @@ pub fn find(dir: &Path, name: &str) -> Option<PathBuf> {
         level = next;
     }
     None
-}
-
-/// `curl` on this system.
-fn curl() -> &'static str {
-    if cfg!(windows) { "curl.exe" } else { "curl" }
 }
 
 /// Every string value of the field `name`, in order: the assets' URLs, which
@@ -678,6 +751,16 @@ mod tests {
             missing,
             LookupError::Missing("meadow-lang/idyll has published no release tagged v9.9.9".into())
         );
+        let bad_token = lookup_failure(
+            "meadow-lang/idyll",
+            Some("v9.9.9"),
+            "curl: (22) The requested URL returned error: 401\n",
+            true,
+        );
+        assert!(
+            matches!(&bad_token, LookupError::Failed(s) if s.contains("would not take the token")),
+            "{bad_token:?}"
+        );
         let limited = lookup_failure(
             "meadow-lang/idyll",
             Some("nightly"),
@@ -709,12 +792,13 @@ mod tests {
     }
 
     #[test]
-    fn curl_is_held_to_https() {
-        let curl = curl_https();
+    fn curl_is_the_systems_own_held_to_https_and_reads_no_curlrc() {
+        let curl = curl_https().unwrap();
         let args: Vec<String> = curl
             .get_args()
             .map(|a| a.to_string_lossy().to_string())
             .collect();
+        assert_eq!(args[0], "-q", "-q only works first: {args:?}");
         assert!(
             args.windows(2).any(|w| w == ["--proto", "=https"]),
             "{args:?}"
@@ -723,6 +807,24 @@ mod tests {
             args.windows(2).any(|w| w == ["--proto-redir", "=https"]),
             "{args:?}"
         );
+        let program = PathBuf::from(curl.get_program());
+        if cfg!(windows) {
+            // Never looked for beside meadowup, where anyone may have put a
+            // `curl.exe`.
+            assert!(program.is_absolute(), "{}", program.display());
+            assert!(
+                program.ends_with(Path::new("System32").join("curl.exe")),
+                "{}",
+                program.display()
+            );
+            assert!(
+                tool("tar")
+                    .unwrap()
+                    .ends_with(Path::new("System32").join("tar.exe"))
+            );
+        } else {
+            assert_eq!(program, PathBuf::from("curl"));
+        }
     }
 
     /// A one-request HTTP server on this machine, answering what the request
@@ -753,43 +855,76 @@ mod tests {
         (url, server)
     }
 
+    /// `curl` as the tests run it against [`serve_one`]: as meadowup runs
+    /// it, but over HTTP, which is all a server here speaks.
+    fn local_curl(curlrc: &Path) -> Command {
+        let mut curl = Command::new(tool("curl").unwrap());
+        curl.args(["-q", "-sS", "--noproxy", "*", "--max-time", "20"])
+            .env("CURL_HOME", curlrc)
+            .env("HOME", curlrc)
+            .env("APPDATA", curlrc);
+        curl
+    }
+
     #[test]
-    fn the_token_is_sent_from_a_private_file_and_not_named_on_the_command_line() {
+    fn the_token_goes_to_curl_through_a_pipe_and_never_on_its_command_line() {
         let token = "ghp_not-a-real-token-0123456789";
+        // A `.curlrc` asking for `verbose`, which would write the headers --
+        // the token among them -- where meadowup shows what curl said.
+        let rc = crate::scratch_dir("meadowup-curlrc").unwrap();
+        for name in [".curlrc", "_curlrc"] {
+            std::fs::write(rc.join(name), "verbose\n").unwrap();
+        }
         let (url, server) = serve_one();
-        let mut curl = Command::new(curl());
-        curl.args(["-sS", "--noproxy", "*", "--max-time", "20"]);
-        let held = send_token(&mut curl, token).unwrap();
-        curl.arg(&url);
-        for arg in curl.get_args() {
+        let mut seen = local_curl(&rc);
+        ask_for_token(&mut seen, &url, true);
+        for arg in seen.get_args() {
             assert!(
                 !arg.to_string_lossy().contains(token),
                 "the token is on curl's command line: {arg:?}"
             );
         }
-        let file = held.join("header");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode(&file), 0o600);
-            assert_eq!(mode(&held), 0o700);
-        }
-        let out = curl.stdin(Stdio::null()).output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let out = run_with_token(local_curl(&rc), &url, Some(token)).unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ok");
+        assert!(!said.contains(token), "the .curlrc was read: {said}");
         let request = server.join().unwrap();
         assert!(
             request.contains(&format!("Authorization: Bearer {token}\r\n")),
             "{request}"
         );
-        drop(held);
-        assert!(!file.exists(), "the token was left on disk");
-        assert!(send_token(&mut Command::new("curl"), "a\nb").is_err());
+        assert!(run_with_token(local_curl(&rc), &url, Some("a\nb")).is_err());
+
+        // And the `.curlrc` is one curl reads, without `-q`: what the test
+        // shows is `-q`'s doing.
+        let (url, server) = serve_one();
+        let mut plain = Command::new(tool("curl").unwrap());
+        plain
+            .args(["-sS", "--noproxy", "*", "--max-time", "20"])
+            .env("CURL_HOME", &*rc)
+            .env("HOME", &*rc)
+            .env("APPDATA", &*rc);
+        let out = run_with_token(plain, &url, Some(token)).unwrap();
+        server.join().unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(token),
+            "this curl does not read the .curlrc the test wrote"
+        );
+    }
+
+    #[test]
+    fn what_curl_says_is_shown_without_the_token() {
+        let token = "ghp_secret0123";
+        let said = "> GET /repos/x HTTP/2\n> authorization: Bearer ghp_secret0123\n\
+                    < HTTP/2 403\ncurl: (22) The requested URL returned error: 403 for ghp_secret0123";
+        let shown = redact(said, Some(token));
+        assert!(!shown.contains(token), "{shown}");
+        assert!(
+            !shown.to_ascii_lowercase().contains("authorization:"),
+            "{shown}"
+        );
+        assert!(shown.contains("error: 403"), "{shown}");
     }
 
     #[test]

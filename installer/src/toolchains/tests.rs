@@ -799,9 +799,14 @@ fn what_was_put_aside_to_be_removed_is_never_a_toolchain_and_goes_later() {
     let dir = lang_dir(&h.home, Lang::Meadow);
     // What a delete that failed leaves: a meadowup before this one's
     // `<name>.old`, and this one's hidden name.
-    for left in ["stable-0.4.0.old", ".stable-0.3.0.old-00ff"] {
+    let hidden = ".stable-0.3.0.old-0123456789abcdef0123456789abcdef";
+    for left in ["stable-0.4.0.old", hidden] {
         write(&dir.join(left).join(meadow_name()), "boot left");
         write(&dir.join(left).join(crate::RECORD), "release v0.4.0\n");
+    }
+    // And what is only like it, which is not meadowup's to take.
+    for mine in [".stable-0.3.0.old-mine", ".notes.old", "CON.old"] {
+        write(&dir.join(mine).join("data"), "mine");
     }
     assert_eq!(h.names(Lang::Meadow), ["stable-0.4.0"]);
     // Nor picked as a channel's newest.
@@ -812,7 +817,10 @@ fn what_was_put_aside_to_be_removed_is_never_a_toolchain_and_goes_later() {
     // The next run that changes anything removes them, as nothing holds
     // them now.
     assert!(!dir.join("stable-0.4.0.old").exists());
-    assert!(!dir.join(".stable-0.3.0.old-00ff").exists());
+    assert!(!dir.join(hidden).exists());
+    for mine in [".stable-0.3.0.old-mine", ".notes.old", "CON.old"] {
+        assert!(dir.join(mine).join("data").is_file(), "{mine} was taken");
+    }
 
     // Taking a toolchain away leaves nothing of it that could be taken for
     // a toolchain.
@@ -1083,7 +1091,7 @@ fn a_requires_file_in_utf16_is_refused_and_one_with_a_mark_read() {
 }
 
 #[test]
-fn a_requires_file_not_one_line_of_which_is_understood_is_warned_of() {
+fn a_requires_file_not_one_line_of_which_is_understood_is_refused() {
     let fake = Fake::new();
     fake.idyll(
         NIGHTLY_TAG,
@@ -1091,19 +1099,17 @@ fn a_requires_file_not_one_line_of_which_is_understood_is_warned_of() {
         Some("meadow >= 0.6\nmeadow nightly 2026-13-01\n"),
     );
     let mut h = Home::new("requires-ignored");
-    h.install(&fake, Lang::Idyll, Some("nightly")).unwrap();
-    assert!(h.said().contains("NOT ONE line"), "{}", h.said());
-    assert!(
-        h.said()
-            .contains("`meadow nightly 2026-13-01` in its `requires` is not understood"),
-        "{}",
-        h.said()
-    );
+    let err = h.install(&fake, Lang::Idyll, Some("nightly")).unwrap_err();
+    assert!(err.contains("not one line"), "{err}");
+    assert!(err.contains("`meadow nightly 2026-13-01`"), "{err}");
+    assert!(h.names(Lang::Idyll).is_empty());
+    assert!(!h.bin().join(exe("idyll")).exists());
 }
 
 #[test]
-fn a_requires_file_that_is_not_utf8_is_warned_of() {
+fn a_requires_file_in_latin1_is_read_for_its_ascii() {
     let fake = Fake::new();
+    fake.meadow(NIGHTLY_TAG, Some(NIGHTLY_A), false);
     fake.publish(
         Lang::Idyll,
         NIGHTLY_TAG,
@@ -1111,12 +1117,17 @@ fn a_requires_file_that_is_not_utf8_is_warned_of() {
         false,
         |d| {
             write(&d.join(exe("idyll")), "idyll");
-            std::fs::write(d.join("requires"), b"meadow nightly 2026-11-27 \xff\n").unwrap();
+            std::fs::write(
+                d.join("requires"),
+                b"# Id\xe9e: what idyll needs\nmeadow nightly 2026-11-27 # caf\xe9\n",
+            )
+            .unwrap();
         },
     );
     let mut h = Home::new("requires-latin1");
-    h.install(&fake, Lang::Idyll, Some("nightly")).unwrap();
-    assert!(h.said().contains("is not UTF-8 text"), "{}", h.said());
+    let out = h.install(&fake, Lang::Idyll, Some("nightly")).unwrap();
+    assert_eq!(out.also.len(), 1, "what it asks was not read");
+    assert!(!h.said().contains("not understood"), "{}", h.said());
 }
 
 #[test]
@@ -1269,4 +1280,182 @@ fn a_real_archive_with_a_link_or_a_pipe_in_it_installs_nothing() {
         assert!(err.contains(what), "{err}");
         assert!(!bin_dir(&home).join(exe("idyll")).exists());
     }
+}
+
+#[test]
+fn a_toolchain_an_earlier_meadowup_called_nightly_is_renamed_and_kept() {
+    let fake = Fake::new();
+    fake.meadow("v0.4.0", Some("v0.4.0"), true);
+    let mut h = Home::new("orphan-nightly");
+    h.install(&fake, Lang::Meadow, None).unwrap();
+    // What #117 made of a nightly whose release's name said no day: a
+    // toolchain called `nightly`, which no name may be now.
+    let lang = lang_dir(&h.home, Lang::Meadow);
+    write(
+        &lang.join("nightly").join(meadow_name()),
+        "boot old nightly",
+    );
+    write(
+        &lang.join("nightly").join(crate::RECORD),
+        "release nightly\nwhole\n",
+    );
+    assert_eq!(h.names(Lang::Meadow), ["stable-0.4.0"]);
+    h.run(&fake, |m| m.set_default(Lang::Meadow, "stable"))
+        .unwrap();
+    assert_eq!(h.names(Lang::Meadow), ["legacy-nightly", "stable-0.4.0"]);
+    assert!(!lang.join("nightly").exists());
+    assert!(
+        h.said()
+            .contains("renamed meadow toolchain `nightly` legacy-nightly"),
+        "{}",
+        h.said()
+    );
+    // And it can be taken away now.
+    h.run(&fake, |m| m.remove(Lang::Meadow, "legacy-nightly", false))
+        .unwrap();
+    assert_eq!(h.names(Lang::Meadow), ["stable-0.4.0"]);
+
+    // One that is the default is renamed in the default file too.
+    let mut h = Home::new("orphan-default");
+    h.install(&fake, Lang::Meadow, None).unwrap();
+    let lang = lang_dir(&h.home, Lang::Meadow);
+    std::fs::rename(lang.join("stable-0.4.0"), lang.join("nightly")).unwrap();
+    std::fs::write(lang.join("default"), "nightly\n").unwrap();
+    h.run(&fake, |m| m.set_default(Lang::Meadow, "stable"))
+        .unwrap();
+    assert!(lang.join("stable-0.4.0").is_dir(), "renamed by its record");
+    assert_eq!(h.default_name(Lang::Meadow).unwrap(), "stable-0.4.0");
+}
+
+#[test]
+fn a_build_recorded_without_its_name_is_not_unchanged_when_github_will_not_say() {
+    let fake = Fake::new();
+    fake.meadow(NIGHTLY_TAG, Some(NIGHTLY_A), false);
+    fake.idyll(
+        "v0.1.0-alpha",
+        "stable 0.1.0-alpha 2026-11-30 1234abc",
+        Some("meadow nightly 2026-11-27"),
+    );
+    let mut h = Home::new("lookup-failed-unnamed");
+    // Installed during an earlier 403: by its tag alone, with no name.
+    let limit = "GitHub refused to say (403): most likely its rate limit";
+    *fake.failing.borrow_mut() = Some(LookupError::Failed(limit.into()));
+    h.install(&fake, Lang::Idyll, Some("0.1.0-alpha"))
+        .unwrap_err();
+    *fake.failing.borrow_mut() = None;
+    h.install(&fake, Lang::Meadow, Some("nightly")).unwrap();
+    *fake.failing.borrow_mut() = Some(LookupError::Failed(limit.into()));
+    let out = h.install(&fake, Lang::Idyll, Some("0.1.0-alpha"));
+    assert!(out.is_ok(), "{out:?}");
+    let have = default_build(&h.home, Lang::Idyll).unwrap();
+    assert_eq!(have.record.as_ref().unwrap().name, None);
+    // Asked for again, still during the 403.
+    let err = h
+        .install(&fake, Lang::Idyll, Some("0.1.0-alpha"))
+        .unwrap_err();
+    assert!(err.contains("could not tell whether"), "{err}");
+    // A meadow version tag never moves, and is the same build all the same.
+    fake.meadow("v0.4.0", Some("v0.4.0"), true);
+    *fake.failing.borrow_mut() = None;
+    h.install(&fake, Lang::Meadow, Some("0.4.0")).unwrap();
+    let record = toolchain_dir(&h.home, Lang::Meadow, "stable-0.4.0").join(crate::RECORD);
+    // As an install from before named releases recorded it.
+    std::fs::write(&record, "release v0.4.0\nwhole\n").unwrap();
+    std::fs::write(crate::provenance_file(&h.home), "release v0.4.0\nwhole\n").unwrap();
+    *fake.failing.borrow_mut() = Some(LookupError::Failed(limit.into()));
+    assert!(
+        !h.install(&fake, Lang::Meadow, Some("0.4.0"))
+            .unwrap()
+            .changed
+    );
+}
+
+#[test]
+fn the_sweep_takes_only_what_meadowup_put_aside() {
+    let fake = Fake::new();
+    fake.meadow("v0.4.0", Some("v0.4.0"), true);
+    let mut h = Home::new("sweep-bin");
+    let bin = h.bin();
+    // A home shared with other programs, whose own `.old` directories are
+    // in bin.
+    write(&bin.join("project.old/data"), "mine");
+    write(&bin.join(".cache.old-mine/data"), "mine");
+    write(&bin.join("lib.old/Std/Meadow.toml"), "x");
+    write(
+        &bin.join(".lib.old-0123456789abcdef0123456789abcdef/Std/Meadow.toml"),
+        "x",
+    );
+    h.install(&fake, Lang::Meadow, None).unwrap();
+    assert!(bin.join("project.old/data").is_file());
+    assert!(bin.join(".cache.old-mine/data").is_file());
+    assert!(!bin.join("lib.old").exists());
+    assert!(
+        !bin.join(".lib.old-0123456789abcdef0123456789abcdef")
+            .exists()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bin_that_is_a_link_is_not_swept() {
+    let fake = Fake::new();
+    fake.meadow("v0.4.0", Some("v0.4.0"), true);
+    let mut h = Home::new("sweep-linked-bin");
+    let elsewhere = scratch_dir("meadowup-sweep-elsewhere").unwrap();
+    write(&elsewhere.join("lib.old/data"), "mine");
+    write(
+        &elsewhere.join(".x.old-0123456789abcdef0123456789abcdef/data"),
+        "mine",
+    );
+    std::os::unix::fs::symlink(&*elsewhere, h.bin()).unwrap();
+    h.install(&fake, Lang::Meadow, None).unwrap();
+    assert!(elsewhere.join("lib.old/data").is_file());
+    assert!(
+        elsewhere
+            .join(".x.old-0123456789abcdef0123456789abcdef/data")
+            .is_file()
+    );
+}
+
+#[test]
+fn com0_and_lpt0_are_devices_too() {
+    for bad in ["COM0", "lpt0", "com0.txt"] {
+        assert!(!valid_name(bad), "{bad}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn an_install_that_cannot_replace_a_toolchain_in_use_leaves_no_staging_behind() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fake = Fake::new();
+    fake.meadow("v0.4.0", Some("v0.4.0"), true);
+    let mut h = Home::new("staging-leak");
+    h.install(&fake, Lang::Meadow, None).unwrap();
+    // A file of it held open, sharing nothing: the directory cannot be
+    // moved aside, as a toolchain whose program is running may not be.
+    let dir = toolchain_dir(&h.home, Lang::Meadow, "stable-0.4.0");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(dir.join(meadow_name()))
+        .unwrap();
+    let req = Request {
+        wanted: Some("0.4.0".into()),
+        force: true,
+        ..Request::new(Lang::Meadow)
+    };
+    let err = h.run(&fake, |m| m.install(&req)).unwrap_err();
+    drop(held);
+    assert!(err.contains("could not move"), "{err}");
+    let left: Vec<String> = std::fs::read_dir(lang_dir(&h.home, Lang::Meadow))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        left.iter()
+            .all(|n| !n.ends_with(".new") && !n.contains(".new.old-")),
+        "{left:?}"
+    );
+    assert!(dir.join(meadow_name()).is_file());
 }

@@ -159,8 +159,8 @@ pub fn dated(name: &str) -> Option<Dated<'_>> {
 ///
 /// Not hidden (`.`), which is how a directory being laid out or taken away
 /// is named; not ending in `.old`, which a meadowup before named one being
-/// taken away; not a name Windows keeps for a device (`CON`, `NUL`, `COM1`,
-/// with or without an extension), nor ending in a `.`, which Windows drops;
+/// taken away; not a name Windows keeps for a device (`CON`, `NUL`, `COM0`
+/// to `COM9`, `LPT0` to `LPT9`, with or without an extension), nor ending in a `.`, which Windows drops;
 /// and not, in any case, since a file system may not tell cases apart, the
 /// name of a file kept beside the toolchains or a channel's name.
 pub fn valid_name(name: &str) -> bool {
@@ -176,7 +176,7 @@ pub fn valid_name(name: &str) -> bool {
     let stem = lower.split('.').next().unwrap_or_default();
     let numbered = |prefix: &str| {
         stem.strip_prefix(prefix)
-            .is_some_and(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9'))
+            .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
     };
     !(matches!(stem, "con" | "prn" | "aux" | "nul") || numbered("com") || numbered("lpt"))
 }
@@ -324,14 +324,25 @@ impl Build {
         }
     }
 
-    /// Whether it was installed from a tag that moves: one it is told from
-    /// the next build of by the commit in its release's name.
-    fn moving(&self) -> bool {
-        self.dated().is_some()
-            || self
-                .record
-                .as_ref()
-                .is_some_and(|r| r.provenance == Provenance::Release(NIGHTLY_TAG.to_string()))
+    /// Whether it is known to be a build of a tag that does not move:
+    /// GitHub named its release, and the name says no commit; or, recorded
+    /// without a name, it is one of Meadow's version tags, which never move.
+    /// A build recorded without its release's name when GitHub would not
+    /// say it is otherwise not known to be either.
+    fn known_fixed(&self) -> bool {
+        let Some(r) = &self.record else {
+            return false;
+        };
+        let Provenance::Release(tag) = &r.provenance else {
+            return false;
+        };
+        if tag == NIGHTLY_TAG {
+            return false;
+        }
+        match &r.name {
+            Some(name) => dated(name).is_none(),
+            None => self.lang == Lang::Meadow && fixed_version(tag).is_some(),
+        }
     }
 
     /// The build `release` would be, before it is downloaded: enough to ask
@@ -496,8 +507,6 @@ fn newest<'a>(builds: impl Iterator<Item = &'a Build>) -> Option<&'a Build> {
 /// Why a `requires` file could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Unread {
-    /// Whether it is to be refused, rather than taken to ask nothing.
-    refused: bool,
     said: String,
 }
 
@@ -512,23 +521,17 @@ fn requires_in(dir: &Path, lang: Lang) -> Result<Requires, Unread> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Requires::default()),
         Err(e) => {
             return Err(Unread {
-                refused: false,
                 said: format!("could not read {}: {e}", file.display()),
             });
         }
     };
     match requires::decode(&bytes) {
-        Ok(text) => Ok(requires::parse(text)),
-        Err(requires::Unreadable::Utf16) => Err(Unread {
-            refused: true,
+        Ok(text) => Ok(requires::parse(&text)),
+        Err(encoding) => Err(Unread {
             said: format!(
-                "{} is UTF-16 text, and a `{name}` file is to be UTF-8",
+                "{} is {encoding} text, and a `{name}` file is to be UTF-8",
                 file.display()
             ),
-        }),
-        Err(requires::Unreadable::NotUtf8) => Err(Unread {
-            refused: false,
-            said: format!("{} is not UTF-8 text", file.display()),
         }),
     }
 }
@@ -717,11 +720,85 @@ impl<'a> Manager<'a> {
     }
 
     /// Remove what was moved aside to be removed, and could not be then,
-    /// where it can be now: see [`toolchain::sweep`].
-    fn tidy(&self) {
-        toolchain::sweep(&self.bin());
+    /// where it can be now (see [`toolchain::sweep`]); and give a toolchain
+    /// an earlier meadowup named as no toolchain is now named a name it can
+    /// have.
+    fn tidy(&mut self) {
+        toolchain::sweep(&self.bin(), |n| n == "lib.old");
         for lang in Lang::all() {
-            toolchain::sweep(&lang_dir(&self.home, lang));
+            toolchain::sweep(&lang_dir(&self.home, lang), |n| {
+                n.strip_suffix(".old").is_some_and(valid_name)
+            });
+            self.rename_unnamed(lang);
+        }
+    }
+
+    /// A meadowup before this one named a nightly whose release's name did
+    /// not say its day and commit `nightly`, a channel's name, which
+    /// [`valid_name`] now refuses: such a toolchain would be neither listed
+    /// nor removed. It is renamed for what its record says it is, or
+    /// `legacy-nightly`, and the default file with it.
+    fn rename_unnamed(&mut self, lang: Lang) {
+        let dir = lang_dir(&self.home, lang);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let Some(old) = e.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let real_dir = e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink());
+            if !real_dir
+                || !["nightly", "stable"]
+                    .iter()
+                    .any(|c| old.eq_ignore_ascii_case(c))
+                || !e.path().join(lang.exe()).is_file()
+            {
+                continue;
+            }
+            let named = match read_record(&e.path().join(crate::RECORD)) {
+                Some(Record {
+                    provenance: Provenance::Release(tag),
+                    name,
+                    ..
+                }) => toolchain_name(&tag, name.as_deref()),
+                _ => String::new(),
+            };
+            let new = if valid_name(&named) {
+                named
+            } else {
+                format!("legacy-{}", old.to_ascii_lowercase())
+            };
+            let dest = dir.join(&new);
+            if dest.exists() {
+                self.warn(format!(
+                    "{} toolchain `{old}` cannot be renamed {new}, as there is one of that \
+                     name already: remove one of them with `meadowup remove {} <name>`",
+                    lang.name(),
+                    lang.name()
+                ));
+                continue;
+            }
+            if let Err(e) = std::fs::rename(e.path(), &dest) {
+                self.warn(format!(
+                    "could not rename {} toolchain `{old}` {new}: {e}",
+                    lang.name()
+                ));
+                continue;
+            }
+            let file = default_file(&self.home, lang);
+            let was_default = std::fs::read_to_string(&file)
+                .is_ok_and(|t| t.lines().next().map(str::trim) == Some(old.as_str()));
+            if was_default {
+                let _ = std::fs::write(
+                    &file,
+                    format!("{new}\n# Written by meadowup: the toolchain in bin.\n"),
+                );
+            }
+            self.info(format!(
+                "renamed {} toolchain `{old}` {new}, as a channel's name is no toolchain's",
+                lang.name()
+            ));
         }
     }
 
@@ -799,14 +876,14 @@ impl<'a> Manager<'a> {
         let had_default = builds.iter().any(|b| b.default);
         let wanted = Build::of_release(lang, release).describe();
 
-        // A build of this tag installed by its commit, when GitHub would not
-        // say which commit the tag is at now: whether it has moved is not
-        // known, and neither "unchanged" nor installing it over again is
-        // right.
+        // A build of this tag that may be of a tag that moves, when GitHub
+        // would not say which commit the tag is at now: whether it has moved
+        // is not known, and neither "unchanged" nor installing it over again
+        // is right.
         if !force
             && let Some(doubt) = &resolved.doubt
             && let Some(have) = builds.iter().find(|b| {
-                b.moving()
+                !b.known_fixed()
                     && b.record
                         .as_ref()
                         .is_some_and(|r| r.provenance == Provenance::Release(release.tag.clone()))
@@ -1021,6 +1098,14 @@ impl<'a> Manager<'a> {
             let _ = toolchain::remove_dir(&staging);
             return Err(e);
         }
+        // From now on the home is meadow's: `uninstall` takes away only
+        // what is in a home so marked (see `crate::uninstall`).
+        if let Err(e) = crate::uninstall::mark(&self.home) {
+            self.warn(format!(
+                "could not mark {} as meadow's ({e}): `meadowup uninstall` may not take it away",
+                self.home.display()
+            ));
+        }
 
         let mut outcome = Outcome {
             build: Build {
@@ -1120,38 +1205,30 @@ impl<'a> Manager<'a> {
                 lang.name()
             ));
         }
-        let req = match requires_in(staging, lang) {
-            Ok(req) => req,
-            Err(Unread {
-                refused: true,
-                said,
-            }) => {
-                return Err(format!(
-                    "{said}: this {} is not installed, as what it needs of meadow cannot be \
-                     read",
-                    lang.name()
-                ));
-            }
-            Err(Unread { said, .. }) => {
-                self.warn(format!(
-                    "{said}, so this {} is taken to need nothing of meadow, which may be \
-                     wrong: if it will not run, install the meadow it needs yourself",
-                    lang.name()
-                ));
-                Requires::default()
-            }
-        };
+        // What it needs of meadow is read, or it is not installed: taken to
+        // need nothing, it would be run with whatever meadow is the default.
+        let req = requires_in(staging, lang).map_err(|Unread { said }| {
+            format!(
+                "{said}: this {} is not installed, as what it needs of meadow cannot be read",
+                lang.name()
+            )
+        })?;
+        if req.any.is_empty() && !req.ignored.is_empty() {
+            return Err(format!(
+                "not one line of this {}'s `{file}` is understood by this meadowup ({}), so \
+                 what it needs of meadow is not known, and it is not installed: a newer \
+                 meadowup (`meadowup update`) may read it",
+                lang.name(),
+                req.ignored
+                    .iter()
+                    .map(|l| format!("`{l}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         for line in &req.ignored {
             self.warn(format!(
                 "`{line}` in its `{file}` is not understood by this meadowup, and is passed over"
-            ));
-        }
-        if req.any.is_empty() && !req.ignored.is_empty() {
-            self.warn(format!(
-                "NOT ONE line of this {}'s `{file}` is understood by this meadowup, so it is \
-                 taken to need nothing of meadow, which is surely wrong: a newer meadowup \
-                 (`meadowup update`) may read it, or install the meadow it needs yourself",
-                lang.name()
             ));
         }
         Ok(req)

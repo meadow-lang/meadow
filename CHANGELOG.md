@@ -533,49 +533,86 @@ last release is under _Unreleased_.
     <channel>` could pick it, and taking away a toolchain called `X` first
     deleted any `X.old`, which could be another toolchain. What is put
     aside is removed by a later run once nothing holds it, and `remove`
-    says that some of it was left rather than that it was all removed. Of
-    two builds alike, `default <channel>` picks the same one whatever order
-    they are listed in.
+    says that some of it was left rather than that it was all removed. Only
+    what meadowup put aside is ever removed so: a directory of the hidden
+    name exactly, or one an earlier meadowup left (`bin/lib.old`, a
+    toolchain's `<name>.old`), and never anything in a `bin` that is a link.
+    Of two builds alike, `default <channel>` picks the same one whatever
+    order they are listed in.
   - A release GitHub will not say anything of -- its API's rate limit, or
     no network -- is no longer reported unchanged when it is a tag that
     moves, nor a download that then fails reported as a missing build: the
     lookup's error is said, and for a 403, that it is most likely the rate
-    limit, which `GITHUB_TOKEN` raises.
-  - `GITHUB_TOKEN` is handed to `curl` in a file of this run's own,
-    readable by its owner alone and deleted afterwards, rather than on its
-    command line, which any user of the machine can read. `curl` is held to
-    HTTPS, redirects included.
-  - An Idyll's `requires` file saved as UTF-16 is refused with an error,
-    rather than read as asking nothing of meadow; one that is not UTF-8 is
-    warned of; a UTF-8 byte-order mark is fine. A language's name and
-    `nightly` are read in any case, a date must be a day there is, and a
-    file none of whose lines is understood is warned of plainly.
+    limit, which `GITHUB_TOKEN` raises. A build installed by its tag alone
+    while GitHub would not answer is not taken for unchanged either, unless
+    it is one of Meadow's version tags, which never move.
+  - `GITHUB_TOKEN` is handed to `curl` on its standard input, a pipe,
+    rather than on its command line, which any user of the machine can
+    read, and no file holding it is ever written. `curl` is run with `-q`,
+    so that a `~/.curlrc` asking for `verbose` cannot have it print the
+    token, and the token is blotted out of anything curl says that meadowup
+    shows. `curl` is held to HTTPS, redirects included. `meadowup-init.sh`
+    hands curl the token the same way.
+  - On Windows, `curl` and `tar` are run from the system directory, by their
+    whole paths, rather than looked for first beside meadowup -- for a
+    meadowup just downloaded, the downloads folder, where a `curl.exe`
+    anyone put there would have run and been handed the token.
+  - An Idyll's `requires` file saved as UTF-16 or UTF-32 is refused with an
+    error naming the encoding, rather than read as asking nothing of meadow;
+    other bytes that are not UTF-8 are read for the ASCII the file is
+    written in; a UTF-8 byte-order mark is fine. A language's name and
+    `nightly` are read in any case, a version may start with `v` or `V`, a
+    `#` starts a comment anywhere on a line, and a date must be a day there
+    is. An Idyll none of whose `requires` lines is understood is not
+    installed: what meadow it needs is not known.
   - `meadowup uninstall` takes away only what meadowup and meadow put in
-    the home -- `bin`, `toolchains`, `lib`, `std`, `git`, the record files,
-    `env`, and `scripts/install.sh`'s clone in `src` -- and leaves the home,
-    saying what is left, when anything else is in it. It used to delete the
-    whole directory `MEADOW_HOME` named.
+    the home, and leaves the home, naming what is left, when anything else
+    is in it. It used to delete the whole directory `MEADOW_HOME` named,
+    which may be one such as `~/.local` that other programs share, with
+    their own `bin`, `lib` and `git` in it. A home is taken from only if
+    meadowup marked it when it installed
+    there (`.meadowup-home`), or it is an install from before that mark,
+    with the record of its meadow and `bin/meadowup`. In `bin` only the
+    files a toolchain puts there go, and `bin` itself once it is empty; the
+    caches the Rust `meadow` keeps in `lib`, `std` and `git` go only when
+    what is in them is what it keeps there, `src` only when it is
+    `scripts/install.sh`'s clone of Meadow, and `env` only when meadowup
+    wrote it. A link in the home is removed, never what it points to; a
+    home that is itself a link is cleared where it points, and the link
+    removed. A meadowup running from `bin` on Windows is moved aside and
+    named, for a later uninstall to take. `meadowup install` no longer
+    writes over an `env` it did not write.
   - An empty or relative `MEADOW_HOME`, or no home directory to find, is
     refused: it meant the current directory, which `uninstall` then
-    deleted.
-  - The temporary directory a download goes into has a name no one else
-    can guess, is always made new rather than reused, and on Unix is
-    readable by its owner alone, so that another user of a shared `/tmp`
-    cannot make it, or a link where it will be, first.
+    deleted. A home that is not there is made only by an install, and one a
+    failed install made is taken away again: `remove` or `default` with
+    `MEADOW_HOME` mistyped no longer leaves a directory behind.
+  - A download is unpacked in a directory of this run's own in the home's
+    `.tmp`, not in the system's temporary directory: there, other users of
+    the machine could read it -- on Windows, `%TEMP%` set to a shared
+    directory lets them -- or change it between its being checked and
+    installed, and it took space on the system drive when the home was put
+    elsewhere. The directory's name is one no one else can guess, it is
+    always made new rather than reused, and on Unix it is readable by its
+    owner alone.
   - Two meadowups no longer change a home at once: one holds a lock on
     `~/.meadow/.meadowup.lock` while it installs, updates, removes or
     changes a default, and another says so and stops. The lock is the
-    operating system's, so a meadowup that crashes leaves none behind.
+    operating system's, so a meadowup that crashes leaves none behind. On a
+    file system that cannot lock, such as NFS without its lock daemon, that
+    is said, and meadowup goes on as before there was a lock.
   - `meadowup install idyll`, when it installs a meadow for Idyll, no
     longer puts the running meadowup over the newer one that meadow's
     release just placed.
   - An install whose new toolchain could not be moved into place leaves
     nothing of it laid out beside the others.
   - A toolchain is not given a name Windows keeps for a device (`CON`,
-    `NUL`, `COM1` and the rest, with or without an extension), one ending
-    in `.`, or, in any case, the name of a file kept beside the toolchains
-    or of a channel. A nightly from before that does not say its day and
-    commit is called `legacy-nightly` rather than `nightly`.
+    `NUL`, `COM0` to `COM9`, `LPT0` to `LPT9`, with or without an
+    extension), one ending in `.`, or, in any case, the name of a file kept
+    beside the toolchains or of a channel. A nightly from before that does
+    not say its day and commit is called `legacy-nightly` rather than
+    `nightly`, and one an earlier meadowup installed as `nightly` is renamed
+    so, or for what its record says it is.
 - MeadowBoot could call one package's `impl` for another's. An `impl`'s
   dictionary is named by a binder below every binder of the packages its
   own package depends on, so two packages that do not depend on each other

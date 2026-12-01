@@ -251,24 +251,56 @@ fn aside(dir: &Path) -> PathBuf {
     dir.with_file_name(format!(".{name}{ASIDE}{}", crate::unique()))
 }
 
-/// Whether `name` is that of a directory moved aside to be removed: one of
-/// [`aside`]'s, or one a meadowup before it left, `<name>.old`. Nothing that
-/// is kept in `bin` or under `toolchains/` is called either.
-fn is_aside(name: &str) -> bool {
-    (name.starts_with('.') && name.contains(ASIDE)) || name.ends_with(".old")
+/// Whether `name` is one [`aside`] gave a directory called `of`, or with
+/// `None`, a directory of any name: `.<name>.old-<32 hexadecimal digits>`,
+/// exactly. Nothing else is ever taken for one.
+fn is_aside_name(name: &str, of: Option<&str>) -> bool {
+    let Some((before, suffix)) = name.rsplit_once(ASIDE) else {
+        return false;
+    };
+    let Some(was) = before.strip_prefix('.') else {
+        return false;
+    };
+    !was.is_empty()
+        && of.is_none_or(|of| of == was)
+        && suffix.len() == 32
+        && suffix
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+/// Whether `name` is that of the directory `of`, moved aside to be removed
+/// by [`remove_dir`].
+pub fn is_aside_of(name: &str, of: &str) -> bool {
+    is_aside_name(name, Some(of))
 }
 
 /// Remove the directories in `parent` that were moved aside to be removed
 /// and could not be then -- on Windows, because a program in one was
 /// running -- where they can be now. What still cannot be is left for
 /// another time.
-pub fn sweep(parent: &Path) {
+///
+/// Only [`aside`]'s names are taken for them, and what `legacy` says a
+/// meadowup before this one left there: `bin/lib.old`, or a toolchain's
+/// `<name>.old`. `parent` is not looked in when it is a link, nor is
+/// anything in it that is one: what a link points to is not meadowup's.
+pub fn sweep(parent: &Path, legacy: impl Fn(&str) -> bool) {
+    let is_real_dir = |p: &Path| {
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    };
+    if !is_real_dir(parent) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
     for e in entries.flatten() {
-        let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
-        if is_dir && e.file_name().to_str().is_some_and(is_aside) {
+        let is_dir = e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink());
+        let ours = e
+            .file_name()
+            .to_str()
+            .is_some_and(|n| is_aside_name(n, None) || legacy(n));
+        if is_dir && ours {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
@@ -280,7 +312,7 @@ pub fn sweep(parent: &Path) {
 /// a later run removes them (see [`sweep`]).
 pub fn remove_dir(dir: &Path) -> Result<Option<PathBuf>, String> {
     if let Some(parent) = dir.parent() {
-        sweep(parent);
+        sweep(parent, |_| false);
     }
     if std::fs::symlink_metadata(dir).is_err() {
         return Ok(None);

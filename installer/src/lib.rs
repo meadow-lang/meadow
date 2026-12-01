@@ -85,93 +85,6 @@ pub fn home_from(
     }
 }
 
-/// What meadowup and meadow make at the top of a home, and all that
-/// `meadowup uninstall` takes away: anything else there is someone else's.
-///
-/// * `bin`: each language's default toolchain, and meadowup.
-/// * `toolchains`: every toolchain installed ([`toolchains`]).
-/// * `channel`, `toolchain`: the channel meadow follows, and the record of
-///   where the meadow in `bin` came from.
-/// * `env`: what a Unix shell profile sources to find `bin`.
-/// * `lib`, `std`, `git`: the Rust `meadow`'s caches -- the runtime
-///   libraries it builds and the standard library it compiles, the library's
-///   sources as the editor support reads them, and git dependencies.
-/// * [`LOCK`]: what keeps two meadowups from changing a home at once.
-///
-/// `scripts/install.sh` clones the source into `src` when it builds from it;
-/// that is taken away too, when it is that clone ([`is_source_clone`]).
-pub const HOME_ENTRIES: &[&str] = &[
-    "bin",
-    "toolchains",
-    "channel",
-    RECORD,
-    "env",
-    "lib",
-    "std",
-    "git",
-    LOCK,
-];
-
-/// Whether `dir` is the clone of Meadow's source `scripts/install.sh` makes:
-/// a git checkout with the installer in it.
-pub fn is_source_clone(dir: &Path) -> bool {
-    dir.join(".git").exists() && dir.join("installer").join("Cargo.toml").is_file()
-}
-
-/// What `meadowup uninstall` did in a home.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Cleared {
-    /// What was taken away, by name.
-    pub removed: Vec<String>,
-    /// What was not meadow's, and is left: the home with it.
-    pub left: Vec<String>,
-}
-
-/// Take away what meadowup and meadow made in `home` ([`HOME_ENTRIES`]),
-/// answering what else is there. The lock file, and `home` itself once
-/// nothing else is in it, are the caller's to take away when it has let go
-/// of the lock: on Windows a file that is open cannot always be deleted.
-pub fn clear_home(home: &Path) -> Result<Cleared, String> {
-    let mut out = Cleared::default();
-    let mut ours: Vec<&str> = HOME_ENTRIES
-        .iter()
-        .copied()
-        .filter(|e| *e != LOCK)
-        .collect();
-    if is_source_clone(&home.join("src")) {
-        ours.push("src");
-    }
-    for name in ours {
-        let path = home.join(name);
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let done = if meta.is_dir() {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
-        done.map_err(|e| {
-            format!(
-                "could not remove {} ({e}): close any meadow, meadowup or idyll that is \
-                 running, and uninstall again",
-                path.display()
-            )
-        })?;
-        out.removed.push(name.to_string());
-    }
-    out.left = std::fs::read_dir(home)
-        .map(|d| {
-            d.flatten()
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .filter(|n| n != LOCK)
-                .collect()
-        })
-        .unwrap_or_default();
-    out.left.sort();
-    Ok(out)
-}
-
 /// The file `meadowup` holds locked while it changes a home.
 pub const LOCK: &str = ".meadowup.lock";
 
@@ -184,13 +97,40 @@ pub const LOCK: &str = ".meadowup.lock";
 /// The file itself stays, empty, as a name to lock.
 #[derive(Debug)]
 pub struct HomeLock {
-    _file: std::fs::File,
+    file: Option<std::fs::File>,
+    /// Why the home is not locked after all, where it could not be: a file
+    /// system that cannot lock, as some network ones cannot. The caller says
+    /// it, and goes on as before there was a lock.
+    pub warning: Option<String>,
 }
 
-/// Lock `home` against any other meadowup changing it at the same time,
-/// making it if need be. Refused, saying so, when another holds it.
-pub fn lock(home: &Path) -> Result<HomeLock, String> {
-    std::fs::create_dir_all(home).map_err(|e| format!("could not make {}: {e}", home.display()))?;
+impl HomeLock {
+    /// Take the lock file away while the lock is still held, where the
+    /// system allows: then no other meadowup can have locked it in between.
+    /// For `uninstall`, which takes the home away.
+    pub fn remove_file(&self, home: &Path) {
+        if self.file.is_some() {
+            let _ = std::fs::remove_file(home.join(LOCK));
+        }
+    }
+}
+
+/// Lock `home` against any other meadowup changing it at the same time.
+/// Refused, saying so, when another holds it.
+///
+/// With `create`, a home that is not there is made -- for an install, and
+/// nothing else: a command that only changes or removes what is installed,
+/// run with `MEADOW_HOME` mistyped, must not leave a directory behind.
+pub fn lock(home: &Path, create: bool) -> Result<HomeLock, String> {
+    if create {
+        std::fs::create_dir_all(home)
+            .map_err(|e| format!("could not make {}: {e}", home.display()))?;
+    } else if !home.is_dir() {
+        return Err(format!(
+            "nothing is installed in {}: there is no such directory (is MEADOW_HOME right?)",
+            home.display()
+        ));
+    }
     let path = home.join(LOCK);
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -199,21 +139,39 @@ pub fn lock(home: &Path) -> Result<HomeLock, String> {
         .truncate(false)
         .open(&path)
         .map_err(|e| format!("could not open {}: {e}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(HomeLock { _file: file }),
+    let tried = file.try_lock();
+    locked(file, tried, &path, home)
+}
+
+/// The lock on `home`'s lock file `path`, `file`, as trying it went.
+fn locked(
+    file: std::fs::File,
+    tried: Result<(), std::fs::TryLockError>,
+    path: &Path,
+    home: &Path,
+) -> Result<HomeLock, String> {
+    match tried {
+        Ok(()) => Ok(HomeLock {
+            file: Some(file),
+            warning: None,
+        }),
         Err(std::fs::TryLockError::WouldBlock) => Err(format!(
             "another meadowup is changing {} (it holds {}): let it finish, then run this again",
             home.display(),
             path.display()
         )),
-        // A file system that cannot lock -- some network ones -- is used
-        // as it was before there was a lock.
-        Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
-            Ok(HomeLock { _file: file })
-        }
-        Err(std::fs::TryLockError::Error(e)) => {
-            Err(format!("could not lock {}: {e}", path.display()))
-        }
+        // A file system that cannot lock -- NFS without its lock daemon
+        // answers ENOLCK, others that it is unsupported -- is used as it was
+        // before there was a lock, and that is said.
+        Err(std::fs::TryLockError::Error(e)) => Ok(HomeLock {
+            file: None,
+            warning: Some(format!(
+                "could not lock {} ({e}), so nothing stops another meadowup changing {} at \
+                 the same time",
+                path.display(),
+                home.display()
+            )),
+        }),
     }
 }
 
@@ -426,6 +384,15 @@ pub fn bin_dir(home: &Path) -> PathBuf {
     home.join("bin")
 }
 
+/// A line of the file [`env_file`] is, by which it is told from a file of
+/// the same name that meadowup did not write.
+pub const ENV_COMMENT: &str = "# Adds meadow to PATH. Sourced from your shell profile.";
+
+/// Whether `file` is the one meadowup writes for a shell profile to source.
+pub fn is_env_file(file: &Path) -> bool {
+    std::fs::read_to_string(file).is_ok_and(|t| t.lines().any(|l| l.trim() == ENV_COMMENT))
+}
+
 /// The shell fragment a Unix profile sources. Rustup's `~/.cargo/env`, and for
 /// the same reason: one line in a profile that keeps working when the rest of
 /// this changes.
@@ -470,26 +437,68 @@ pub fn valid_tag(tag: &str) -> bool {
         && !tag.contains("..")
 }
 
-/// A directory of this run's own, under the system's temporary one, removed
-/// when the [`Scratch`] is dropped.
+/// meadowup's scratch directory in a home: where a download is unpacked.
+pub const SCRATCH: &str = ".tmp";
+
+/// A directory of this run's own in `home`'s scratch directory, [`SCRATCH`],
+/// removed when the [`Scratch`] is dropped: what is downloaded is unpacked
+/// there.
+///
+/// In the home rather than the system's temporary directory, which other
+/// users of the machine share -- on Windows, `%TEMP%` set to a directory of
+/// the machine's lets them read what is put there, and change it between
+/// its being checked and copied -- and which is on the system drive, when
+/// the home may have been put elsewhere for want of room there. The
+/// scratch directory is made readable by its owner alone on Unix, and
+/// refused if it is a link.
+pub fn scratch_in(home: &Path, prefix: &str) -> Result<Scratch, String> {
+    std::fs::create_dir_all(home).map_err(|e| format!("could not make {}: {e}", home.display()))?;
+    let base = home.join(SCRATCH);
+    match private_dir().create(&base) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("could not make {}: {e}", base.display())),
+    }
+    let meta = std::fs::symlink_metadata(&base)
+        .map_err(|e| format!("could not read {}: {e}", base.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "{} is not a directory of meadowup's own (it is a link, or a file): move it \
+             away, and run this again",
+            base.display()
+        ));
+    }
+    new_dir_in(&base, prefix)
+}
+
+/// A directory builder that makes one directory, readable by its owner
+/// alone on Unix.
+fn private_dir() -> std::fs::DirBuilder {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut make = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    make
+}
+
+/// A directory of this run's own under the system's temporary one, removed
+/// when the [`Scratch`] is dropped: for tests, and for what is not a
+/// download. Made as [`scratch_in`] makes one.
+pub fn scratch_dir(prefix: &str) -> Result<Scratch, String> {
+    new_dir_in(&std::env::temp_dir(), prefix)
+}
+
+/// A new directory in `base`, named `<prefix>-<32 hexadecimal digits>`.
 ///
 /// Each call has a directory of its own, so that an install that fetches two
-/// releases -- an Idyll and the Meadow it needs -- keeps both.
-///
-/// The system's temporary directory is shared with every user of the
-/// machine, so the name is one no one else could have guessed, and the
-/// directory is made new -- never one that is there already, which someone
-/// else could have made, or put a link at -- and on Unix, readable by its
-/// owner alone.
-pub fn scratch_dir(prefix: &str) -> Result<Scratch, String> {
-    let base = std::env::temp_dir();
+/// releases -- an Idyll and the Meadow it needs -- keeps both. The name is
+/// one no one else could have guessed, and the directory is made new --
+/// never one that is there already, which someone else could have made, or
+/// put a link at -- and on Unix, readable by its owner alone.
+fn new_dir_in(base: &Path, prefix: &str) -> Result<Scratch, String> {
     for _ in 0..8 {
         let dir = base.join(format!("{prefix}-{}", unique()));
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut make = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
-        match make.create(&dir) {
+        match private_dir().create(&dir) {
             Ok(()) => return Ok(Scratch(dir)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("could not make {}: {e}", dir.display())),
@@ -566,6 +575,7 @@ pub mod requires;
 pub mod toolchain;
 pub mod toolchains;
 pub mod ui;
+pub mod uninstall;
 
 /// True when this process owns its console, which on Windows means it was
 /// double-clicked rather than run from a shell.
@@ -775,6 +785,17 @@ pub mod path {
         /// It guards against adding the directory twice, so re-sourcing it --
         /// which a shell does on every new terminal -- does not grow `PATH`.
         fn write_env(home: &Path) -> Result<(), String> {
+            let file = env_file(home);
+            // A home shared with other programs may have an `env` of its
+            // own, which is not meadowup's to replace.
+            if file.exists() && !super::super::is_env_file(&file) {
+                return Err(format!(
+                    "{} is there already, and meadowup did not write it, so it is left as \
+                     it is: add {} to your PATH yourself",
+                    file.display(),
+                    bin_dir(home).display()
+                ));
+            }
             let bin = bin_dir(home);
             let text = format!(
                 "#!/bin/sh\n\
@@ -785,7 +806,6 @@ pub mod path {
                  esac\n",
                 bin = bin.display()
             );
-            let file = env_file(home);
             if let Some(parent) = file.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("could not make {}: {e}", parent.display()))?;
@@ -870,7 +890,9 @@ pub mod path {
                     .map_err(|e| format!("could not write {}: {e}", profile.display()))?;
                 touched = true;
             }
-            let _ = std::fs::remove_file(env_file(home));
+            if super::super::is_env_file(&env_file(home)) {
+                let _ = std::fs::remove_file(env_file(home));
+            }
             Ok(touched)
         }
     }
@@ -1015,63 +1037,79 @@ mod home_tests {
     #[test]
     fn a_home_is_changed_by_one_meadowup_at_a_time() {
         let home = scratch_dir("meadowup-lock").unwrap();
-        let held = lock(&home).unwrap();
-        let err = lock(&home).unwrap_err();
+        let held = lock(&home, false).unwrap();
+        assert!(held.warning.is_none());
+        let err = lock(&home, false).unwrap_err();
         assert!(err.contains("another meadowup is changing"), "{err}");
         drop(held);
         // Let go of, it is there to take again.
-        let again = lock(&home).unwrap();
+        let again = lock(&home, false).unwrap();
         drop(again);
     }
 
     #[test]
-    fn uninstalling_takes_away_only_what_meadow_made() {
-        let home = scratch_dir("meadowup-clear").unwrap();
-        for dir in [
-            "bin/lib/Std",
-            "toolchains/meadow/stable-0.4.0",
-            "git/db",
-            "lib",
-            "std/0.4.0",
-        ] {
-            std::fs::create_dir_all(home.join(dir)).unwrap();
-        }
-        for file in ["bin/meadow", "channel", "toolchain", "env", "notes.txt"] {
-            std::fs::write(home.join(file), "x").unwrap();
-        }
-        std::fs::create_dir_all(home.join("projects/mine")).unwrap();
-        // A `src` that is not install.sh's clone is someone else's too.
-        std::fs::create_dir_all(home.join("src")).unwrap();
-        std::fs::write(home.join("src/main.rs"), "fn main() {}").unwrap();
+    fn only_an_install_makes_a_home_that_is_not_there() {
+        let base = scratch_dir("meadowup-lock-new").unwrap();
+        let mistyped = base.join("not-a-home");
+        let err = lock(&mistyped, false).unwrap_err();
+        assert!(err.contains("is MEADOW_HOME right?"), "{err}");
+        assert!(!mistyped.exists(), "a home was made");
+        lock(&mistyped, true).unwrap();
+        assert!(mistyped.join(LOCK).is_file());
+    }
 
-        let cleared = clear_home(&home).unwrap();
-        assert_eq!(cleared.left, ["notes.txt", "projects", "src"]);
-        for gone in [
-            "bin",
-            "toolchains",
-            "git",
-            "lib",
-            "std",
-            "channel",
-            "toolchain",
-            "env",
-        ] {
-            assert!(!home.join(gone).exists(), "{gone} was left");
-        }
-        assert_eq!(
-            std::fs::read_to_string(home.join("notes.txt")).unwrap(),
-            "x"
-        );
+    #[test]
+    fn a_file_system_that_cannot_lock_is_warned_of_and_used() {
+        let home = scratch_dir("meadowup-lock-nfs").unwrap();
+        let file = std::fs::File::create(home.join(LOCK)).unwrap();
+        // NFS without its lock daemon: ENOLCK, which is not `Unsupported`.
+        let nolck = std::io::Error::other("No locks available (os error 37)");
+        let held = locked(
+            file,
+            Err(std::fs::TryLockError::Error(nolck)),
+            &home.join(LOCK),
+            &home,
+        )
+        .unwrap();
+        let said = held.warning.unwrap();
+        assert!(said.contains("No locks available"), "{said}");
+        let file = std::fs::File::create(home.join(LOCK)).unwrap();
+        let err = locked(
+            file,
+            Err(std::fs::TryLockError::WouldBlock),
+            &home.join(LOCK),
+            &home,
+        )
+        .unwrap_err();
+        assert!(err.contains("another meadowup"), "{err}");
+    }
 
-        // install.sh's clone is meadow's, and goes.
-        let home = scratch_dir("meadowup-clear-src").unwrap();
-        std::fs::create_dir_all(home.join("src/.git")).unwrap();
-        std::fs::create_dir_all(home.join("src/installer")).unwrap();
-        std::fs::write(home.join("src/installer/Cargo.toml"), "").unwrap();
-        std::fs::create_dir_all(home.join("bin")).unwrap();
-        let cleared = clear_home(&home).unwrap();
-        assert!(cleared.left.is_empty(), "{:?}", cleared.left);
-        assert!(cleared.removed.contains(&"src".to_string()));
+    #[test]
+    fn a_download_is_unpacked_in_the_home_not_a_shared_directory() {
+        let home = scratch_dir("meadowup-scratch-home").unwrap();
+        let a = scratch_in(&home, "meadowup-install").unwrap();
+        assert_eq!(a.parent(), Some(home.join(SCRATCH).as_path()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode();
+            assert_eq!(mode(&home.join(SCRATCH)) & 0o077, 0);
+            assert_eq!(mode(&a) & 0o077, 0);
+        }
+        drop(a);
+        assert_eq!(std::fs::read_dir(home.join(SCRATCH)).unwrap().count(), 0);
+        // A scratch directory that is a link, or not a directory, is refused.
+        let other = scratch_dir("meadowup-scratch-file").unwrap();
+        std::fs::write(other.join(SCRATCH), "x").unwrap();
+        assert!(scratch_in(&other, "meadowup-install").is_err());
+        #[cfg(unix)]
+        {
+            let linked = scratch_dir("meadowup-scratch-link").unwrap();
+            let target = scratch_dir("meadowup-scratch-target").unwrap();
+            std::os::unix::fs::symlink(&*target, linked.join(SCRATCH)).unwrap();
+            let err = scratch_in(&linked, "meadowup-install").unwrap_err();
+            assert!(err.contains("not a directory of meadowup's own"), "{err}");
+        }
     }
 }
 
