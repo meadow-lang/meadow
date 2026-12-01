@@ -5,25 +5,183 @@
 //! only job is to install another one should not carry a TLS stack to do it.
 
 use super::ui::Progress;
-use super::{Scratch, scratch_dir, valid_tag};
-use std::io::Read;
+use super::{Scratch, scratch_in, valid_tag};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-/// A request to GitHub's API for `url`.
+/// The system's own `curl` or `tar`.
 ///
-/// With the token in `GITHUB_TOKEN`, where it is set: a CI job's unnamed
-/// requests share its runner's address's rate limit, which a busy provider's
-/// runners use up, and then GitHub answers 403.
-fn api(url: &str) -> Command {
-    let mut curl = Command::new(curl());
-    curl.args(["-fsSL", "-H", "Accept: application/vnd.github+json"]);
-    if let Some(token) = std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty()) {
-        curl.arg("-H").arg(format!("Authorization: Bearer {token}"));
+/// On Windows, by its whole path in the system directory, which ships both
+/// (Windows 10 1803 and later): run by its name alone, a program is looked
+/// for first in the directory of the one running it -- for a meadowup just
+/// downloaded, the downloads folder, where a `curl.exe` anyone put there
+/// would run, and be handed the token. Elsewhere, from the `PATH`, as a
+/// program the system's own is: there is no one place every system keeps
+/// them.
+pub fn tool(name: &str) -> Result<PathBuf, String> {
+    if cfg!(windows) {
+        let root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|r| r.is_absolute())
+            .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+        let path = root.join("System32").join(format!("{name}.exe"));
+        if !path.is_file() {
+            return Err(format!(
+                "{} is not there: meadowup uses the {name} Windows ships with, from \
+                 Windows 10 version 1803 on",
+                path.display()
+            ));
+        }
+        Ok(path)
+    } else {
+        Ok(PathBuf::from(name))
     }
-    curl.arg(url);
-    curl
+}
+
+/// `curl`, run with what every call here asks of it: no `.curlrc` (`-q`,
+/// which only works first), whose `verbose` would write the request's
+/// headers -- the token among them -- where meadowup says them; fail on an
+/// HTTP error, follow redirects, say only errors; and over HTTPS alone,
+/// redirects included, so that nothing fetched can have been changed on the
+/// way.
+fn curl_https() -> Result<Command, String> {
+    let mut curl = Command::new(tool("curl")?);
+    curl.args([
+        "-q",
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+    ]);
+    Ok(curl)
+}
+
+/// The token in `GITHUB_TOKEN`, if one is set.
+fn token() -> Option<String> {
+    std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty())
+}
+
+/// Run `curl`, answering what it wrote. With a token, it is told to read a
+/// header from its standard input (`-H @-`), which is a pipe of this
+/// process's own, and is handed the token's `Authorization` header there:
+/// named on its command line, the token would be anyone's to read on Linux
+/// and macOS (`/proc/<pid>/cmdline`, `ps`), and written to a file, it could
+/// be left on disk by a meadowup that was killed. `curl` must not have been
+/// given its URL yet, as `-H` is put after what it was given.
+fn run_with_token(mut curl: Command, url: &str, token: Option<&str>) -> Result<Output, String> {
+    if token.is_some_and(|t| t.contains(['\r', '\n'])) {
+        return Err("GITHUB_TOKEN holds a line break, so it is not a token".to_string());
+    }
+    ask_for_token(&mut curl, url, token.is_some());
+    let mut child = curl
+        .spawn()
+        .map_err(|e| format!("could not run curl: {e}"))?;
+    if let Some(token) = token
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        // A header is far less than a pipe holds, and curl reads it before
+        // it writes anything, so this cannot wait on curl.
+        let _ = stdin.write_all(format!("Authorization: Bearer {token}\n").as_bytes());
+    }
+    child
+        .wait_with_output()
+        .map_err(|e| format!("could not wait for curl: {e}"))
+}
+
+/// Give `curl` its URL, and with `token`, have it read a header from its
+/// standard input, a pipe; and its other outputs piped too.
+fn ask_for_token(curl: &mut Command, url: &str, token: bool) {
+    if token {
+        curl.args(["-H", "@-"]);
+    }
+    curl.arg(url)
+        .stdin(if token { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+}
+
+/// What `curl` said, fit to be shown: an `Authorization` header in it, as a
+/// `.curlrc` asking for `verbose` would have it say, and the token anywhere,
+/// are blotted out.
+fn redact(said: &str, token: Option<&str>) -> String {
+    let lines: Vec<String> = said
+        .lines()
+        .map(|l| {
+            if l.to_ascii_lowercase().contains("authorization:") {
+                "[a line naming the token, left out]".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    let mut out = lines.join("\n");
+    if let Some(t) = token.filter(|t| t.len() >= 4) {
+        out = out.replace(t, "[GITHUB_TOKEN]");
+    }
+    out
+}
+
+/// Why a release could not be looked up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LookupError {
+    /// GitHub says there is no such release: none published yet, or a tag
+    /// that names none.
+    Missing(String),
+    /// GitHub could not be asked, or would not say: the network, or its rate
+    /// limit. Whether the release is there is not known.
+    Failed(String),
+}
+
+impl std::fmt::Display for LookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LookupError::Missing(s) | LookupError::Failed(s) => f.write_str(s),
+        }
+    }
+}
+
+impl From<LookupError> for String {
+    fn from(e: LookupError) -> String {
+        e.to_string()
+    }
+}
+
+/// What a failed lookup of the release `tag` (`None`: the latest) of `repo`
+/// was, from what `curl -f` said on its standard error.
+fn lookup_failure(repo: &str, tag: Option<&str>, said: &str, token_set: bool) -> LookupError {
+    let what = match tag {
+        None => "the latest release".to_string(),
+        Some(tag) => format!("the {tag} release"),
+    };
+    let said = said.trim();
+    // `curl -f` says the status, and a 404 is a release that is not there.
+    if said.contains("error: 404") {
+        return LookupError::Missing(match tag {
+            None => format!("{repo} has published no release yet"),
+            Some(tag) => format!("{repo} has published no release tagged {tag}"),
+        });
+    }
+    if said.contains("error: 401") {
+        return LookupError::Failed(format!(
+            "GitHub would not take the token in GITHUB_TOKEN to say what {what} of {repo} \
+             is ({said}): it may have expired or been revoked; set a good one, or unset it"
+        ));
+    }
+    if said.contains("error: 403") || said.contains("error: 429") {
+        let hint = if token_set {
+            "the token in GITHUB_TOKEN may have expired, or used up its own limit"
+        } else {
+            "set GITHUB_TOKEN to a GitHub token to raise it"
+        };
+        return LookupError::Failed(format!(
+            "GitHub refused to say what {what} of {repo} is ({said}): most likely its \
+             rate limit, which requests without a token reach soon; {hint}"
+        ));
+    }
+    LookupError::Failed(format!("could not ask GitHub for {what} of {repo}: {said}"))
 }
 
 /// A published release, as GitHub describes it.
@@ -76,7 +234,7 @@ impl Release {
 pub trait Releases {
     /// The release `tag` of `repo`, or with `None` its newest -- the newest
     /// that is not a pre-release, which is what `/releases/latest` answers.
-    fn lookup(&self, repo: &str, tag: Option<&str>) -> Result<Release, String>;
+    fn lookup(&self, repo: &str, tag: Option<&str>) -> Result<Release, LookupError>;
 
     /// Download and unpack `asset` of the release `tag` of `repo`,
     /// answering the directory it was unpacked into, removed when it is
@@ -84,16 +242,30 @@ pub trait Releases {
     fn fetch(&self, repo: &str, tag: &str, asset: &str) -> Result<Scratch, String>;
 }
 
-/// Releases on GitHub, through `curl` and `tar`.
-pub struct GitHub;
+/// Releases on GitHub, through `curl` and `tar`, downloaded into the
+/// scratch directory of a home (see [`crate::scratch_in`]).
+pub struct GitHub {
+    home: PathBuf,
+}
+
+impl GitHub {
+    /// GitHub's releases, for installing into `home`.
+    pub fn new(home: &Path) -> GitHub {
+        GitHub {
+            home: home.to_path_buf(),
+        }
+    }
+}
 
 impl Releases for GitHub {
-    fn lookup(&self, repo: &str, tag: Option<&str>) -> Result<Release, String> {
+    fn lookup(&self, repo: &str, tag: Option<&str>) -> Result<Release, LookupError> {
         let url = match tag {
             None => format!("https://api.github.com/repos/{repo}/releases/latest"),
             Some(tag) => {
                 if !valid_tag(tag) {
-                    return Err(format!("`{tag}` is not a release tag"));
+                    return Err(LookupError::Missing(format!(
+                        "`{tag}` is not a release tag"
+                    )));
                 }
                 format!("https://api.github.com/repos/{repo}/releases/tags/{tag}")
             }
@@ -102,30 +274,24 @@ impl Releases for GitHub {
             None => "the latest release".to_string(),
             Some(tag) => format!("the {tag} release"),
         };
-        let out = api(&url)
-            .output()
-            .map_err(|e| format!("could not run curl: {e}"))?;
+        // With the token in `GITHUB_TOKEN`, where it is set: a CI job's
+        // unnamed requests share its runner's address's rate limit, which a
+        // busy provider's runners use up, and then GitHub answers 403.
+        let mut curl = curl_https().map_err(LookupError::Failed)?;
+        curl.args(["-H", "Accept: application/vnd.github+json"]);
+        let token = token();
+        let out = run_with_token(curl, &url, token.as_deref()).map_err(LookupError::Failed)?;
         if !out.status.success() {
-            let said = String::from_utf8_lossy(&out.stderr);
-            // `curl -f` says the status, and a 404 is a release that is not
-            // there: none published yet, or a tag that names none.
-            if said.contains("error: 404") {
-                return Err(match tag {
-                    None => format!("{repo} has published no release yet"),
-                    Some(tag) => format!("{repo} has published no release tagged {tag}"),
-                });
-            }
-            return Err(format!(
-                "could not ask GitHub for {what} of {repo}: {}",
-                said.trim()
-            ));
+            let said = redact(&String::from_utf8_lossy(&out.stderr), token.as_deref());
+            return Err(lookup_failure(repo, tag, &said, token.is_some()));
         }
         let body = String::from_utf8_lossy(&out.stdout);
-        Release::from_json(&body).ok_or_else(|| format!("GitHub named no {what} of {repo}"))
+        Release::from_json(&body)
+            .ok_or_else(|| LookupError::Failed(format!("GitHub named no {what} of {repo}")))
     }
 
     fn fetch(&self, repo: &str, tag: &str, asset: &str) -> Result<Scratch, String> {
-        fetch(repo, tag, asset, "meadowup-install").map(|(dir, _)| dir)
+        fetch(repo, tag, asset, &self.home).map(|(dir, _)| dir)
     }
 }
 
@@ -137,7 +303,7 @@ impl Releases for GitHub {
 /// The download is drawn as a progress bar. `curl` does the fetching and this
 /// watches the file grow -- which is all a bar needs, and keeps an HTTP library
 /// out of a program whose only job is installing another one.
-pub fn fetch(repo: &str, tag: &str, asset: &str, into: &str) -> Result<(Scratch, u64), String> {
+pub fn fetch(repo: &str, tag: &str, asset: &str, home: &Path) -> Result<(Scratch, u64), String> {
     if !valid_tag(tag) {
         return Err(format!("`{tag}` is not a release tag"));
     }
@@ -147,14 +313,15 @@ pub fn fetch(repo: &str, tag: &str, asset: &str, into: &str) -> Result<(Scratch,
     // As the release workflows name them: the tag is in the URL, not in the
     // file.
     let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
-    let dir = scratch_dir(into)?;
+    let dir = scratch_in(home, "meadowup-install")?;
     let archive = dir.join(asset);
 
     let total = content_length(&url);
-    let mut child = Command::new(curl())
-        .args(["-fsSL", "-o"])
+    let mut child = curl_https()?
+        .arg("-o")
         .arg(&archive)
         .arg(&url)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -181,23 +348,38 @@ pub fn fetch(repo: &str, tag: &str, asset: &str, into: &str) -> Result<(Scratch,
         if let Some(mut err) = child.stderr.take() {
             let _ = err.read_to_string(&mut said);
         }
+        let said = redact(said.trim(), None);
+        let said = said.as_str();
+        // Only a 404 says the file is not there; anything else is the
+        // network, or GitHub, and says nothing of what the release has.
+        if said.is_empty() || said.contains("error: 404") {
+            return Err(format!(
+                "no build of {tag} for this machine in {repo}.\n\
+                 Looked for {asset}{}",
+                match said {
+                    "" => String::new(),
+                    s => format!(" ({s})"),
+                }
+            ));
+        }
         return Err(format!(
-            "no build of {tag} for this machine in {repo}.\n\
-             Looked for {asset}{}",
-            match said.trim() {
-                "" => String::new(),
-                s => format!(" ({s})"),
-            }
+            "could not download {asset} of the {tag} release of {repo}: {said}"
         ));
     }
     let fetched = grown();
     bar.finish(fetched);
-    unpack(&archive, &dir)?;
+    open(&archive, &dir)?;
     // What is installed is looked for by name under `dir`; the archive
     // itself is not part of what it holds.
     let _ = std::fs::remove_file(&archive);
-    contained(&dir)?;
     Ok((dir, fetched))
+}
+
+/// Unpack the downloaded `archive` into `dir`, and refuse what it held
+/// unless it is all plain files and directories ([`contained`]).
+pub fn open(archive: &Path, dir: &Path) -> Result<(), String> {
+    unpack(archive, dir)?;
+    contained(dir)
 }
 
 /// How long the file at `url` is, when the server says.
@@ -205,8 +387,17 @@ pub fn fetch(repo: &str, tag: &str, asset: &str, into: &str) -> Result<(Scratch,
 /// A release asset redirects to storage elsewhere, so the length that counts is
 /// the last response's -- the first is the redirect's own, which is nothing.
 fn content_length(url: &str) -> Option<u64> {
-    let out = Command::new(curl())
-        .args(["-sIL", url])
+    let out = Command::new(tool("curl").ok()?)
+        .args([
+            "-q",
+            "-sIL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            url,
+        ])
+        .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()?;
@@ -236,7 +427,7 @@ fn lengths(headers: &str) -> Option<u64> {
 /// they made.
 fn unpack(archive: &Path, dir: &Path) -> Result<(), String> {
     // `tar` reads zip files on Windows, where it is bsdtar.
-    let out = Command::new("tar")
+    let out = Command::new(tool("tar")?)
         .arg("-xf")
         .arg(archive)
         .arg("-C")
@@ -253,58 +444,109 @@ fn unpack(archive: &Path, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Refuse what was unpacked into `dir` if any of it is a link.
+/// How deep under the directory it is unpacked into an archive may go. A
+/// release's deepest file is a few directories down; this is far past that,
+/// and far short of what would take a walk long.
+pub const MAX_DEPTH: usize = 64;
+
+/// How many files and directories an archive may hold. A release holds a
+/// few thousand.
+pub const MAX_ENTRIES: usize = 200_000;
+
+/// Refuse what was unpacked into `dir` if any of it is not a plain file or
+/// a directory, or if there is too much of it.
 ///
 /// An archive is a download, and what is installed from it is copied by
 /// following paths: a link in one could point anywhere on the machine, and
-/// the copy would take what it points to. No release has one, so any link
-/// is refused rather than followed or judged.
+/// the copy would take what it points to; a named pipe or a device would
+/// block the copy, or read what is not a file at all. No release has any of
+/// them, so each is refused rather than followed or judged. The walk is a
+/// loop over a list rather than a recursion, and bounded, so that an archive
+/// nested ever deeper fails with an error rather than the stack.
 pub fn contained(dir: &Path) -> Result<(), String> {
-    let entries =
-        std::fs::read_dir(dir).map_err(|e| format!("could not read {}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("could not read {}: {e}", dir.display()))?;
-        let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path)
-            .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "the archive holds a link, {}, which is not installed: \
-                 a release has none",
-                path.display()
-            ));
-        }
-        if meta.is_dir() {
-            contained(&path)?;
+    contained_within(dir, MAX_DEPTH, MAX_ENTRIES)
+}
+
+/// [`contained`], with the bounds given.
+fn contained_within(dir: &Path, max_depth: usize, max_entries: usize) -> Result<(), String> {
+    let mut seen = 0usize;
+    let mut todo = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((here, depth)) = todo.pop() {
+        let entries = std::fs::read_dir(&here)
+            .map_err(|e| format!("could not read {}: {e}", here.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("could not read {}: {e}", here.display()))?;
+            seen += 1;
+            if seen > max_entries {
+                return Err(format!(
+                    "the archive holds more than {max_entries} files, which no release does, \
+                     so it is not installed"
+                ));
+            }
+            let path = entry.path();
+            let kind = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("could not read {}: {e}", path.display()))?
+                .file_type();
+            if kind.is_dir() {
+                if depth + 1 >= max_depth {
+                    return Err(format!(
+                        "the archive nests directories more than {max_depth} deep, which no \
+                         release does, so it is not installed"
+                    ));
+                }
+                todo.push((path, depth + 1));
+            } else if !kind.is_file() {
+                let what = if kind.is_symlink() {
+                    "a link"
+                } else {
+                    "something that is neither a file nor a directory"
+                };
+                return Err(format!(
+                    "the archive holds {what}, {}, which is not installed: a release has none",
+                    path.display()
+                ));
+            }
         }
     }
     Ok(())
 }
 
-/// The file called `name` somewhere under `dir`.
+/// The file called `name` somewhere under `dir`: the shallowest, and of
+/// those the first by name.
 ///
 /// A release archive may hold the binaries at its root or inside one directory
 /// named after the release; looking rather than assuming survives either.
+/// The walk goes no deeper than [`MAX_DEPTH`], and level by level, without
+/// recursion.
 pub fn find(dir: &Path, name: &str) -> Option<PathBuf> {
-    let direct = dir.join(name);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let entries = std::fs::read_dir(dir).ok()?;
-    for e in entries.flatten() {
-        let path = e.path();
-        if path.is_dir()
-            && let Some(found) = find(&path, name)
-        {
-            return Some(found);
+    let mut level = vec![dir.to_path_buf()];
+    for _ in 0..MAX_DEPTH {
+        let mut next = Vec::new();
+        for here in &level {
+            let direct = here.join(name);
+            if direct.is_file() {
+                return Some(direct);
+            }
         }
+        for here in &level {
+            let Ok(entries) = std::fs::read_dir(here) else {
+                continue;
+            };
+            // Not through a link: a link is not part of what is looked in.
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path())
+                .collect();
+            dirs.sort();
+            next.extend(dirs);
+        }
+        if next.is_empty() {
+            return None;
+        }
+        level = next;
     }
     None
-}
-
-/// `curl` on this system.
-fn curl() -> &'static str {
-    if cfg!(windows) { "curl.exe" } else { "curl" }
 }
 
 /// Every string value of the field `name`, in order: the assets' URLs, which
@@ -432,6 +674,257 @@ mod tests {
             let err = contained(&dir).unwrap_err();
             assert!(err.contains("link"), "{err}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unpacked_archive_with_a_pipe_in_it_is_refused_rather_than_read() {
+        let dir = crate::scratch_dir("meadowup-fifo").unwrap();
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::write(dir.join("a/idyll"), "x").unwrap();
+        let made = Command::new("mkfifo")
+            .arg(dir.join("a/requires"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let err = contained(&dir).unwrap_err();
+        assert!(err.contains("neither a file nor a directory"), "{err}");
+        // Nor is one copied, which would wait on it for ever.
+        let into = crate::scratch_dir("meadowup-fifo-copy").unwrap();
+        let err = crate::toolchain::copy_dir(&dir.join("a"), &into).unwrap_err();
+        assert!(err.contains("neither a file nor a directory"), "{err}");
+    }
+
+    #[test]
+    fn an_archive_nested_too_deep_is_refused_without_running_out_of_stack() {
+        let dir = crate::scratch_dir("meadowup-deep").unwrap();
+        let mut deep = dir.to_path_buf();
+        for _ in 0..MAX_DEPTH + 2 {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("idyll"), "x").unwrap();
+        let err = contained(&dir).unwrap_err();
+        assert!(err.contains("more than 64 deep"), "{err}");
+        // And looking in it stops at the same depth.
+        assert_eq!(find(&dir, "idyll"), None);
+
+        // As deep as a release goes is fine.
+        let shallow = crate::scratch_dir("meadowup-shallow").unwrap();
+        let at = shallow.join("meadow-x/lib/Std/src/Data");
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("Map.mw"), "x").unwrap();
+        contained(&shallow).unwrap();
+        assert_eq!(find(&shallow, "Map.mw"), Some(at.join("Map.mw")));
+    }
+
+    #[test]
+    fn an_archive_of_too_many_files_is_refused() {
+        let dir = crate::scratch_dir("meadowup-many").unwrap();
+        for i in 0..12 {
+            std::fs::write(dir.join(format!("f{i}")), "x").unwrap();
+        }
+        assert!(contained_within(&dir, MAX_DEPTH, 12).is_ok());
+        let err = contained_within(&dir, MAX_DEPTH, 11).unwrap_err();
+        assert!(err.contains("more than 11 files"), "{err}");
+    }
+
+    #[test]
+    fn the_shallowest_file_of_a_name_is_found() {
+        let dir = crate::scratch_dir("meadowup-find").unwrap();
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::create_dir_all(dir.join("z")).unwrap();
+        std::fs::write(dir.join("a/b/idyll"), "deep").unwrap();
+        std::fs::write(dir.join("z/idyll"), "shallow").unwrap();
+        assert_eq!(find(&dir, "idyll"), Some(dir.join("z").join("idyll")));
+    }
+
+    #[test]
+    fn a_refused_lookup_is_told_from_a_release_that_is_not_there() {
+        let missing = lookup_failure(
+            "meadow-lang/idyll",
+            Some("v9.9.9"),
+            "curl: (22) The requested URL returned error: 404\n",
+            false,
+        );
+        assert_eq!(
+            missing,
+            LookupError::Missing("meadow-lang/idyll has published no release tagged v9.9.9".into())
+        );
+        let bad_token = lookup_failure(
+            "meadow-lang/idyll",
+            Some("v9.9.9"),
+            "curl: (22) The requested URL returned error: 401\n",
+            true,
+        );
+        assert!(
+            matches!(&bad_token, LookupError::Failed(s) if s.contains("would not take the token")),
+            "{bad_token:?}"
+        );
+        let limited = lookup_failure(
+            "meadow-lang/idyll",
+            Some("nightly"),
+            "curl: (22) The requested URL returned error: 403\n",
+            false,
+        );
+        let LookupError::Failed(said) = &limited else {
+            panic!("{limited:?}");
+        };
+        assert!(said.contains("rate limit"), "{said}");
+        assert!(said.contains("set GITHUB_TOKEN"), "{said}");
+        let with_token = lookup_failure(
+            "meadow-lang/idyll",
+            None,
+            "curl: (22) The requested URL returned error: 403\n",
+            true,
+        );
+        assert!(with_token.to_string().contains("token in GITHUB_TOKEN"));
+        let offline = lookup_failure(
+            "meadow-lang/meadow",
+            None,
+            "curl: (6) Could not resolve host: api.github.com\n",
+            false,
+        );
+        assert!(
+            matches!(&offline, LookupError::Failed(s) if s.contains("Could not resolve host")),
+            "{offline:?}"
+        );
+    }
+
+    #[test]
+    fn curl_is_the_systems_own_held_to_https_and_reads_no_curlrc() {
+        let curl = curl_https().unwrap();
+        let args: Vec<String> = curl
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(args[0], "-q", "-q only works first: {args:?}");
+        assert!(
+            args.windows(2).any(|w| w == ["--proto", "=https"]),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--proto-redir", "=https"]),
+            "{args:?}"
+        );
+        let program = PathBuf::from(curl.get_program());
+        if cfg!(windows) {
+            // Never looked for beside meadowup, where anyone may have put a
+            // `curl.exe`.
+            assert!(program.is_absolute(), "{}", program.display());
+            assert!(
+                program.ends_with(Path::new("System32").join("curl.exe")),
+                "{}",
+                program.display()
+            );
+            assert!(
+                tool("tar")
+                    .unwrap()
+                    .ends_with(Path::new("System32").join("tar.exe"))
+            );
+        } else {
+            assert_eq!(program, PathBuf::from("curl"));
+        }
+    }
+
+    /// A one-request HTTP server on this machine, answering what the request
+    /// said.
+    fn serve_one() -> (String, std::thread::JoinHandle<String>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            String::from_utf8_lossy(&got).to_string()
+        });
+        (url, server)
+    }
+
+    /// `curl` as the tests run it against [`serve_one`]: as meadowup runs
+    /// it, but over HTTP, which is all a server here speaks.
+    fn local_curl(curlrc: &Path) -> Command {
+        let mut curl = Command::new(tool("curl").unwrap());
+        curl.args(["-q", "-sS", "--noproxy", "*", "--max-time", "20"])
+            .env("CURL_HOME", curlrc)
+            .env("HOME", curlrc)
+            .env("APPDATA", curlrc);
+        curl
+    }
+
+    #[test]
+    fn the_token_goes_to_curl_through_a_pipe_and_never_on_its_command_line() {
+        let token = "ghp_not-a-real-token-0123456789";
+        // A `.curlrc` asking for `verbose`, which would write the headers --
+        // the token among them -- where meadowup shows what curl said.
+        let rc = crate::scratch_dir("meadowup-curlrc").unwrap();
+        for name in [".curlrc", "_curlrc"] {
+            std::fs::write(rc.join(name), "verbose\n").unwrap();
+        }
+        let (url, server) = serve_one();
+        let mut seen = local_curl(&rc);
+        ask_for_token(&mut seen, &url, true);
+        for arg in seen.get_args() {
+            assert!(
+                !arg.to_string_lossy().contains(token),
+                "the token is on curl's command line: {arg:?}"
+            );
+        }
+        let out = run_with_token(local_curl(&rc), &url, Some(token)).unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok");
+        assert!(!said.contains(token), "the .curlrc was read: {said}");
+        let request = server.join().unwrap();
+        assert!(
+            request.contains(&format!("Authorization: Bearer {token}\r\n")),
+            "{request}"
+        );
+        assert!(run_with_token(local_curl(&rc), &url, Some("a\nb")).is_err());
+
+        // And the `.curlrc` is one curl reads, without `-q`: what the test
+        // shows is `-q`'s doing.
+        let (url, server) = serve_one();
+        let mut plain = Command::new(tool("curl").unwrap());
+        plain
+            .args(["-sS", "--noproxy", "*", "--max-time", "20"])
+            .env("CURL_HOME", &*rc)
+            .env("HOME", &*rc)
+            .env("APPDATA", &*rc);
+        let out = run_with_token(plain, &url, Some(token)).unwrap();
+        server.join().unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(token),
+            "this curl does not read the .curlrc the test wrote"
+        );
+    }
+
+    #[test]
+    fn what_curl_says_is_shown_without_the_token() {
+        let token = "ghp_secret0123";
+        let said = "> GET /repos/x HTTP/2\n> authorization: Bearer ghp_secret0123\n\
+                    < HTTP/2 403\ncurl: (22) The requested URL returned error: 403 for ghp_secret0123";
+        let shown = redact(said, Some(token));
+        assert!(!shown.contains(token), "{shown}");
+        assert!(
+            !shown.to_ascii_lowercase().contains("authorization:"),
+            "{shown}"
+        );
+        assert!(shown.contains("error: 403"), "{shown}");
     }
 
     #[test]

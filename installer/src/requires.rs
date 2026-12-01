@@ -12,6 +12,10 @@
 //! nightly one: a nightly of some version is not that release, and a release
 //! has no day it was built that a nightly's could be compared with. A blank
 //! line, or one starting with `#`, says nothing.
+//!
+//! The file is UTF-8, with or without a byte-order mark. One saved as
+//! UTF-16 is refused rather than read as asking nothing, which is what its
+//! lines would seem to be.
 
 use crate::Channel;
 
@@ -45,23 +49,77 @@ pub struct Candidate<'a> {
     pub date: Option<&'a str>,
 }
 
-/// Read a `requires` file.
+/// Why a `requires` file's bytes are not text this reads: an encoding with
+/// a zero byte in every ASCII character, as a Windows editor may save a
+/// file in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unreadable {
+    /// UTF-16: a byte-order mark for it, or a zero byte in every other.
+    Utf16,
+    /// UTF-32: a byte-order mark for it, or three zero bytes in every four.
+    Utf32,
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Unreadable::Utf16 => "UTF-16",
+            Unreadable::Utf32 => "UTF-32",
+        })
+    }
+}
+
+/// A `requires` file's bytes as text: UTF-8, with or without a byte-order
+/// mark. What it says is all ASCII, so a byte that is not UTF-8 -- Latin-1,
+/// say -- is read as a character no line it is in can be understood with,
+/// rather than refused; but a file in UTF-16 or UTF-32 is refused, as its
+/// lines would otherwise all seem to say nothing.
+pub fn decode(bytes: &[u8]) -> Result<String, Unreadable> {
+    if bytes.starts_with(&[0xff, 0xfe, 0, 0]) || bytes.starts_with(&[0, 0, 0xfe, 0xff]) {
+        return Err(Unreadable::Utf32);
+    }
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        return Err(Unreadable::Utf16);
+    }
+    if bytes.contains(&0) {
+        // Three zero bytes in each four is UTF-32's ASCII; one in two,
+        // UTF-16's.
+        let zeros_in_fours = bytes
+            .chunks(4)
+            .filter(|c| c.len() == 4)
+            .all(|c| c.iter().filter(|b| **b == 0).count() == 3);
+        return Err(if bytes.len().is_multiple_of(4) && zeros_in_fours {
+            Unreadable::Utf32
+        } else {
+            Unreadable::Utf16
+        });
+    }
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Read a `requires` file. A language's name and the word `nightly` are
+/// read in any case -- `Meadow 0.5.0` is `meadow 0.5.0` -- a version may
+/// start with `v` or `V`, and what follows a `#` on a line is a comment.
 pub fn parse(text: &str) -> Requires {
     let mut out = Requires::default();
     for line in text.lines() {
-        let line = line.trim().trim_start_matches('\u{feff}');
-        if line.is_empty() || line.starts_with('#') {
+        let line = line.split('#').next().unwrap_or_default();
+        let line = line.trim().trim_start_matches('\u{feff}').trim();
+        if line.is_empty() {
             continue;
         }
         let words: Vec<&str> = line.split_whitespace().collect();
         let req = match words.as_slice() {
-            [lang, "nightly", date] if is_date(date) => Some(Requirement::Nightly {
-                lang: lang.to_string(),
-                date: date.to_string(),
-            }),
+            [lang, nightly, date] if nightly.eq_ignore_ascii_case("nightly") && is_date(date) => {
+                Some(Requirement::Nightly {
+                    lang: lang.to_ascii_lowercase(),
+                    date: date.to_string(),
+                })
+            }
             [lang, version] if parse_version(version).is_some() => Some(Requirement::Stable {
-                lang: lang.to_string(),
-                version: version.trim_start_matches('v').to_string(),
+                lang: lang.to_ascii_lowercase(),
+                version: version.trim_start_matches(['v', 'V']).to_string(),
             }),
             _ => None,
         };
@@ -133,20 +191,35 @@ impl std::fmt::Display for Requirement {
     }
 }
 
-/// `YYYY-MM-DD`, which compares as a string in the order of the days.
+/// `YYYY-MM-DD`, a day there is, which compares as a string in the order of
+/// the days.
 pub fn is_date(s: &str) -> bool {
     let b = s.as_bytes();
-    b.len() == 10
+    let shaped = b.len() == 10
         && b.iter().enumerate().all(|(i, c)| match i {
             4 | 7 => *c == b'-',
             _ => c.is_ascii_digit(),
-        })
+        });
+    if !shaped {
+        return false;
+    }
+    let num = |r: std::ops::Range<usize>| s[r].parse::<u32>().unwrap_or(0);
+    let (year, month, day) = (num(0..4), num(5..7), num(8..10));
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&day)
 }
 
 /// A version's numbers and its pre-release part: `0.1.0-alpha` is
 /// `([0, 1, 0], Some("alpha"))`. A leading `v` is allowed.
 fn parse_version(s: &str) -> Option<(Vec<u64>, Option<&str>)> {
-    let s = s.trim_start_matches('v');
+    let s = s.strip_prefix(['v', 'V']).unwrap_or(s);
     let (core, pre) = match s.split_once('-') {
         Some((c, p)) => (c, Some(p)),
         None => (s, None),
@@ -323,5 +396,108 @@ mod tests {
         assert!(!is_date("2026-1-27"));
         assert!(!is_date("2026/11/27"));
         assert!(!is_date("today"));
+    }
+
+    #[test]
+    fn a_date_is_a_day_there_is() {
+        for good in [
+            "2026-01-31",
+            "2026-04-30",
+            "2028-02-29",
+            "2000-02-29",
+            "2026-12-01",
+        ] {
+            assert!(is_date(good), "{good}");
+        }
+        for bad in [
+            "2026-00-10",
+            "2026-13-01",
+            "2026-11-00",
+            "2026-11-31",
+            "2026-02-29",
+            "1900-02-29",
+            "2026-99-99",
+        ] {
+            assert!(!is_date(bad), "{bad}");
+        }
+        // And a line with one is not understood, rather than met by any
+        // nightly at all.
+        let r = parse("meadow nightly 2026-19-45\n");
+        assert!(r.any.is_empty());
+        assert_eq!(r.ignored, ["meadow nightly 2026-19-45"]);
+    }
+
+    #[test]
+    fn a_language_and_nightly_are_read_in_any_case() {
+        let r = parse("Meadow 0.5.0\nMEADOW Nightly 2026-11-27\n");
+        assert!(r.ignored.is_empty(), "{:?}", r.ignored);
+        assert!(r.asks_of("meadow"));
+        assert!(r.met_by(&stable("0.5.0")));
+        assert!(r.met_by(&nightly("2026-11-28")));
+        assert!(!r.met_by(&stable("0.4.0")));
+    }
+
+    #[test]
+    fn a_file_is_read_as_utf8_with_or_without_a_mark_and_utf16_or_32_is_refused() {
+        assert_eq!(decode(b"meadow 0.5.0\n").unwrap(), "meadow 0.5.0\n");
+        assert_eq!(
+            decode(b"\xef\xbb\xbfmeadow 0.5.0\n").unwrap(),
+            "meadow 0.5.0\n"
+        );
+        let utf16 = |be: bool, mark: bool| -> Vec<u8> {
+            let text = if mark {
+                "\u{feff}meadow 0.5.0\n"
+            } else {
+                "meadow 0.5.0\n"
+            };
+            text.encode_utf16()
+                .flat_map(|u| if be { u.to_be_bytes() } else { u.to_le_bytes() })
+                .collect()
+        };
+        let utf32 = |be: bool, mark: bool| -> Vec<u8> {
+            let text = if mark {
+                "\u{feff}meadow 0.5.0\n"
+            } else {
+                "meadow 0.5.0\n"
+            };
+            text.chars()
+                .flat_map(|c| {
+                    let u = c as u32;
+                    if be { u.to_be_bytes() } else { u.to_le_bytes() }
+                })
+                .collect()
+        };
+        for be in [false, true] {
+            for mark in [false, true] {
+                assert_eq!(
+                    decode(&utf16(be, mark)),
+                    Err(Unreadable::Utf16),
+                    "{be} {mark}"
+                );
+                assert_eq!(
+                    decode(&utf32(be, mark)),
+                    Err(Unreadable::Utf32),
+                    "{be} {mark}"
+                );
+            }
+        }
+        assert_eq!(Unreadable::Utf32.to_string(), "UTF-32");
+        // Latin-1 is read, its ASCII as ASCII: a line with what is not
+        // ASCII in it is not understood, and the others are.
+        let text = decode(b"# caf\xe9\nmeadow 0.5.0\nmeadow \xe90.6\n").unwrap();
+        let r = parse(&text);
+        assert_eq!(r.any.len(), 1);
+        assert_eq!(r.ignored.len(), 1);
+    }
+
+    #[test]
+    fn a_version_may_start_with_a_capital_v_and_a_comment_may_follow() {
+        let r =
+            parse("meadow V99.0.0\nmeadow 0.5.0 # what idyll needs\nmeadow nightly 2026-11-27#x\n");
+        assert!(r.ignored.is_empty(), "{:?}", r.ignored);
+        assert_eq!(
+            r.describe("meadow"),
+            "meadow 99.0.0 or meadow 0.5.0 or meadow nightly 2026-11-27"
+        );
     }
 }

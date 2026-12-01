@@ -135,12 +135,18 @@ detect_target() {
 download() {
     if command -v curl >/dev/null 2>&1; then
         # curl sends a header given with -H to the host asked, and not on to
-        # the host a release's download redirects to.
+        # the host a release's download redirects to. The token is handed to
+        # curl on its standard input (`-H @-`), never on its command line,
+        # which any user of the machine can read; `printf` is the shell's
+        # own, so it is on no command line either. `-q`, which only works
+        # first, keeps a ~/.curlrc from turning on `verbose`, which would
+        # print the header.
         if [ -n "${GITHUB_TOKEN:-}" ]; then
-            curl --proto '=https' --tlsv1.2 -fsSL \
-                -H "Authorization: Bearer $GITHUB_TOKEN" "$1" -o "$2"
+            printf 'Authorization: Bearer %s\n' "$GITHUB_TOKEN" \
+                | curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+                    -H @- "$1" -o "$2"
         else
-            curl --proto '=https' --tlsv1.2 -fsSL "$1" -o "$2"
+            curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$1" -o "$2"
         fi
     elif command -v wget >/dev/null 2>&1; then
         wget --https-only -q "$1" -O "$2"

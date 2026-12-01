@@ -54,7 +54,7 @@
 //! installed, or the default, change.
 
 use crate::lang::{Lang, Support, exe};
-use crate::release::{Release, Releases, find};
+use crate::release::{LookupError, Release, Releases, find};
 use crate::requires::{self, Candidate, Requires};
 use crate::toolchain::{self, Archive, Placed};
 use crate::{Channel, NIGHTLY_TAG, Provenance, Record, read_record, write_record};
@@ -154,9 +154,31 @@ pub fn dated(name: &str) -> Option<Dated<'_>> {
 }
 
 /// Whether `name` will do as a toolchain's directory name: what a tag may
-/// be, and so nothing that reaches elsewhere.
+/// be, and so nothing that reaches elsewhere; and nothing a file system
+/// takes for something else.
+///
+/// Not hidden (`.`), which is how a directory being laid out or taken away
+/// is named; not ending in `.old`, which a meadowup before named one being
+/// taken away; not a name Windows keeps for a device (`CON`, `NUL`, `COM0`
+/// to `COM9`, `LPT0` to `LPT9`, with or without an extension), nor ending in a `.`, which Windows drops;
+/// and not, in any case, since a file system may not tell cases apart, the
+/// name of a file kept beside the toolchains or a channel's name.
 pub fn valid_name(name: &str) -> bool {
-    crate::valid_tag(name) && !name.starts_with('.') && name != "default" && name != "channel"
+    if !crate::valid_tag(name) || name.starts_with('.') || name.ends_with(['.', ' ']) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".old")
+        || ["default", "channel", crate::RECORD, "stable", "nightly"].contains(&lower.as_str())
+    {
+        return false;
+    }
+    let stem = lower.split('.').next().unwrap_or_default();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+    };
+    !(matches!(stem, "con" | "prn" | "aux" | "nul") || numbered("com") || numbered("lpt"))
 }
 
 /// What the toolchain of the release `tag`, called `release_name`, is
@@ -295,7 +317,31 @@ impl Build {
         }
         match release.name.as_deref().and_then(dated) {
             Some(d) => self.commit().is_some_and(|c| c == d.commit),
-            None => true,
+            // A release whose name does not say its commit is the same build
+            // only for a tag that does not move. One that does -- a nightly,
+            // or what was installed by its commit -- is not known to be.
+            None => release.tag != NIGHTLY_TAG && self.dated().is_none(),
+        }
+    }
+
+    /// Whether it is known to be a build of a tag that does not move:
+    /// GitHub named its release, and the name says no commit; or, recorded
+    /// without a name, it is one of Meadow's version tags, which never move.
+    /// A build recorded without its release's name when GitHub would not
+    /// say it is otherwise not known to be either.
+    fn known_fixed(&self) -> bool {
+        let Some(r) = &self.record else {
+            return false;
+        };
+        let Provenance::Release(tag) = &r.provenance else {
+            return false;
+        };
+        if tag == NIGHTLY_TAG {
+            return false;
+        }
+        match &r.name {
+            Some(name) => dated(name).is_none(),
+            None => self.lang == Lang::Meadow && fixed_version(tag).is_some(),
         }
     }
 
@@ -349,6 +395,15 @@ fn legacy(home: &Path, lang: Lang) -> Option<Build> {
             ..
         }) => "local".to_string(),
         None => "legacy".to_string(),
+    };
+    // A nightly whose day and commit are not known would be called
+    // `nightly`, a channel's name, which no toolchain is.
+    let name = if valid_name(&name) {
+        name
+    } else {
+        Some(format!("legacy-{name}"))
+            .filter(|n| valid_name(n))
+            .unwrap_or_else(|| "legacy".to_string())
     };
     Some(Build {
         lang,
@@ -433,7 +488,8 @@ pub fn list(home: &Path) -> Vec<Build> {
     Lang::all().flat_map(|l| installed(home, l)).collect()
 }
 
-/// The newest of `builds`: the latest day, then the highest version.
+/// The newest of `builds`: the latest day, then the highest version, and of
+/// builds alike in both, the last by name -- whatever order they come in.
 fn newest<'a>(builds: impl Iterator<Item = &'a Build>) -> Option<&'a Build> {
     builds.max_by(|a, b| {
         a.date()
@@ -444,16 +500,45 @@ fn newest<'a>(builds: impl Iterator<Item = &'a Build>) -> Option<&'a Build> {
                 (Some(_), Some(_)) => std::cmp::Ordering::Less,
                 (x, y) => x.cmp(&y),
             })
+            .then_with(|| a.name.cmp(&b.name))
     })
 }
 
-/// What `requires` in `dir` asks, if there is one.
-fn requires_in(dir: &Path, lang: Lang) -> Requires {
-    lang.info()
-        .requires
-        .and_then(|f| std::fs::read_to_string(dir.join(f)).ok())
-        .map(|t| requires::parse(&t))
-        .unwrap_or_default()
+/// Why a `requires` file could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unread {
+    said: String,
+}
+
+/// What `requires` in `dir` asks: nothing, if there is no such file.
+fn requires_in(dir: &Path, lang: Lang) -> Result<Requires, Unread> {
+    let Some(name) = lang.info().requires else {
+        return Ok(Requires::default());
+    };
+    let file = dir.join(name);
+    let bytes = match std::fs::read(&file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Requires::default()),
+        Err(e) => {
+            return Err(Unread {
+                said: format!("could not read {}: {e}", file.display()),
+            });
+        }
+    };
+    match requires::decode(&bytes) {
+        Ok(text) => Ok(requires::parse(&text)),
+        Err(encoding) => Err(Unread {
+            said: format!(
+                "{} is {encoding} text, and a `{name}` file is to be UTF-8",
+                file.display()
+            ),
+        }),
+    }
+}
+
+/// What `requires` in `dir` asks, taken as nothing where it cannot be read.
+fn requires_or_nothing(dir: &Path, lang: Lang) -> Requires {
+    requires_in(dir, lang).unwrap_or_default()
 }
 
 /// The `meadow` a toolchain that asks `req` is to run, and whether it meets
@@ -538,6 +623,23 @@ impl Request {
     }
 }
 
+/// A release to install, and why GitHub would not say what it is, where it
+/// would not: then it is known by its tag alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Resolved {
+    release: Release,
+    doubt: Option<String>,
+}
+
+impl From<Release> for Resolved {
+    fn from(release: Release) -> Resolved {
+        Resolved {
+            release,
+            doubt: None,
+        }
+    }
+}
+
 /// What an install did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
@@ -546,7 +648,8 @@ pub struct Outcome {
     /// Whether anything was downloaded or put in place; `false` when it was
     /// all here already.
     pub changed: bool,
-    /// Whether a release's meadowup was put in `bin`.
+    /// Whether a release's meadowup was put in `bin`: this one's, or that of
+    /// a meadow installed with it (in `also`).
     pub meadowup: bool,
     /// Other toolchains installed for it: the meadow an Idyll needs.
     pub also: Vec<Build>,
@@ -601,18 +704,102 @@ impl<'a> Manager<'a> {
         if let Some(e) = req.lang.unsupported(&self.target) {
             return Err(e);
         }
+        self.tidy();
         let asked = req.wanted.as_deref();
         let asked_channel = asked.and_then(Channel::named);
         let channel = asked_channel.unwrap_or_else(|| channel(&self.home, req.lang));
-        let release = self.resolve(req.lang, asked, channel)?;
+        let resolved = self.resolve(req.lang, asked, channel)?;
         self.install_release(
             req.lang,
-            &release,
+            &resolved,
             req.force,
             Become::Default,
             req.updating,
             asked_channel,
         )
+    }
+
+    /// Remove what was moved aside to be removed, and could not be then,
+    /// where it can be now (see [`toolchain::sweep`]); and give a toolchain
+    /// an earlier meadowup named as no toolchain is now named a name it can
+    /// have.
+    fn tidy(&mut self) {
+        toolchain::sweep(&self.bin(), |n| n == "lib.old");
+        for lang in Lang::all() {
+            toolchain::sweep(&lang_dir(&self.home, lang), |n| {
+                n.strip_suffix(".old").is_some_and(valid_name)
+            });
+            self.rename_unnamed(lang);
+        }
+    }
+
+    /// A meadowup before this one named a nightly whose release's name did
+    /// not say its day and commit `nightly`, a channel's name, which
+    /// [`valid_name`] now refuses: such a toolchain would be neither listed
+    /// nor removed. It is renamed for what its record says it is, or
+    /// `legacy-nightly`, and the default file with it.
+    fn rename_unnamed(&mut self, lang: Lang) {
+        let dir = lang_dir(&self.home, lang);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let Some(old) = e.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let real_dir = e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink());
+            if !real_dir
+                || !["nightly", "stable"]
+                    .iter()
+                    .any(|c| old.eq_ignore_ascii_case(c))
+                || !e.path().join(lang.exe()).is_file()
+            {
+                continue;
+            }
+            let named = match read_record(&e.path().join(crate::RECORD)) {
+                Some(Record {
+                    provenance: Provenance::Release(tag),
+                    name,
+                    ..
+                }) => toolchain_name(&tag, name.as_deref()),
+                _ => String::new(),
+            };
+            let new = if valid_name(&named) {
+                named
+            } else {
+                format!("legacy-{}", old.to_ascii_lowercase())
+            };
+            let dest = dir.join(&new);
+            if dest.exists() {
+                self.warn(format!(
+                    "{} toolchain `{old}` cannot be renamed {new}, as there is one of that \
+                     name already: remove one of them with `meadowup remove {} <name>`",
+                    lang.name(),
+                    lang.name()
+                ));
+                continue;
+            }
+            if let Err(e) = std::fs::rename(e.path(), &dest) {
+                self.warn(format!(
+                    "could not rename {} toolchain `{old}` {new}: {e}",
+                    lang.name()
+                ));
+                continue;
+            }
+            let file = default_file(&self.home, lang);
+            let was_default = std::fs::read_to_string(&file)
+                .is_ok_and(|t| t.lines().next().map(str::trim) == Some(old.as_str()));
+            if was_default {
+                let _ = std::fs::write(
+                    &file,
+                    format!("{new}\n# Written by meadowup: the toolchain in bin.\n"),
+                );
+            }
+            self.info(format!(
+                "renamed {} toolchain `{old}` {new}, as a channel's name is no toolchain's",
+                lang.name()
+            ));
+        }
     }
 
     /// The release `asked` names, or the newest of `channel`.
@@ -621,7 +808,7 @@ impl<'a> Manager<'a> {
         lang: Lang,
         asked: Option<&str>,
         channel: Channel,
-    ) -> Result<Release, String> {
+    ) -> Result<Resolved, String> {
         let repo = lang.repo();
         match asked {
             Some(t) if Channel::named(t).is_none() => {
@@ -629,12 +816,22 @@ impl<'a> Manager<'a> {
                 if !crate::valid_tag(&tag) {
                     return Err(format!("`{t}` is not a release tag"));
                 }
-                // The tag is all a fixed release needs; its name, where
-                // GitHub says it, is what a moving one is told apart by.
-                Ok(self
-                    .releases
-                    .lookup(repo, Some(&tag))
-                    .unwrap_or_else(|_| Release::tagged(&tag)))
+                // The tag is all a fixed release needs, and its files can be
+                // downloaded when GitHub's API will not answer -- its rate
+                // limit is the API's. But its name, where GitHub says it, is
+                // what a moving one is told apart by, so why it would not
+                // answer is kept.
+                match self.releases.lookup(repo, Some(&tag)) {
+                    Ok(release) => Ok(Resolved {
+                        release,
+                        doubt: None,
+                    }),
+                    Err(LookupError::Missing(e)) => Err(e),
+                    Err(LookupError::Failed(e)) => Ok(Resolved {
+                        release: Release::tagged(&tag),
+                        doubt: Some(e),
+                    }),
+                }
             }
             _ if channel == Channel::Nightly => {
                 self.info("checking for the latest nightly");
@@ -642,8 +839,14 @@ impl<'a> Manager<'a> {
                 let Some(name) = r.name.clone() else {
                     return Err(format!("GitHub named no nightly release of {repo}"));
                 };
+                if dated(&name).is_none() {
+                    return Err(format!(
+                        "{repo}'s nightly release is called `{name}`, which does not say the \
+                         day and commit it was built from, so it cannot be told from the next"
+                    ));
+                }
                 self.info(format!("latest nightly is {}", crate::ui::bold(&name)));
-                Ok(r)
+                Ok(r.into())
             }
             _ => {
                 self.info("checking for the latest release");
@@ -653,24 +856,48 @@ impl<'a> Manager<'a> {
                     _ => r.tag.clone(),
                 };
                 self.info(format!("latest release is {}", crate::ui::bold(said)));
-                Ok(r)
+                Ok(r.into())
             }
         }
     }
 
-    /// Install `release` of `lang`, unless it is here already.
+    /// Install the release `resolved` of `lang`, unless it is here already.
     fn install_release(
         &mut self,
         lang: Lang,
-        release: &Release,
+        resolved: &Resolved,
         force: bool,
         role: Become,
         updating: bool,
         follow: Option<Channel>,
     ) -> Result<Outcome, String> {
+        let release = &resolved.release;
         let builds = installed(&self.home, lang);
         let had_default = builds.iter().any(|b| b.default);
         let wanted = Build::of_release(lang, release).describe();
+
+        // A build of this tag that may be of a tag that moves, when GitHub
+        // would not say which commit the tag is at now: whether it has moved
+        // is not known, and neither "unchanged" nor installing it over again
+        // is right.
+        if !force
+            && let Some(doubt) = &resolved.doubt
+            && let Some(have) = builds.iter().find(|b| {
+                !b.known_fixed()
+                    && b.record
+                        .as_ref()
+                        .is_some_and(|r| r.provenance == Provenance::Release(release.tag.clone()))
+            })
+        {
+            return Err(format!(
+                "could not tell whether the {} release of {} has moved since {} {} was \
+                 installed: {doubt}",
+                release.tag,
+                lang.name(),
+                lang.name(),
+                have.name
+            ));
+        }
 
         if !force && let Some(have) = builds.iter().find(|b| b.is(release)).cloned() {
             let mut outcome = Outcome {
@@ -765,7 +992,16 @@ impl<'a> Manager<'a> {
             },
             crate::ui::bold(&self.target)
         ));
-        let unpacked = self.releases.fetch(lang.repo(), &release.tag, &asset)?;
+        let unpacked = self
+            .releases
+            .fetch(lang.repo(), &release.tag, &asset)
+            .map_err(|e| match &resolved.doubt {
+                Some(doubt) => format!(
+                    "{e}\nGitHub would not say what the {} release is, either: {doubt}",
+                    release.tag
+                ),
+                None => e,
+            })?;
         let record = Record {
             provenance: Provenance::Release(release.tag.clone()),
             name: release.name.clone(),
@@ -846,7 +1082,7 @@ impl<'a> Manager<'a> {
             Ok(req) => self.ensure_meadow(lang, name, &req),
             Err(e) => Err(e),
         };
-        let also = match also {
+        let (also, also_meadowup) = match also {
             Ok(also) => also,
             Err(e) => {
                 let _ = toolchain::remove_dir(&staging);
@@ -854,9 +1090,22 @@ impl<'a> Manager<'a> {
             }
         };
         let dest = toolchain_dir(&self.home, lang, name);
-        toolchain::remove_dir(&dest)?;
-        std::fs::rename(&staging, &dest)
-            .map_err(|e| format!("could not move {} into place: {e}", dest.display()))?;
+        let moved = toolchain::remove_dir(&dest).and_then(|_| {
+            std::fs::rename(&staging, &dest)
+                .map_err(|e| format!("could not move {} into place: {e}", dest.display()))
+        });
+        if let Err(e) = moved {
+            let _ = toolchain::remove_dir(&staging);
+            return Err(e);
+        }
+        // From now on the home is meadow's: `uninstall` takes away only
+        // what is in a home so marked (see `crate::uninstall`).
+        if let Err(e) = crate::uninstall::mark(&self.home) {
+            self.warn(format!(
+                "could not mark {} as meadow's ({e}): `meadowup uninstall` may not take it away",
+                self.home.display()
+            ));
+        }
 
         let mut outcome = Outcome {
             build: Build {
@@ -867,37 +1116,62 @@ impl<'a> Manager<'a> {
                 default: false,
             },
             changed: true,
-            meadowup: false,
+            meadowup: also_meadowup,
             also,
             removed: Vec::new(),
             notes: Vec::new(),
         };
+        // An update takes the default it replaces away -- but not a meadow
+        // an installed toolchain still needs. One that is only in `bin` is
+        // kept by copying it under `toolchains/` before `bin` is replaced;
+        // one already there, by leaving it.
+        let replaced = previous.filter(|p| updating && to_default && p.name != name);
+        let needed = replaced
+            .as_ref()
+            .map(|p| self.needed_by(p))
+            .unwrap_or_default();
+        if let Some(prev) = &replaced
+            && !needed.is_empty()
+        {
+            self.info(format!(
+                "kept {} {}: {} still needs it",
+                lang.name(),
+                prev.name,
+                needed.join(" and ")
+            ));
+        }
         if to_default {
-            self.make_default(lang, name, !updating)?;
+            self.make_default(lang, name, !updating || !needed.is_empty())?;
             outcome.build.default = true;
             if let Some(c) = follow {
                 set_channel(&self.home, lang, c)?;
             }
             if lang == Lang::Meadow {
-                outcome.meadowup = self.place_meadowup(unpacked)?;
+                outcome.meadowup |= self.place_meadowup(unpacked)?;
             }
+        } else {
+            self.relink();
         }
-        self.relink();
-        if updating
-            && to_default
-            && let Some(prev) = previous
+        if let Some(prev) = replaced
             && let Some(prev_dir) = &prev.dir
-            && prev.name != name
+            && needed.is_empty()
         {
-            if self.needed_by(&prev).is_empty() {
-                toolchain::remove_dir(prev_dir)?;
-                outcome.removed.push(prev.name.clone());
-            } else {
-                self.info(format!(
-                    "kept {} {}: an installed toolchain still needs it",
+            // The new default is in place by now, so a replaced one that
+            // cannot be taken away is said, not an error.
+            match toolchain::remove_dir(prev_dir) {
+                Ok(left) => {
+                    if let Some(left) = left {
+                        self.warn(busy(lang, &prev.name, &left));
+                    }
+                    outcome.removed.push(prev.name.clone());
+                    // The links were written with it still there.
+                    self.write_links(false);
+                }
+                Err(e) => self.warn(format!(
+                    "{} {} is replaced, but could not be removed: {e}",
                     lang.name(),
                     prev.name
-                ));
+                )),
             }
         }
         Ok(outcome)
@@ -931,7 +1205,27 @@ impl<'a> Manager<'a> {
                 lang.name()
             ));
         }
-        let req = requires_in(staging, lang);
+        // What it needs of meadow is read, or it is not installed: taken to
+        // need nothing, it would be run with whatever meadow is the default.
+        let req = requires_in(staging, lang).map_err(|Unread { said }| {
+            format!(
+                "{said}: this {} is not installed, as what it needs of meadow cannot be read",
+                lang.name()
+            )
+        })?;
+        if req.any.is_empty() && !req.ignored.is_empty() {
+            return Err(format!(
+                "not one line of this {}'s `{file}` is understood by this meadowup ({}), so \
+                 what it needs of meadow is not known, and it is not installed: a newer \
+                 meadowup (`meadowup update`) may read it",
+                lang.name(),
+                req.ignored
+                    .iter()
+                    .map(|l| format!("`{l}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         for line in &req.ignored {
             self.warn(format!(
                 "`{line}` in its `{file}` is not understood by this meadowup, and is passed over"
@@ -943,20 +1237,20 @@ impl<'a> Manager<'a> {
     /// Have a meadow that meets `req` installed, for `lang`'s toolchain
     /// `name`: one that is already, or the newest of meadow's channel if
     /// that meets it, or else the newest nightly. Answers what was
-    /// installed.
+    /// installed, and whether a release's meadowup was put in `bin` with it.
     fn ensure_meadow(
         &mut self,
         lang: Lang,
         name: &str,
         req: &Requires,
-    ) -> Result<Vec<Build>, String> {
+    ) -> Result<(Vec<Build>, bool), String> {
         let meadow = Lang::Meadow.name();
         if !req.asks_of(meadow)
             || installed(&self.home, Lang::Meadow)
                 .iter()
                 .any(|b| b.meets(req))
         {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let wanted = req.describe(meadow);
         self.info(format!(
@@ -978,7 +1272,7 @@ impl<'a> Manager<'a> {
                     continue;
                 }
             };
-            let would = Build::of_release(Lang::Meadow, &release);
+            let would = Build::of_release(Lang::Meadow, &release.release);
             if would.meets(req) {
                 let had_default = default_build(&self.home, Lang::Meadow);
                 let out = self.install_release(
@@ -1004,7 +1298,7 @@ impl<'a> Manager<'a> {
                         lang.name()
                     )),
                 }
-                return Ok(vec![out.build]);
+                return Ok((vec![out.build], out.meadowup));
             }
             looked.push((ch, would.describe()));
         }
@@ -1022,7 +1316,8 @@ impl<'a> Manager<'a> {
 
     /// Make `lang`'s toolchain `name` the default: copied into `bin`. With
     /// `keep`, a default only in `bin` is first copied under `toolchains/`,
-    /// so that it is still there to go back to.
+    /// so that it is still there to go back to. The link files are written
+    /// again, as the meadow in `bin` is what they name where it will do.
     fn make_default(&mut self, lang: Lang, name: &str, keep: bool) -> Result<(), String> {
         let dir = toolchain_dir(&self.home, lang, name);
         if keep
@@ -1043,6 +1338,7 @@ impl<'a> Manager<'a> {
             std::fs::copy(dir.join(crate::RECORD), crate::provenance_file(&self.home))
                 .map_err(|e| format!("could not record what was installed: {e}"))?;
         }
+        self.relink();
         Ok(())
     }
 
@@ -1111,6 +1407,12 @@ impl<'a> Manager<'a> {
 
     /// Write every link file again, for the meadows installed now.
     fn relink(&mut self) {
+        self.write_links(true);
+    }
+
+    /// Write every link file again; with `say`, warning of a toolchain no
+    /// installed meadow will do for, or whose `requires` cannot be read.
+    fn write_links(&mut self, say: bool) {
         let bin = self.bin();
         for lang in Lang::all() {
             let Some(file) = link_file(lang) else {
@@ -1120,9 +1422,21 @@ impl<'a> Manager<'a> {
                 let Some(dir) = &b.dir else {
                     continue;
                 };
-                let req = requires_in(dir, lang);
+                let req = match requires_in(dir, lang) {
+                    Ok(req) => req,
+                    Err(Unread { said, .. }) => {
+                        if say {
+                            self.warn(format!(
+                                "{said}, so {} {} is taken to need nothing of meadow",
+                                lang.name(),
+                                b.name
+                            ));
+                        }
+                        Requires::default()
+                    }
+                };
                 let (meadow, met) = meadow_for(&self.home, &req, None);
-                if !met {
+                if !met && say {
                     self.warn(format!(
                         "{} {} needs {}, which no installed meadow is: \
                          `meadowup install {}` installs one",
@@ -1158,7 +1472,7 @@ impl<'a> Manager<'a> {
                 let Some(dir) = &user.dir else {
                     continue;
                 };
-                let req = requires_in(dir, lang);
+                let req = requires_or_nothing(dir, lang);
                 if !req.asks_of(Lang::Meadow.name()) {
                     continue;
                 }
@@ -1177,6 +1491,7 @@ impl<'a> Manager<'a> {
     /// installed becomes the default, and with none, `update` installs one.
     /// Answers the default it made, if it made one.
     pub fn set_default(&mut self, lang: Lang, which: &str) -> Result<Option<Build>, String> {
+        self.tidy();
         let builds = installed(&self.home, lang);
         if let Some(ch) = Channel::named(which) {
             set_channel(&self.home, lang, ch)?;
@@ -1194,7 +1509,6 @@ impl<'a> Manager<'a> {
                 Some(b) if b.default => Ok(Some(b)),
                 Some(b) => {
                     self.make_default(lang, &b.name, true)?;
-                    self.relink();
                     self.info(format!("the default {} is {} now", lang.name(), b.name));
                     Ok(Some(Build { default: true, ..b }))
                 }
@@ -1216,7 +1530,6 @@ impl<'a> Manager<'a> {
         };
         if !b.default {
             self.make_default(lang, &b.name, true)?;
-            self.relink();
         }
         if let Some(ch) = b.channel() {
             set_channel(&self.home, lang, ch)?;
@@ -1243,6 +1556,7 @@ impl<'a> Manager<'a> {
     /// unless `force`. Taking away the default of another language takes it
     /// out of `bin` too.
     pub fn remove(&mut self, lang: Lang, name: &str, force: bool) -> Result<(), String> {
+        self.tidy();
         let builds = installed(&self.home, lang);
         let Some(b) = builds.iter().find(|b| b.name == name).cloned() else {
             return Err(self.not_installed(lang, name, &builds));
@@ -1272,15 +1586,31 @@ impl<'a> Manager<'a> {
             }
             let _ = std::fs::remove_file(default_file(&self.home, lang));
         }
+        let mut left = None;
         if let Some(dir) = &b.dir {
-            toolchain::remove_dir(dir).map_err(|e| {
+            left = toolchain::remove_dir(dir).map_err(|e| {
                 format!("{e}; if a program from it is running, close it and remove again")
             })?;
         }
-        self.info(format!("removed {} {name}", lang.name()));
+        match left {
+            None => self.info(format!("removed {} {name}", lang.name())),
+            Some(left) => self.warn(busy(lang, name, &left)),
+        }
         self.relink();
         Ok(())
     }
+}
+
+/// What is said of a toolchain taken away whose files could not all be
+/// deleted, as a program of it is running: on Windows its executable cannot
+/// be until it stops.
+fn busy(lang: Lang, name: &str, left: &Path) -> String {
+    format!(
+        "{} {name} is no longer installed, but a program of it is still running, so \
+         some of its files are left in {} until a later meadowup removes them",
+        lang.name(),
+        left.display()
+    )
 }
 
 /// Lay out `lang`'s toolchain from `unpacked` in `dest`.
