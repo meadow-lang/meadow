@@ -106,6 +106,8 @@ struct Options {
     force: bool,
     /// Leave shell profiles and the registry alone.
     modify_path: bool,
+    /// `$MEADOW_HOME`: filled in by `run` for a command that needs it, so
+    /// that `help` works whatever it is set to.
     home: PathBuf,
     /// Take the binaries from this directory instead of fetching a release:
     /// what `scripts/install.sh` passes after building them from source.
@@ -113,16 +115,36 @@ struct Options {
 }
 
 fn run(argv: &[String]) -> Result<(), String> {
-    let (command, opts) = parse(argv)?;
+    let (command, mut opts) = parse(argv)?;
+    if matches!(command, Command::Help | Command::Version) {
+        return run_in(command, &opts);
+    }
+    opts.home = home()?;
+    // What changes a home is done by one meadowup at a time. `uninstall`
+    // takes the lock itself, as it takes the lock file away.
+    let changes = match &command {
+        Command::Install { .. } | Command::Update { .. } | Command::Remove { .. } => true,
+        Command::Default { which, .. } => which.is_some(),
+        _ => false,
+    };
+    let _lock = if changes {
+        Some(meadowup::lock(&opts.home)?)
+    } else {
+        None
+    };
+    run_in(command, &opts)
+}
+
+fn run_in(command: Command, opts: &Options) -> Result<(), String> {
     match command {
-        Command::Install { lang, wanted } => install(lang, wanted, false, &opts),
-        Command::Update { lang, wanted } => update(lang, wanted, &opts),
-        Command::Default { lang, which } => default(lang, which, &opts),
-        Command::List => list(&opts),
-        Command::Remove { lang, name } => remove(lang, &name, &opts),
-        Command::Show => show(&opts),
-        Command::Which { lang } => which(lang, &opts),
-        Command::Uninstall => uninstall(&opts),
+        Command::Install { lang, wanted } => install(lang, wanted, false, opts),
+        Command::Update { lang, wanted } => update(lang, wanted, opts),
+        Command::Default { lang, which } => default(lang, which, opts),
+        Command::List => list(opts),
+        Command::Remove { lang, name } => remove(lang, &name, opts),
+        Command::Show => show(opts),
+        Command::Which { lang } => which(lang, opts),
+        Command::Uninstall => uninstall(opts),
         Command::Help => {
             help();
             Ok(())
@@ -140,7 +162,7 @@ fn parse(argv: &[String]) -> Result<(Command, Options), String> {
         version: None,
         force: false,
         modify_path: true,
-        home: home(),
+        home: PathBuf::new(),
         from: None,
     };
     let Some((command, rest)) = argv.split_first() else {
@@ -574,6 +596,7 @@ fn uninstall(opts: &Options) -> Result<(), String> {
             opts.home.display()
         ));
     }
+    let lock = meadowup::lock(&opts.home)?;
     if opts.modify_path {
         match path::remove(&bin_dir(&opts.home)) {
             Ok(true) => ui::info("removing the PATH entry"),
@@ -589,15 +612,30 @@ fn uninstall(opts: &Options) -> Result<(), String> {
             ui::info(format!("removing component '{}'", bold(component)));
         }
     }
-    std::fs::remove_dir_all(&opts.home)
-        .map_err(|e| format!("could not remove {}: {e}", opts.home.display()))?;
-    ui::info(format!("removing {}", opts.home.display()));
+    // Only what meadowup and meadow made: a home may be a directory with
+    // other things in it, and those are not this program's to take away.
+    let cleared = meadowup::clear_home(&opts.home)?;
+    drop(lock);
+    let _ = std::fs::remove_file(opts.home.join(meadowup::LOCK));
+    if cleared.left.is_empty() {
+        std::fs::remove_dir(&opts.home)
+            .map_err(|e| format!("could not remove {}: {e}", opts.home.display()))?;
+        ui::info(format!("removing {}", opts.home.display()));
+    } else {
+        ui::warn(format!(
+            "left {}, as it holds what meadowup did not put there: {}",
+            opts.home.display(),
+            cleared.left.join(", ")
+        ));
+    }
     println!();
     for lang in langs {
         println!("  {} uninstalled", bold(lang.name()));
     }
     println!();
-    println!("Open a new shell for the PATH change to take.");
+    if opts.modify_path {
+        println!("Open a new shell for the PATH change to take.");
+    }
     Ok(())
 }
 
@@ -642,7 +680,10 @@ fn help() {
     println!();
     println!(
         "MEADOW_HOME overrides where everything goes (now: {}).",
-        home().display()
+        match home() {
+            Ok(home) => home.display().to_string(),
+            Err(e) => e,
+        }
     );
 }
 
@@ -798,5 +839,38 @@ mod tests {
         );
         assert_eq!(cmd(&[]), Ok(Command::Help));
         assert_eq!(cmd(&["--version"]), Ok(Command::Version));
+    }
+
+    #[test]
+    fn uninstall_leaves_a_home_holding_what_meadowup_did_not_put_there() {
+        let home = meadowup::scratch_dir("meadowup-uninstall").unwrap();
+        let opts = Options {
+            version: None,
+            force: false,
+            modify_path: false,
+            home: home.to_path_buf(),
+            from: None,
+        };
+        let make = || {
+            std::fs::create_dir_all(bin_dir(&home)).unwrap();
+            std::fs::write(bin_dir(&home).join(exe_name()), "meadow").unwrap();
+            std::fs::write(home.join("channel"), "stable\n").unwrap();
+        };
+        make();
+        std::fs::write(home.join("mine.txt"), "keep").unwrap();
+        uninstall(&opts).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join("mine.txt")).unwrap(),
+            "keep"
+        );
+        for gone in ["bin", "channel", meadowup::LOCK] {
+            assert!(!home.join(gone).exists(), "{gone} was left");
+        }
+
+        // With nothing of anyone else's in it, the home goes too.
+        std::fs::remove_file(home.join("mine.txt")).unwrap();
+        make();
+        uninstall(&opts).unwrap();
+        assert!(!home.exists());
     }
 }

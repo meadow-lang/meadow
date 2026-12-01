@@ -12,6 +12,10 @@
 //! nightly one: a nightly of some version is not that release, and a release
 //! has no day it was built that a nightly's could be compared with. A blank
 //! line, or one starting with `#`, says nothing.
+//!
+//! The file is UTF-8, with or without a byte-order mark. One saved as
+//! UTF-16 is refused rather than read as asking nothing, which is what its
+//! lines would seem to be.
 
 use crate::Channel;
 
@@ -45,7 +49,28 @@ pub struct Candidate<'a> {
     pub date: Option<&'a str>,
 }
 
-/// Read a `requires` file.
+/// Why a `requires` file's bytes are not text this reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unreadable {
+    /// UTF-16, as a Windows editor may save a file: a byte-order mark for
+    /// it, or the zero bytes every ASCII character has in it.
+    Utf16,
+    /// Not UTF-8 text at all.
+    NotUtf8,
+}
+
+/// A `requires` file's bytes as text: UTF-8, with or without a byte-order
+/// mark.
+pub fn decode(bytes: &[u8]) -> Result<&str, Unreadable> {
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) || bytes.contains(&0) {
+        return Err(Unreadable::Utf16);
+    }
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    std::str::from_utf8(bytes).map_err(|_| Unreadable::NotUtf8)
+}
+
+/// Read a `requires` file. A language's name and the word `nightly` are
+/// read in any case: `Meadow 0.5.0` is `meadow 0.5.0`.
 pub fn parse(text: &str) -> Requires {
     let mut out = Requires::default();
     for line in text.lines() {
@@ -55,12 +80,14 @@ pub fn parse(text: &str) -> Requires {
         }
         let words: Vec<&str> = line.split_whitespace().collect();
         let req = match words.as_slice() {
-            [lang, "nightly", date] if is_date(date) => Some(Requirement::Nightly {
-                lang: lang.to_string(),
-                date: date.to_string(),
-            }),
+            [lang, nightly, date] if nightly.eq_ignore_ascii_case("nightly") && is_date(date) => {
+                Some(Requirement::Nightly {
+                    lang: lang.to_ascii_lowercase(),
+                    date: date.to_string(),
+                })
+            }
             [lang, version] if parse_version(version).is_some() => Some(Requirement::Stable {
-                lang: lang.to_string(),
+                lang: lang.to_ascii_lowercase(),
                 version: version.trim_start_matches('v').to_string(),
             }),
             _ => None,
@@ -133,14 +160,29 @@ impl std::fmt::Display for Requirement {
     }
 }
 
-/// `YYYY-MM-DD`, which compares as a string in the order of the days.
+/// `YYYY-MM-DD`, a day there is, which compares as a string in the order of
+/// the days.
 pub fn is_date(s: &str) -> bool {
     let b = s.as_bytes();
-    b.len() == 10
+    let shaped = b.len() == 10
         && b.iter().enumerate().all(|(i, c)| match i {
             4 | 7 => *c == b'-',
             _ => c.is_ascii_digit(),
-        })
+        });
+    if !shaped {
+        return false;
+    }
+    let num = |r: std::ops::Range<usize>| s[r].parse::<u32>().unwrap_or(0);
+    let (year, month, day) = (num(0..4), num(5..7), num(8..10));
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&day)
 }
 
 /// A version's numbers and its pre-release part: `0.1.0-alpha` is
@@ -323,5 +365,67 @@ mod tests {
         assert!(!is_date("2026-1-27"));
         assert!(!is_date("2026/11/27"));
         assert!(!is_date("today"));
+    }
+
+    #[test]
+    fn a_date_is_a_day_there_is() {
+        for good in [
+            "2026-01-31",
+            "2026-04-30",
+            "2028-02-29",
+            "2000-02-29",
+            "2026-12-01",
+        ] {
+            assert!(is_date(good), "{good}");
+        }
+        for bad in [
+            "2026-00-10",
+            "2026-13-01",
+            "2026-11-00",
+            "2026-11-31",
+            "2026-02-29",
+            "1900-02-29",
+            "2026-99-99",
+        ] {
+            assert!(!is_date(bad), "{bad}");
+        }
+        // And a line with one is not understood, rather than met by any
+        // nightly at all.
+        let r = parse("meadow nightly 2026-19-45\n");
+        assert!(r.any.is_empty());
+        assert_eq!(r.ignored, ["meadow nightly 2026-19-45"]);
+    }
+
+    #[test]
+    fn a_language_and_nightly_are_read_in_any_case() {
+        let r = parse("Meadow 0.5.0\nMEADOW Nightly 2026-11-27\n");
+        assert!(r.ignored.is_empty(), "{:?}", r.ignored);
+        assert!(r.asks_of("meadow"));
+        assert!(r.met_by(&stable("0.5.0")));
+        assert!(r.met_by(&nightly("2026-11-28")));
+        assert!(!r.met_by(&stable("0.4.0")));
+    }
+
+    #[test]
+    fn a_file_is_read_as_utf8_with_or_without_a_mark_and_utf16_is_refused() {
+        assert_eq!(decode(b"meadow 0.5.0\n"), Ok("meadow 0.5.0\n"));
+        assert_eq!(decode(b"\xef\xbb\xbfmeadow 0.5.0\n"), Ok("meadow 0.5.0\n"));
+        let utf16le: Vec<u8> = "\u{feff}meadow 0.5.0\n"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert_eq!(decode(&utf16le), Err(Unreadable::Utf16));
+        let utf16be: Vec<u8> = "\u{feff}meadow 0.5.0\n"
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        assert_eq!(decode(&utf16be), Err(Unreadable::Utf16));
+        // Without a mark, the zero bytes give it away.
+        let bare: Vec<u8> = "meadow 0.5.0\n"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert_eq!(decode(&bare), Err(Unreadable::Utf16));
+        assert_eq!(decode(b"meadow \xff0.5.0\n"), Err(Unreadable::NotUtf8));
     }
 }

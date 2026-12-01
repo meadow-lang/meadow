@@ -25,6 +25,9 @@ struct Fake {
     /// (repo, release, whether it is `/releases/latest`, its files)
     releases: RefCell<Vec<(String, Release, bool, PathBuf)>>,
     fetched: RefCell<Vec<String>>,
+    /// What every lookup of a tag answers instead, while it is set: GitHub
+    /// refusing, or a release that is not there.
+    failing: RefCell<Option<LookupError>>,
 }
 
 impl Fake {
@@ -89,7 +92,10 @@ impl Fake {
 }
 
 impl Releases for Fake {
-    fn lookup(&self, repo: &str, tag: Option<&str>) -> Result<Release, String> {
+    fn lookup(&self, repo: &str, tag: Option<&str>) -> Result<Release, LookupError> {
+        if let Some(e) = self.failing.borrow().clone() {
+            return Err(e);
+        }
         self.releases
             .borrow()
             .iter()
@@ -101,7 +107,7 @@ impl Releases for Fake {
                     }
             })
             .map(|(_, rel, _, _)| rel.clone())
-            .ok_or_else(|| format!("no release {tag:?} of {repo}"))
+            .ok_or_else(|| LookupError::Missing(format!("no release {tag:?} of {repo}")))
     }
 
     fn fetch(&self, repo: &str, tag: &str, asset: &str) -> Result<Scratch, String> {
@@ -722,4 +728,545 @@ fn a_meadow_nightly_from_before_is_named_by_what_it_says_of_itself() {
         Some(("2026-11-28".into(), "84c9bd8".into()))
     );
     assert_eq!(nightly_of_version("meadow 0.4.0"), None);
+}
+
+#[test]
+fn a_name_a_file_system_takes_for_something_else_is_no_toolchains() {
+    for good in [
+        "stable-0.4.0",
+        "nightly-2026-11-28-84c9bd8",
+        "local",
+        "legacy-nightly",
+        "console",
+        "com10",
+        "auxiliary-1",
+    ] {
+        assert!(valid_name(good), "{good:?}");
+    }
+    for bad in [
+        "CON",
+        "con",
+        "nul.txt",
+        "Aux.tar.gz",
+        "PRN",
+        "COM1",
+        "com9.x",
+        "LPT3",
+        "lpt1.old",
+        "trailing.",
+        "Default",
+        "CHANNEL",
+        "Toolchain",
+        "nightly",
+        "Stable",
+        "stable-0.4.0.old",
+        ".stable-0.4.0.old-0123",
+        ".hidden",
+    ] {
+        assert!(!valid_name(bad), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_legacy_nightly_with_no_name_is_not_a_toolchain_called_nightly() {
+    let fake = Fake::new();
+    fake.meadow("v0.4.0", Some("v0.4.0"), true);
+    let mut h = Home::new("legacy-nightly");
+    // A file that says nothing of its version, as a nightly from before
+    // records named their builds.
+    write(&h.bin().join(meadow_name()), "rust old nightly");
+    crate::record(&h.home, &Provenance::Release(NIGHTLY_TAG.into())).unwrap();
+    let all = installed(&h.home, Lang::Meadow);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].name, "legacy-nightly");
+    assert!(valid_name(&all[0].name));
+
+    // And it is kept under that name when another takes its place.
+    h.install(&fake, Lang::Meadow, Some("0.4.0")).unwrap();
+    assert_eq!(h.names(Lang::Meadow), ["legacy-nightly", "stable-0.4.0"]);
+    assert_eq!(
+        read(&toolchain_dir(&h.home, Lang::Meadow, "legacy-nightly").join(meadow_name())),
+        "rust old nightly"
+    );
+}
+
+#[test]
+fn what_was_put_aside_to_be_removed_is_never_a_toolchain_and_goes_later() {
+    let fake = Fake::new();
+    fake.meadow("v0.4.0", Some("v0.4.0"), true);
+    let mut h = Home::new("aside");
+    h.install(&fake, Lang::Meadow, None).unwrap();
+    let dir = lang_dir(&h.home, Lang::Meadow);
+    // What a delete that failed leaves: a meadowup before this one's
+    // `<name>.old`, and this one's hidden name.
+    for left in ["stable-0.4.0.old", ".stable-0.3.0.old-00ff"] {
+        write(&dir.join(left).join(meadow_name()), "boot left");
+        write(&dir.join(left).join(crate::RECORD), "release v0.4.0\n");
+    }
+    assert_eq!(h.names(Lang::Meadow), ["stable-0.4.0"]);
+    // Nor picked as a channel's newest.
+    let made = h
+        .run(&fake, |m| m.set_default(Lang::Meadow, "stable"))
+        .unwrap();
+    assert_eq!(made.unwrap().name, "stable-0.4.0");
+    // The next run that changes anything removes them, as nothing holds
+    // them now.
+    assert!(!dir.join("stable-0.4.0.old").exists());
+    assert!(!dir.join(".stable-0.3.0.old-00ff").exists());
+
+    // Taking a toolchain away leaves nothing of it that could be taken for
+    // a toolchain.
+    let mut h = Home::new("aside-remove");
+    fake.meadow(NIGHTLY_TAG, Some(NIGHTLY_A), false);
+    h.install(&fake, Lang::Meadow, Some("nightly")).unwrap();
+    h.install(&fake, Lang::Meadow, Some("0.4.0")).unwrap();
+    h.run(&fake, |m| {
+        m.remove(Lang::Meadow, "nightly-2026-11-28-84c9bd8", false)
+    })
+    .unwrap();
+    let left: Vec<String> = std::fs::read_dir(lang_dir(&h.home, Lang::Meadow))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        left.iter().all(|n| n == "stable-0.4.0" || n == "default"),
+        "{left:?}"
+    );
+}
+
+#[test]
+fn the_newest_of_builds_alike_is_the_same_whatever_order_they_come_in() {
+    let build = |name: &str| Build {
+        lang: Lang::Meadow,
+        name: name.to_string(),
+        record: Some(Record {
+            provenance: Provenance::Release("v0.4.0".into()),
+            name: None,
+            whole: true,
+        }),
+        dir: None,
+        default: false,
+    };
+    let a = build("stable-0.4.0");
+    let b = build("stable-0.4.0-copy");
+    assert_eq!(newest([&a, &b].into_iter()).unwrap().name, b.name);
+    assert_eq!(newest([&b, &a].into_iter()).unwrap().name, b.name);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_toolchain_whose_files_cannot_all_be_deleted_is_said_to_be_left() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = Fake::new();
+    fake.idyll(NIGHTLY_TAG, "nightly 2026-11-30 1234abc", None);
+    let mut h = Home::new("busy");
+    h.install(&fake, Lang::Idyll, Some("nightly")).unwrap();
+    // A directory whose entries cannot be deleted stands for a program that
+    // is running on Windows.
+    let dir = toolchain_dir(&h.home, Lang::Idyll, "nightly-2026-11-30-1234abc");
+    write(&dir.join("held/file"), "x");
+    std::fs::set_permissions(dir.join("held"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::remove_file(dir.join("held/file")).is_ok() {
+        // Run as root, which no permission stops.
+        return;
+    }
+    h.run(&fake, |m| {
+        m.remove(Lang::Idyll, "nightly-2026-11-30-1234abc", false)
+    })
+    .unwrap();
+    assert!(h.names(Lang::Idyll).is_empty());
+    assert!(h.said().contains("still running"), "{}", h.said());
+    assert!(!h.said().contains("removed idyll"), "{}", h.said());
+    // What is left is hidden, and goes once it can.
+    let lang = lang_dir(&h.home, Lang::Idyll);
+    let aside: Vec<PathBuf> = std::fs::read_dir(&lang)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with('.'))
+        .collect();
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    std::fs::set_permissions(
+        aside[0].join("held"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    h.run(&fake, |m| m.set_default(Lang::Idyll, "nightly"))
+        .unwrap();
+    assert!(!aside[0].exists());
+}
+
+#[test]
+fn making_an_installed_meadow_the_default_writes_idylls_link_again() {
+    let fake = Fake::new();
+    fake.meadow("v0.4.0", Some("v0.4.0"), true);
+    fake.meadow(NIGHTLY_TAG, Some(NIGHTLY_A), false);
+    fake.idyll(
+        NIGHTLY_TAG,
+        "nightly 2026-11-30 1234abc",
+        Some("meadow nightly 2026-11-27\n"),
+    );
+    let mut h = Home::new("relink-installed");
+    h.install(&fake, Lang::Meadow, None).unwrap();
+    h.install(&fake, Lang::Meadow, Some("nightly")).unwrap();
+    h.install(&fake, Lang::Idyll, Some("nightly")).unwrap();
+    // The default is the nightly, which meets Idyll: the one in bin.
+    assert_eq!(
+        linked_meadow(&h.bin(), Lang::Idyll).unwrap(),
+        absolute(&h.bin().join(meadow_name()))
+    );
+    // `install 0.4.0` finds it installed already, and makes it the
+    // default -- which does not meet Idyll, so Idyll is pointed at the
+    // nightly kept under toolchains/.
+    let out = h.install(&fake, Lang::Meadow, Some("0.4.0")).unwrap();
+    assert!(out.changed && out.build.default);
+    assert_eq!(read(&h.bin().join(meadow_name())), "boot v0.4.0");
+    let nightly = toolchain_dir(&h.home, Lang::Meadow, "nightly-2026-11-28-84c9bd8");
+    let want = absolute(&nightly.join(meadow_name()));
+    assert_eq!(linked_meadow(&h.bin(), Lang::Idyll).unwrap(), want);
+    let kept = toolchain_dir(&h.home, Lang::Idyll, "nightly-2026-11-30-1234abc");
+    assert_eq!(linked_meadow(&kept, Lang::Idyll).unwrap(), want);
+}
+
+#[test]
+fn an_update_keeps_a_meadow_only_in_bin_that_an_idyll_needs() {
+    let fake = Fake::new();
+    fake.meadow("v0.4.0", Some("v0.4.0"), true);
+    fake.idyll(
+        NIGHTLY_TAG,
+        "nightly 2026-11-30 1234abc",
+        Some("meadow nightly 2026-11-27\n"),
+    );
+    let mut h = Home::new("legacy-needed");
+    // A nightly meadow from before toolchains side by side, in bin only.
+    write(&h.bin().join(meadow_name()), "rust old nightly");
+    crate::write_record(
+        &crate::provenance_file(&h.home),
+        &Record {
+            provenance: Provenance::Release(NIGHTLY_TAG.into()),
+            name: Some(NIGHTLY_A.into()),
+            whole: true,
+        },
+    )
+    .unwrap();
+    // Idyll finds it will do, and installs no other.
+    let out = h.install(&fake, Lang::Idyll, Some("nightly")).unwrap();
+    assert!(out.also.is_empty());
+    assert_eq!(h.names(Lang::Meadow), ["nightly-2026-11-28-84c9bd8"]);
+
+    // An update to stable 0.4.0, which Idyll cannot run, keeps it.
+    let out = h.update(&fake, Lang::Meadow).unwrap();
+    assert_eq!(out.build.name, "stable-0.4.0");
+    assert!(out.removed.is_empty(), "{:?}", out.removed);
+    assert_eq!(
+        h.names(Lang::Meadow),
+        ["nightly-2026-11-28-84c9bd8", "stable-0.4.0"]
+    );
+    let kept = toolchain_dir(&h.home, Lang::Meadow, "nightly-2026-11-28-84c9bd8");
+    assert_eq!(read(&kept.join(meadow_name())), "rust old nightly");
+    assert_eq!(
+        linked_meadow(&h.bin(), Lang::Idyll).unwrap(),
+        absolute(&kept.join(meadow_name()))
+    );
+    assert!(h.said().contains("still needs it"), "{}", h.said());
+}
+
+#[test]
+fn an_update_still_replaces_a_meadow_only_in_bin_that_nothing_needs() {
+    let fake = Fake::new();
+    fake.meadow("v0.4.0", Some("v0.4.0"), true);
+    let mut h = Home::new("legacy-unneeded");
+    write(&h.bin().join(meadow_name()), "rust old");
+    crate::record(&h.home, &Provenance::Release("v0.3.0".into())).unwrap();
+    h.update(&fake, Lang::Meadow).unwrap();
+    assert_eq!(h.names(Lang::Meadow), ["stable-0.4.0"]);
+}
+
+#[test]
+fn a_moving_tag_github_will_not_say_is_not_unchanged() {
+    let fake = Fake::new();
+    fake.meadow(NIGHTLY_TAG, Some(NIGHTLY_A), false);
+    fake.meadow("v0.4.0", Some("v0.4.0"), true);
+    fake.idyll(
+        "v0.1.0-alpha",
+        "stable 0.1.0-alpha 2026-11-30 1234abc",
+        Some("meadow nightly 2026-11-27"),
+    );
+    let mut h = Home::new("lookup-failed");
+    h.install(&fake, Lang::Idyll, Some("0.1.0-alpha")).unwrap();
+    h.install(&fake, Lang::Meadow, Some("0.4.0")).unwrap();
+    let fetched = fake.fetched.borrow().len();
+
+    // GitHub's rate limit: whether the tag moved is not known.
+    let limit = "GitHub refused to say (403): most likely its rate limit; set GITHUB_TOKEN";
+    *fake.failing.borrow_mut() = Some(LookupError::Failed(limit.into()));
+    let err = h
+        .install(&fake, Lang::Idyll, Some("0.1.0-alpha"))
+        .unwrap_err();
+    assert!(err.contains("could not tell whether"), "{err}");
+    assert!(err.contains(limit), "{err}");
+    assert_eq!(fake.fetched.borrow().len(), fetched);
+    // A tag that does not move is the same build all the same.
+    let out = h.install(&fake, Lang::Meadow, Some("0.4.0")).unwrap();
+    assert!(!out.changed);
+
+    // A tag GitHub says is not there is said to be not there.
+    *fake.failing.borrow_mut() = Some(LookupError::Missing(
+        "meadow-lang/idyll has published no release tagged v9.9.9".into(),
+    ));
+    let err = h.install(&fake, Lang::Idyll, Some("9.9.9")).unwrap_err();
+    assert!(
+        err.contains("has published no release tagged v9.9.9"),
+        "{err}"
+    );
+    assert_eq!(fake.fetched.borrow().len(), fetched);
+}
+
+#[test]
+fn a_release_with_no_name_is_not_the_same_as_a_build_installed_by_its_commit() {
+    let have = Build::of_release(
+        Lang::Idyll,
+        &Release {
+            tag: "v0.1.0-alpha".into(),
+            name: Some("stable 0.1.0-alpha 2026-11-30 1234abc".into()),
+            assets: None,
+        },
+    );
+    assert!(!have.is(&Release::tagged("v0.1.0-alpha")));
+    let nightly = Build::of_release(Lang::Idyll, &Release::tagged(NIGHTLY_TAG));
+    assert!(!nightly.is(&Release::tagged(NIGHTLY_TAG)));
+    let fixed = Build::of_release(Lang::Idyll, &Release::tagged("v0.1.0"));
+    assert!(fixed.is(&Release::tagged("v0.1.0")));
+}
+
+#[test]
+fn a_requires_file_in_utf16_is_refused_and_one_with_a_mark_read() {
+    let fake = Fake::new();
+    fake.meadow(NIGHTLY_TAG, Some(NIGHTLY_A), false);
+    let utf16: Vec<u8> = "\u{feff}meadow nightly 2026-11-27\r\n"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    fake.publish(
+        Lang::Idyll,
+        NIGHTLY_TAG,
+        Some("nightly 2026-11-30 1234abc"),
+        false,
+        |d| {
+            write(&d.join(exe("idyll")), "idyll");
+            std::fs::write(d.join("requires"), &utf16).unwrap();
+        },
+    );
+    let mut h = Home::new("requires-utf16");
+    let err = h.install(&fake, Lang::Idyll, Some("nightly")).unwrap_err();
+    assert!(err.contains("UTF-16"), "{err}");
+    assert!(h.names(Lang::Idyll).is_empty());
+    assert!(!h.bin().join(exe("idyll")).exists());
+
+    // With a UTF-8 mark, and the language in capitals, it is read.
+    fake.publish(
+        Lang::Idyll,
+        NIGHTLY_TAG,
+        Some("nightly 2026-11-30 1234abc"),
+        false,
+        |d| {
+            write(&d.join(exe("idyll")), "idyll");
+            write(&d.join("requires"), "\u{feff}Meadow nightly 2026-11-27\r\n");
+        },
+    );
+    let out = h.install(&fake, Lang::Idyll, Some("nightly")).unwrap();
+    assert_eq!(
+        out.also.len(),
+        1,
+        "the meadow it asks for was not installed"
+    );
+    assert!(!h.said().contains("not understood"), "{}", h.said());
+}
+
+#[test]
+fn a_requires_file_not_one_line_of_which_is_understood_is_warned_of() {
+    let fake = Fake::new();
+    fake.idyll(
+        NIGHTLY_TAG,
+        "nightly 2026-11-30 1234abc",
+        Some("meadow >= 0.6\nmeadow nightly 2026-13-01\n"),
+    );
+    let mut h = Home::new("requires-ignored");
+    h.install(&fake, Lang::Idyll, Some("nightly")).unwrap();
+    assert!(h.said().contains("NOT ONE line"), "{}", h.said());
+    assert!(
+        h.said()
+            .contains("`meadow nightly 2026-13-01` in its `requires` is not understood"),
+        "{}",
+        h.said()
+    );
+}
+
+#[test]
+fn a_requires_file_that_is_not_utf8_is_warned_of() {
+    let fake = Fake::new();
+    fake.publish(
+        Lang::Idyll,
+        NIGHTLY_TAG,
+        Some("nightly 2026-11-30 1234abc"),
+        false,
+        |d| {
+            write(&d.join(exe("idyll")), "idyll");
+            std::fs::write(d.join("requires"), b"meadow nightly 2026-11-27 \xff\n").unwrap();
+        },
+    );
+    let mut h = Home::new("requires-latin1");
+    h.install(&fake, Lang::Idyll, Some("nightly")).unwrap();
+    assert!(h.said().contains("is not UTF-8 text"), "{}", h.said());
+}
+
+#[test]
+fn installing_idyll_with_a_meadow_says_the_meadows_meadowup_was_placed() {
+    let fake = Fake::new();
+    fake.meadow(NIGHTLY_TAG, Some(NIGHTLY_A), false);
+    fake.idyll(
+        NIGHTLY_TAG,
+        "nightly 2026-11-30 1234abc",
+        Some("meadow nightly 2026-11-27\n"),
+    );
+    let mut h = Home::new("idyll-meadowup");
+    let out = h.install(&fake, Lang::Idyll, Some("nightly")).unwrap();
+    assert_eq!(out.also.len(), 1);
+    assert!(out.meadowup, "the meadow's meadowup would be overwritten");
+    assert_eq!(read(&h.bin().join(crate::up_name())), "meadowup");
+}
+
+/// Releases that are archives made here, unpacked as a downloaded one is.
+struct Archived {
+    dir: Scratch,
+    /// (repo, release, archive)
+    releases: Vec<(String, Release, PathBuf)>,
+}
+
+impl Archived {
+    fn new() -> Archived {
+        Archived {
+            dir: scratch_dir("meadowup-archived").unwrap(),
+            releases: Vec::new(),
+        }
+    }
+
+    /// Make the archive of a release of `lang` from what `make` puts in a
+    /// directory, with the `tar` that will unpack it.
+    fn publish(&mut self, lang: Lang, tag: &str, name: &str, make: impl FnOnce(&Path)) {
+        let n = self.releases.len();
+        let src = self.dir.join(format!("src{n}"));
+        std::fs::create_dir_all(&src).unwrap();
+        make(&src);
+        let archive = self.dir.join(format!("r{n}.tar.gz"));
+        let made = std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src)
+            .arg(".")
+            .status()
+            .unwrap();
+        assert!(made.success());
+        self.releases.push((
+            lang.repo().to_string(),
+            Release {
+                tag: tag.to_string(),
+                name: Some(name.to_string()),
+                assets: None,
+            },
+            archive,
+        ));
+    }
+}
+
+impl Releases for Archived {
+    fn lookup(&self, repo: &str, tag: Option<&str>) -> Result<Release, LookupError> {
+        self.releases
+            .iter()
+            .find(|(r, rel, _)| r == repo && Some(rel.tag.as_str()) == tag)
+            .map(|(_, rel, _)| rel.clone())
+            .ok_or_else(|| LookupError::Missing(format!("no release {tag:?} of {repo}")))
+    }
+
+    fn fetch(&self, repo: &str, tag: &str, _asset: &str) -> Result<Scratch, String> {
+        let (_, _, archive) = self
+            .releases
+            .iter()
+            .find(|(r, rel, _)| r == repo && rel.tag == tag)
+            .ok_or_else(|| format!("no release {tag} of {repo}"))?;
+        let into = scratch_dir("meadowup-unpacked")?;
+        crate::release::open(archive, &into)?;
+        Ok(into)
+    }
+}
+
+#[test]
+fn an_idyll_and_its_meadow_are_installed_from_real_archives() {
+    let mut rel = Archived::new();
+    rel.publish(Lang::Meadow, NIGHTLY_TAG, NIGHTLY_A, |d| {
+        meadow_archive(d, NIGHTLY_A)
+    });
+    rel.publish(
+        Lang::Idyll,
+        NIGHTLY_TAG,
+        "nightly 2026-11-30 1234abc",
+        |d| {
+            write(&d.join(exe("idyll")), "idyll from an archive");
+            write(&d.join("requires"), "meadow nightly 2026-11-27\n");
+        },
+    );
+    let home = scratch_dir("meadowup-home-archived").unwrap();
+    let mut say = |_: Note| {};
+    let mut m = Manager::new(home.to_path_buf(), TARGET, &rel, &mut say);
+    let out = m
+        .install(&Request {
+            wanted: Some("nightly".into()),
+            ..Request::new(Lang::Idyll)
+        })
+        .unwrap();
+    assert_eq!(out.also.len(), 1);
+    let bin = bin_dir(&home);
+    assert_eq!(read(&bin.join(exe("idyll"))), "idyll from an archive");
+    assert_eq!(read(&bin.join(meadow_name())), format!("boot {NIGHTLY_A}"));
+    assert_eq!(read(&bin.join("lib/Std/src/Prelude.mw")), NIGHTLY_A);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_real_archive_with_a_link_or_a_pipe_in_it_installs_nothing() {
+    for (what, make) in [
+        ("a link", "link"),
+        ("neither a file nor a directory", "fifo"),
+    ] {
+        let mut rel = Archived::new();
+        rel.publish(
+            Lang::Idyll,
+            NIGHTLY_TAG,
+            "nightly 2026-11-30 1234abc",
+            |d| {
+                write(&d.join(exe("idyll")), "idyll");
+                let at = d.join("requires");
+                if make == "link" {
+                    std::os::unix::fs::symlink("/etc/passwd", &at).unwrap();
+                } else {
+                    let made = std::process::Command::new("mkfifo")
+                        .arg(&at)
+                        .status()
+                        .unwrap();
+                    assert!(made.success());
+                }
+            },
+        );
+        let home = scratch_dir("meadowup-home-archived-bad").unwrap();
+        let mut say = |_: Note| {};
+        let mut m = Manager::new(home.to_path_buf(), TARGET, &rel, &mut say);
+        let err = m
+            .install(&Request {
+                wanted: Some("nightly".into()),
+                ..Request::new(Lang::Idyll)
+            })
+            .unwrap_err();
+        assert!(err.contains(what), "{err}");
+        assert!(!bin_dir(&home).join(exe("idyll")).exists());
+    }
 }

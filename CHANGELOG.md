@@ -514,6 +514,68 @@ last release is under _Unreleased_.
 
 ### Fixed
 
+- `meadowup`, since it installs Idyll and keeps toolchains side by side:
+  - Making an installed meadow the default (`meadowup install <version>`
+    when it is already installed) writes `idyll.meadow` again, as
+    `meadowup default` did, so an Idyll no longer runs a meadow that does
+    not meet its `requires`.
+  - `meadowup update` no longer takes away a meadow from before toolchains
+    side by side, kept only in `bin`, that an installed Idyll needs: it is
+    kept under `toolchains/`, as `install` keeps it.
+  - A downloaded archive holding a named pipe, a device or anything else
+    that is not a file or a directory is refused, as one with a link is: a
+    pipe made the copy wait for ever on Linux and macOS. An archive nested
+    more than 64 directories deep or holding more than 200,000 files is
+    refused too, rather than overflowing the stack on Windows.
+  - A toolchain directory that could not be deleted on Windows, because a
+    program in it was running, is put aside under a hidden name rather than
+    `<name>.old`. A `<name>.old` was listed as a toolchain, `default
+    <channel>` could pick it, and taking away a toolchain called `X` first
+    deleted any `X.old`, which could be another toolchain. What is put
+    aside is removed by a later run once nothing holds it, and `remove`
+    says that some of it was left rather than that it was all removed. Of
+    two builds alike, `default <channel>` picks the same one whatever order
+    they are listed in.
+  - A release GitHub will not say anything of -- its API's rate limit, or
+    no network -- is no longer reported unchanged when it is a tag that
+    moves, nor a download that then fails reported as a missing build: the
+    lookup's error is said, and for a 403, that it is most likely the rate
+    limit, which `GITHUB_TOKEN` raises.
+  - `GITHUB_TOKEN` is handed to `curl` in a file of this run's own,
+    readable by its owner alone and deleted afterwards, rather than on its
+    command line, which any user of the machine can read. `curl` is held to
+    HTTPS, redirects included.
+  - An Idyll's `requires` file saved as UTF-16 is refused with an error,
+    rather than read as asking nothing of meadow; one that is not UTF-8 is
+    warned of; a UTF-8 byte-order mark is fine. A language's name and
+    `nightly` are read in any case, a date must be a day there is, and a
+    file none of whose lines is understood is warned of plainly.
+  - `meadowup uninstall` takes away only what meadowup and meadow put in
+    the home -- `bin`, `toolchains`, `lib`, `std`, `git`, the record files,
+    `env`, and `scripts/install.sh`'s clone in `src` -- and leaves the home,
+    saying what is left, when anything else is in it. It used to delete the
+    whole directory `MEADOW_HOME` named.
+  - An empty or relative `MEADOW_HOME`, or no home directory to find, is
+    refused: it meant the current directory, which `uninstall` then
+    deleted.
+  - The temporary directory a download goes into has a name no one else
+    can guess, is always made new rather than reused, and on Unix is
+    readable by its owner alone, so that another user of a shared `/tmp`
+    cannot make it, or a link where it will be, first.
+  - Two meadowups no longer change a home at once: one holds a lock on
+    `~/.meadow/.meadowup.lock` while it installs, updates, removes or
+    changes a default, and another says so and stops. The lock is the
+    operating system's, so a meadowup that crashes leaves none behind.
+  - `meadowup install idyll`, when it installs a meadow for Idyll, no
+    longer puts the running meadowup over the newer one that meadow's
+    release just placed.
+  - An install whose new toolchain could not be moved into place leaves
+    nothing of it laid out beside the others.
+  - A toolchain is not given a name Windows keeps for a device (`CON`,
+    `NUL`, `COM1` and the rest, with or without an extension), one ending
+    in `.`, or, in any case, the name of a file kept beside the toolchains
+    or of a channel. A nightly from before that does not say its day and
+    commit is called `legacy-nightly` rather than `nightly`.
 - MeadowBoot could call one package's `impl` for another's. An `impl`'s
   dictionary is named by a binder below every binder of the packages its
   own package depends on, so two packages that do not depend on each other

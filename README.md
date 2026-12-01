@@ -106,7 +106,7 @@ curl -fsSL https://raw.githubusercontent.com/meadow-lang/meadow/master/scripts/m
 meadowup install 0.2.0                    # a particular release
 meadowup install nightly                  # master's latest build, and follow it
 meadowup default stable                   # follow the releases again
-meadowup update                           # bring every toolchain forward
+meadowup update                           # each language's default to its newest
 meadowup update --force                   # install again even if current
 meadowup install --no-modify-path         # leave profiles and PATH alone
 meadowup install idyll                    # Idyll, and a meadow it can run

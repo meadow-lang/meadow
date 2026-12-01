@@ -40,14 +40,204 @@ pub const fn up_name() -> &'static str {
 
 /// Where Meadow keeps everything that is not a source file: the binaries, the
 /// extracted standard library, the git cache. `MEADOW_HOME` overrides it.
-pub fn home() -> PathBuf {
-    if let Ok(dir) = std::env::var("MEADOW_HOME") {
-        return PathBuf::from(dir);
+pub fn home() -> Result<PathBuf, String> {
+    home_from(
+        std::env::var_os("MEADOW_HOME"),
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")),
+    )
+}
+
+/// [`home`], from `MEADOW_HOME` and the user's home directory as they are
+/// set.
+///
+/// Either must be an absolute path. An empty or a relative one would be a
+/// home in whatever directory meadowup was run from -- installed into, and
+/// taken away by `uninstall` -- so it is refused, with what to set instead.
+pub fn home_from(
+    meadow_home: Option<std::ffi::OsString>,
+    user_home: Option<std::ffi::OsString>,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = meadow_home {
+        let dir = PathBuf::from(dir);
+        if dir.as_os_str().is_empty() {
+            return Err(
+                "MEADOW_HOME is set, but empty: set it to the absolute path of the \
+                 directory meadow is to be installed in, or unset it for ~/.meadow"
+                    .to_string(),
+            );
+        }
+        if !dir.is_absolute() {
+            return Err(format!(
+                "MEADOW_HOME is {}, which is not an absolute path: set it to one",
+                dir.display()
+            ));
+        }
+        return Ok(dir);
     }
-    let base = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .unwrap_or_else(|_| ".".to_string());
-    Path::new(&base).join(".meadow")
+    match user_home.map(PathBuf::from) {
+        Some(base) if base.is_absolute() => Ok(base.join(".meadow")),
+        _ => Err(
+            "could not tell where your home directory is (neither USERPROFILE nor \
+                  HOME is an absolute path): set MEADOW_HOME to the absolute path of the \
+                  directory meadow is to be installed in"
+                .to_string(),
+        ),
+    }
+}
+
+/// What meadowup and meadow make at the top of a home, and all that
+/// `meadowup uninstall` takes away: anything else there is someone else's.
+///
+/// * `bin`: each language's default toolchain, and meadowup.
+/// * `toolchains`: every toolchain installed ([`toolchains`]).
+/// * `channel`, `toolchain`: the channel meadow follows, and the record of
+///   where the meadow in `bin` came from.
+/// * `env`: what a Unix shell profile sources to find `bin`.
+/// * `lib`, `std`, `git`: the Rust `meadow`'s caches -- the runtime
+///   libraries it builds and the standard library it compiles, the library's
+///   sources as the editor support reads them, and git dependencies.
+/// * [`LOCK`]: what keeps two meadowups from changing a home at once.
+///
+/// `scripts/install.sh` clones the source into `src` when it builds from it;
+/// that is taken away too, when it is that clone ([`is_source_clone`]).
+pub const HOME_ENTRIES: &[&str] = &[
+    "bin",
+    "toolchains",
+    "channel",
+    RECORD,
+    "env",
+    "lib",
+    "std",
+    "git",
+    LOCK,
+];
+
+/// Whether `dir` is the clone of Meadow's source `scripts/install.sh` makes:
+/// a git checkout with the installer in it.
+pub fn is_source_clone(dir: &Path) -> bool {
+    dir.join(".git").exists() && dir.join("installer").join("Cargo.toml").is_file()
+}
+
+/// What `meadowup uninstall` did in a home.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Cleared {
+    /// What was taken away, by name.
+    pub removed: Vec<String>,
+    /// What was not meadow's, and is left: the home with it.
+    pub left: Vec<String>,
+}
+
+/// Take away what meadowup and meadow made in `home` ([`HOME_ENTRIES`]),
+/// answering what else is there. The lock file, and `home` itself once
+/// nothing else is in it, are the caller's to take away when it has let go
+/// of the lock: on Windows a file that is open cannot always be deleted.
+pub fn clear_home(home: &Path) -> Result<Cleared, String> {
+    let mut out = Cleared::default();
+    let mut ours: Vec<&str> = HOME_ENTRIES
+        .iter()
+        .copied()
+        .filter(|e| *e != LOCK)
+        .collect();
+    if is_source_clone(&home.join("src")) {
+        ours.push("src");
+    }
+    for name in ours {
+        let path = home.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let done = if meta.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        done.map_err(|e| {
+            format!(
+                "could not remove {} ({e}): close any meadow, meadowup or idyll that is \
+                 running, and uninstall again",
+                path.display()
+            )
+        })?;
+        out.removed.push(name.to_string());
+    }
+    out.left = std::fs::read_dir(home)
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n != LOCK)
+                .collect()
+        })
+        .unwrap_or_default();
+    out.left.sort();
+    Ok(out)
+}
+
+/// The file `meadowup` holds locked while it changes a home.
+pub const LOCK: &str = ".meadowup.lock";
+
+/// A home locked against any other meadowup changing it, for as long as this
+/// is held.
+///
+/// The lock is the operating system's on an open file -- `flock` on Unix,
+/// `LockFileEx` on Windows -- and so is let go of when this is dropped, or
+/// when the process ends however it ends: a crash leaves no lock behind.
+/// The file itself stays, empty, as a name to lock.
+#[derive(Debug)]
+pub struct HomeLock {
+    _file: std::fs::File,
+}
+
+/// Lock `home` against any other meadowup changing it at the same time,
+/// making it if need be. Refused, saying so, when another holds it.
+pub fn lock(home: &Path) -> Result<HomeLock, String> {
+    std::fs::create_dir_all(home).map_err(|e| format!("could not make {}: {e}", home.display()))?;
+    let path = home.join(LOCK);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(HomeLock { _file: file }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "another meadowup is changing {} (it holds {}): let it finish, then run this again",
+            home.display(),
+            path.display()
+        )),
+        // A file system that cannot lock -- some network ones -- is used
+        // as it was before there was a lock.
+        Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+            Ok(HomeLock { _file: file })
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(format!("could not lock {}: {e}", path.display()))
+        }
+    }
+}
+
+/// A string no other call in any process is likely to answer: for the name
+/// of a directory of this run's own. From the random keys the standard
+/// library seeds its hash maps with, the time, this process and a count.
+pub fn unique() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut words = [0u64; 2];
+    for (i, w) in words.iter_mut().enumerate() {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(n);
+        h.write_u128(nanos);
+        h.write_u32(std::process::id());
+        h.write_usize(i);
+        *w = h.finish();
+    }
+    format!("{:016x}{:016x}", words[0], words[1])
 }
 
 /// Where the toolchain in `home` came from, as the last install recorded it.
@@ -285,13 +475,30 @@ pub fn valid_tag(tag: &str) -> bool {
 ///
 /// Each call has a directory of its own, so that an install that fetches two
 /// releases -- an Idyll and the Meadow it needs -- keeps both.
+///
+/// The system's temporary directory is shared with every user of the
+/// machine, so the name is one no one else could have guessed, and the
+/// directory is made new -- never one that is there already, which someone
+/// else could have made, or put a link at -- and on Unix, readable by its
+/// owner alone.
 pub fn scratch_dir(prefix: &str) -> Result<Scratch, String> {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
-    Ok(Scratch(dir))
+    let base = std::env::temp_dir();
+    for _ in 0..8 {
+        let dir = base.join(format!("{prefix}-{}", unique()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut make = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+        match make.create(&dir) {
+            Ok(()) => return Ok(Scratch(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("could not make {}: {e}", dir.display())),
+        }
+    }
+    Err(format!(
+        "could not make a directory of this run's own in {}",
+        base.display()
+    ))
 }
 
 /// A directory that is removed when this is dropped: when an install is done,
@@ -497,8 +704,10 @@ pub mod path {
 
         fn as_u16(bytes: &[u8]) -> Vec<u16> {
             bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect()
         }
 
@@ -746,6 +955,123 @@ mod provenance_tests {
             provenance(&home),
             Some(Provenance::Release("v0.6.0".into()))
         );
+    }
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn abs(p: &str) -> OsString {
+        let base = std::env::temp_dir();
+        base.join(p).into_os_string()
+    }
+
+    #[test]
+    fn an_empty_or_relative_home_is_refused_rather_than_the_current_directory() {
+        let user = Some(abs("someone"));
+        let err = home_from(Some(OsString::new()), user.clone()).unwrap_err();
+        assert!(err.contains("MEADOW_HOME is set, but empty"), "{err}");
+        let err = home_from(Some("relative/home".into()), user.clone()).unwrap_err();
+        assert!(err.contains("not an absolute path"), "{err}");
+        let err = home_from(Some(".".into()), user.clone()).unwrap_err();
+        assert!(err.contains("not an absolute path"), "{err}");
+        // No home directory to go by is refused too, not `./.meadow`.
+        let err = home_from(None, None).unwrap_err();
+        assert!(err.contains("set MEADOW_HOME"), "{err}");
+        let err = home_from(None, Some("".into())).unwrap_err();
+        assert!(err.contains("set MEADOW_HOME"), "{err}");
+
+        assert_eq!(
+            home_from(Some(abs("mh")), user.clone()).unwrap(),
+            PathBuf::from(abs("mh"))
+        );
+        assert_eq!(
+            home_from(None, user).unwrap(),
+            PathBuf::from(abs("someone")).join(".meadow")
+        );
+    }
+
+    #[test]
+    fn a_scratch_directory_is_new_unguessable_and_private() {
+        let a = scratch_dir("meadowup-private").unwrap();
+        let b = scratch_dir("meadowup-private").unwrap();
+        assert_ne!(*a, *b);
+        let name = a.file_name().unwrap().to_string_lossy().to_string();
+        let suffix = name.strip_prefix("meadowup-private-").unwrap();
+        assert_eq!(suffix.len(), 32, "{name}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&*a).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{mode:o}");
+        }
+        let path = a.to_path_buf();
+        drop(a);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_home_is_changed_by_one_meadowup_at_a_time() {
+        let home = scratch_dir("meadowup-lock").unwrap();
+        let held = lock(&home).unwrap();
+        let err = lock(&home).unwrap_err();
+        assert!(err.contains("another meadowup is changing"), "{err}");
+        drop(held);
+        // Let go of, it is there to take again.
+        let again = lock(&home).unwrap();
+        drop(again);
+    }
+
+    #[test]
+    fn uninstalling_takes_away_only_what_meadow_made() {
+        let home = scratch_dir("meadowup-clear").unwrap();
+        for dir in [
+            "bin/lib/Std",
+            "toolchains/meadow/stable-0.4.0",
+            "git/db",
+            "lib",
+            "std/0.4.0",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        for file in ["bin/meadow", "channel", "toolchain", "env", "notes.txt"] {
+            std::fs::write(home.join(file), "x").unwrap();
+        }
+        std::fs::create_dir_all(home.join("projects/mine")).unwrap();
+        // A `src` that is not install.sh's clone is someone else's too.
+        std::fs::create_dir_all(home.join("src")).unwrap();
+        std::fs::write(home.join("src/main.rs"), "fn main() {}").unwrap();
+
+        let cleared = clear_home(&home).unwrap();
+        assert_eq!(cleared.left, ["notes.txt", "projects", "src"]);
+        for gone in [
+            "bin",
+            "toolchains",
+            "git",
+            "lib",
+            "std",
+            "channel",
+            "toolchain",
+            "env",
+        ] {
+            assert!(!home.join(gone).exists(), "{gone} was left");
+        }
+        assert_eq!(
+            std::fs::read_to_string(home.join("notes.txt")).unwrap(),
+            "x"
+        );
+
+        // install.sh's clone is meadow's, and goes.
+        let home = scratch_dir("meadowup-clear-src").unwrap();
+        std::fs::create_dir_all(home.join("src/.git")).unwrap();
+        std::fs::create_dir_all(home.join("src/installer")).unwrap();
+        std::fs::write(home.join("src/installer/Cargo.toml"), "").unwrap();
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        let cleared = clear_home(&home).unwrap();
+        assert!(cleared.left.is_empty(), "{:?}", cleared.left);
+        assert!(cleared.removed.contains(&"src".to_string()));
     }
 }
 
