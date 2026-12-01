@@ -613,6 +613,31 @@ last release is under _Unreleased_.
     not say its day and commit is called `legacy-nightly` rather than
     `nightly`, and one an earlier meadowup installed as `nightly` is renamed
     so, or for what its record says it is.
+  - `meadowup uninstall` run on Windows from the installed `meadowup.exe`,
+    the usual way, takes the whole home: the running `meadowup.exe` is
+    moved aside, and a helper left waiting deletes it, and what is left of
+    the home, a few seconds after it exits. The home keeps its mark until
+    nothing of meadow's is in it, and a home holding nothing of meadow's but
+    such a file moved aside is still taken for meadow's, so that a second
+    uninstall finishes the first.
+  - `meadowup uninstall` takes from a shell profile only the line meadowup
+    added, the one after its `# added by the meadow installer` comment, and
+    the comment: a line of the user's own sourcing the same file is left.
+    Where the home's `env` is not meadowup's, no profile is changed, and
+    `meadowup install` no longer tells you to source it.
+  - `meadowup install` does not write through an `env` that is a link,
+    which made a file where a dangling link pointed, or replaced another
+    home's `env`.
+  - What an interrupted download left in the home's `.tmp` is removed by
+    the next install or update; only meadowup's own directories, and never
+    through a link. A `bin/lib.old` is removed only when it is a
+    toolchain's library.
+  - A home that is a link, named with a `/` at its end, is uninstalled as
+    one that is not: the separator is dropped wherever the home is read.
+  - A failed install into a directory meadowup had not used leaves no lock
+    file in it.
+  - On Windows, a home that is a junction is shown as `D:\...`, not
+    `\\?\D:\...`.
 - MeadowBoot could call one package's `impl` for another's. An `impl`'s
   dictionary is named by a binder below every binder of the packages its
   own package depends on, so two packages that do not depend on each other

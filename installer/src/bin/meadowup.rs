@@ -133,25 +133,32 @@ fn run(argv: &[String]) -> Result<(), String> {
         return run_in(command, &opts);
     }
     let new_home = !opts.home.exists();
+    let new_lock = !opts.home.join(meadowup::LOCK).exists();
     let lock = meadowup::lock(&opts.home, installs)?;
     if let Some(w) = &lock.warning {
         ui::warn(w);
     }
     let done = run_in(command, &opts);
     drop(lock);
-    if done.is_err() && new_home {
-        undo_new_home(&opts.home);
+    if done.is_err() && new_lock {
+        undo_failed(&opts.home, new_home);
     }
     done
 }
 
-/// Take away a home a failed install made, if nothing was installed in it:
-/// the lock file, the scratch directory, and the home itself, if that is
-/// all there is.
-fn undo_new_home(home: &Path) {
+/// Take away what a failed run made of a home it found with no lock file in
+/// it -- where nothing was installed, so that the home is no more meadow's
+/// than it was: the lock file and the scratch directory, if it is empty;
+/// and the home itself, if the run made it and it is empty now.
+fn undo_failed(home: &Path, new_home: bool) {
+    if home.join(uninstall::MARKER).exists() {
+        return;
+    }
     let _ = std::fs::remove_file(home.join(meadowup::LOCK));
     let _ = std::fs::remove_dir(home.join(meadowup::SCRATCH));
-    let _ = std::fs::remove_dir(home);
+    if new_home {
+        let _ = std::fs::remove_dir(home);
+    }
 }
 
 fn run_in(command: Command, opts: &Options) -> Result<(), String> {
@@ -384,13 +391,21 @@ fn install(
     if !out.meadowup {
         install_self(&bin)?;
     }
-    if opts.modify_path {
-        match path::add(&bin) {
-            Ok(true) => ui::info(format!("added {} to your PATH", bin.display())),
-            Ok(false) => {}
-            Err(e) => ui::warn(format!("could not update PATH: {e}")),
-        }
-    }
+    // Whether `bin` was put on the PATH, or was there already: if not,
+    // what is said at the end says to put it there, and not to source an
+    // `env` that may not be meadowup's.
+    let on_path = opts.modify_path
+        && match path::add(&bin) {
+            Ok(true) => {
+                ui::info(format!("added {} to your PATH", bin.display()));
+                true
+            }
+            Ok(false) => true,
+            Err(e) => {
+                ui::warn(format!("could not update PATH: {e}"));
+                false
+            }
+        };
     for name in &out.removed {
         ui::info(format!(
             "removed {} {name}, which this replaces",
@@ -436,7 +451,7 @@ fn install(
         println!();
     }
     if before.is_none() {
-        if opts.modify_path {
+        if on_path {
             if cfg!(windows) {
                 println!("Open a new terminal, then run `{}`.", lang.name());
             } else {
@@ -620,15 +635,17 @@ fn uninstall(opts: &Options) -> Result<(), String> {
     // is what goes.
     let linked = meta.file_type().is_symlink();
     let home = if linked {
-        std::fs::canonicalize(as_given)
-            .map_err(|e| format!("could not follow the link {}: {e}", as_given.display()))?
+        let real = std::fs::canonicalize(as_given)
+            .map_err(|e| format!("could not follow the link {}: {e}", as_given.display()))?;
+        meadowup::simplified(&real)
     } else {
         as_given.clone()
     };
     if !uninstall::is_meadow_home(&home) {
         return Err(format!(
             "{} does not look like a Meadow home -- it has no {}, nor the record of an \
-             install with bin/{} beside it -- so nothing was taken away",
+             install with bin/{} beside it, nor a toolchain's file moved aside in bin -- so \
+             nothing was taken away",
             as_given.display(),
             uninstall::MARKER,
             up_name()
@@ -672,6 +689,46 @@ fn uninstall(opts: &Options) -> Result<(), String> {
                 .map_err(|e| format!("could not remove the link {}: {e}", as_given.display()))?;
             ui::info(format!("removing {}, the link to it", as_given.display()));
         }
+    } else if !cleared.running.is_empty() {
+        // On Windows a running program -- this one, run from `bin` -- can
+        // only be moved aside. It is deleted once it has exited, and the
+        // rest of the home with it where nothing else is left, by a helper
+        // left waiting; or, failing that, by the next uninstall.
+        let names: Vec<String> = cleared
+            .running
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        if remove_after_exit(&home, &cleared.running) {
+            ui::info(format!(
+                "{} is running, so it is moved aside: it is removed a few seconds after this \
+                 exits, and with it {}, if nothing else is left in it",
+                names.join(", "),
+                home.display()
+            ));
+        } else {
+            ui::warn(format!(
+                "{} is running, so it is left, moved aside: run `meadowup uninstall` again \
+                 once it has exited, or delete it",
+                names.join(", ")
+            ));
+        }
+        let others: Vec<&String> = cleared
+            .left
+            .iter()
+            .filter(|n| *n != uninstall::MARKER && *n != "bin")
+            .collect();
+        if !others.is_empty() {
+            ui::warn(format!(
+                "{} also holds what meadowup did not put there, which is left: {}",
+                home.display(),
+                others
+                    .iter()
+                    .map(|n| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
     } else {
         ui::warn(format!(
             "left {}, as it still holds: {}",
@@ -688,6 +745,65 @@ fn uninstall(opts: &Options) -> Result<(), String> {
         println!("Open a new shell for the PATH change to take.");
     }
     Ok(())
+}
+
+/// Have the files `running` in `home`'s `bin` deleted once this program has
+/// exited, by a `cmd` left waiting for it -- and then `bin`, the mark and the
+/// home, each if nothing else is in it. Whether one was started.
+///
+/// `cmd` and `ping`, which it waits with, are the system's own, by their
+/// whole paths; `rmdir` takes away only an empty directory. A path `cmd`
+/// would read anything into -- a `%` or a `"` in it -- is left for the next
+/// uninstall instead.
+#[cfg(windows)]
+fn remove_after_exit(home: &Path, running: &[PathBuf]) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let quote = |p: &Path| -> Option<String> {
+        let s = p.to_str()?;
+        (!s.contains(['%', '"'])).then(|| format!("\"{s}\""))
+    };
+    let (Ok(cmd), Ok(ping)) = (
+        meadowup::release::tool("cmd"),
+        meadowup::release::tool("PING"),
+    ) else {
+        return false;
+    };
+    let files: Option<Vec<String>> = running.iter().map(|p| quote(p)).collect();
+    let (Some(files), Some(bin), Some(marker), Some(home_q), Some(ping)) = (
+        files,
+        quote(&bin_dir(home)),
+        quote(&home.join(uninstall::MARKER)),
+        quote(home),
+        quote(&ping),
+    ) else {
+        return false;
+    };
+    let wait = format!("{ping} -n 3 127.0.0.1 >NUL");
+    let delete = format!("del /F /Q {} >NUL 2>&1", files.join(" "));
+    let gone: String = files.iter().map(|f| format!("if not exist {f} ")).collect();
+    let script = format!(
+        "{wait} & {delete} & {wait} & {delete} & rmdir {bin} >NUL 2>&1 & \
+         {gone}del /F /Q {marker} >NUL 2>&1 & rmdir {home_q} >NUL 2>&1"
+    );
+    let system = cmd.parent().map(Path::to_path_buf).unwrap_or_default();
+    std::process::Command::new(&cmd)
+        .raw_arg(format!("/D /S /C \"{script}\""))
+        .current_dir(system)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+        .spawn()
+        .is_ok()
+}
+
+/// Elsewhere a running program's file can be deleted, so nothing is ever
+/// left running to wait for.
+#[cfg(not(windows))]
+fn remove_after_exit(_home: &Path, _running: &[PathBuf]) -> bool {
+    false
 }
 
 fn help() {

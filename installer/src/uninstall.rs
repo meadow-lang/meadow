@@ -22,7 +22,7 @@
 use crate::lang::{Lang, exe};
 use crate::toolchain::{host_name, rust_name};
 use crate::{Channel, LOCK, RECORD, SCRATCH, bin_dir, read_record, up_name};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The file meadowup writes in a home it installs into, which says the home
 /// is meadow's to take away.
@@ -43,11 +43,32 @@ pub fn mark(home: &Path) -> std::io::Result<()> {
 
 /// Whether `home` is one meadowup made: it has [`MARKER`], or it is an
 /// install from before there was one, with the record of where the meadow in
-/// `bin` came from and `bin/meadowup` beside it.
+/// `bin` came from and `bin/meadowup` beside it -- or all that is left of
+/// one is what was moved aside in `bin` because it was running when an
+/// uninstall took the rest ([`aside_in_bin`]).
 pub fn is_meadow_home(home: &Path) -> bool {
     home.join(MARKER).is_file()
         || (read_record(&crate::provenance_file(home)).is_some()
             && bin_dir(home).join(up_name()).is_file())
+        || !aside_in_bin(home).is_empty()
+}
+
+/// The files of a toolchain in `home`'s `bin` that were moved aside to be
+/// deleted, `<name>.old`, and are still there: on Windows, the image of a
+/// program that was running, `meadowup` above all when an uninstall is run
+/// from it. Not through a link.
+pub fn aside_in_bin(home: &Path) -> Vec<PathBuf> {
+    let bin = bin_dir(home);
+    let real_dir =
+        std::fs::symlink_metadata(&bin).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    if !real_dir {
+        return Vec::new();
+    }
+    bin_files()
+        .into_iter()
+        .map(|f| bin.join(format!("{f}.old")))
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
+        .collect()
 }
 
 /// What [`clear`] did.
@@ -60,6 +81,10 @@ pub struct Cleared {
     /// Everything still in the home but the lock file, by name: if this is
     /// empty, the home itself can go.
     pub left: Vec<String>,
+    /// What of a toolchain's is still in `bin` because it is running, moved
+    /// aside to be deleted once it has stopped ([`aside_in_bin`]). While
+    /// anything is, the home keeps its mark.
+    pub running: Vec<PathBuf>,
 }
 
 /// One of meadow's names at the top of a home, and whether what is there
@@ -102,8 +127,12 @@ pub fn clear(home: &Path) -> Result<Cleared, String> {
             ));
         }
     }
+    // The mark goes last, and only when nothing of meadow's is left: with
+    // a program of it still running, the next uninstall must still know the
+    // home for meadow's.
+    out.running = aside_in_bin(home);
     let marker = home.join(MARKER);
-    if marker.is_file() {
+    if marker.is_file() && out.running.is_empty() {
         remove(&marker, false)?;
         out.removed.push(MARKER.to_string());
     }
@@ -368,18 +397,13 @@ pub fn is_source_clone(dir: &Path) -> bool {
 /// meadowup's scratch directory: what is left of downloads, each in a
 /// directory named `meadowup-<what>-<32 hexadecimal digits>`.
 fn is_scratch(dir: &Path) -> bool {
-    only(dir, |n, t| {
-        t.is_dir()
-            && n.starts_with("meadowup-")
-            && n.rsplit_once('-')
-                .is_some_and(|(_, h)| h.len() == 32 && h.chars().all(|c| c.is_ascii_hexdigit()))
-    })
+    only(dir, |n, t| t.is_dir() && crate::is_scratch_name(n))
 }
 
 /// `bin/lib`: a toolchain's library, as a release lays it out: `Std` with
 /// its `Meadow.toml`, the precompiled `Std.mwstd`, and a directory of Silo's
 /// runtime for each phone's target.
-fn is_toolchain_lib(dir: &Path) -> bool {
+pub(crate) fn is_toolchain_lib(dir: &Path) -> bool {
     dir.join("Std").join("Meadow.toml").is_file()
         && only(dir, |n, t| {
             (t.is_dir() && (n == "Std" || n.contains('-'))) || (t.is_file() && n == "Std.mwstd")
@@ -623,9 +647,22 @@ mod tests {
         let said = cleared.kept.join("\n");
         assert!(said.contains(&format!("{}.old", up_name())), "{said}");
         assert!(!said.contains(".old.old"), "{said}");
-        assert_eq!(cleared.left, ["bin"]);
+        // The mark stays while anything of meadow's does, so that the next
+        // uninstall still knows the home for meadow's.
+        assert_eq!(cleared.left, [MARKER, "bin"]);
+        assert!(is_meadow_home(&home));
         // Once it has stopped, the next uninstall takes it.
         let cleared = clear(&home).unwrap();
         assert!(cleared.left.is_empty(), "{cleared:?}");
+    }
+    #[test]
+    fn a_home_left_holding_only_a_meadowup_put_aside_is_meadows() {
+        let home = crate::scratch_dir("meadowup-aside-home").unwrap();
+        let bin = bin_dir(&home);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("myscript.old"), "mine").unwrap();
+        assert!(!is_meadow_home(&home));
+        std::fs::write(bin.join(format!("{}.old", up_name())), "old").unwrap();
+        assert!(is_meadow_home(&home));
     }
 }
