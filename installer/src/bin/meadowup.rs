@@ -43,7 +43,12 @@ fn main() -> ExitCode {
     // install Meadow, so that is what it does -- and the window is held open
     // afterwards, or everything printed would vanish with it.
     let clicked = meadowup::launched_by_double_click();
-    let argv = if clicked && argv.is_empty() {
+    let pause = should_pause(
+        clicked,
+        argv.is_empty(),
+        std::io::IsTerminal::is_terminal(&std::io::stdin()),
+    );
+    let argv = if pause {
         vec!["install".to_string()]
     } else {
         argv
@@ -56,7 +61,7 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     };
-    if clicked {
+    if pause {
         meadowup::wait_for_enter();
     }
     code
@@ -394,18 +399,17 @@ fn install(
     // Whether `bin` was put on the PATH, or was there already: if not,
     // what is said at the end says to put it there, and not to source an
     // `env` that may not be meadowup's.
-    let on_path = opts.modify_path
-        && match path::add(&bin) {
-            Ok(true) => {
-                ui::info(format!("added {} to your PATH", bin.display()));
-                true
-            }
-            Ok(false) => true,
-            Err(e) => {
-                ui::warn(format!("could not update PATH: {e}"));
-                false
-            }
-        };
+    let added = if opts.modify_path {
+        path::add(&bin)
+    } else {
+        Ok(false)
+    };
+    match &added {
+        Ok(true) if opts.modify_path => ui::info(format!("added {} to your PATH", bin.display())),
+        Err(e) => ui::warn(format!("could not update PATH: {e}")),
+        _ => {}
+    }
+    let on_path = on_path(opts.modify_path, &added);
     for name in &out.removed {
         ui::info(format!(
             "removed {} {name}, which this replaces",
@@ -451,18 +455,16 @@ fn install(
         println!();
     }
     if before.is_none() {
-        if on_path {
-            if cfg!(windows) {
-                println!("Open a new terminal, then run `{}`.", lang.name());
-            } else {
-                println!(
-                    "Open a new shell, or run:  . \"{}\"",
-                    meadowup::env_file(&opts.home).display()
-                );
-            }
-        } else {
-            println!("Add this to your PATH: {}", bin.display());
-        }
+        println!(
+            "{}",
+            closing_hint(
+                on_path,
+                cfg!(windows),
+                lang.name(),
+                &meadowup::env_file(&opts.home),
+                &bin
+            )
+        );
     }
     Ok(())
 }
@@ -655,11 +657,17 @@ fn uninstall(opts: &Options) -> Result<(), String> {
     if let Some(w) = &lock.warning {
         ui::warn(w);
     }
+    // Where a profile could not be changed it still sources `env`, which is
+    // then kept: every new shell would say it is missing.
+    let mut keep = Vec::new();
     if opts.modify_path {
         match path::remove(&bin_dir(as_given)) {
             Ok(true) => ui::info("removing the PATH entry"),
             Ok(false) => {}
-            Err(e) => ui::warn(format!("could not update PATH: {e}")),
+            Err(e) => {
+                ui::warn(format!("could not update PATH: {e}"));
+                keep.push("env");
+            }
         }
     }
     let langs: Vec<Lang> = Lang::all()
@@ -672,7 +680,7 @@ fn uninstall(opts: &Options) -> Result<(), String> {
     }
     // Only what meadowup and meadow made: a home may be a directory with
     // other things in it, and those are not this program's to take away.
-    let cleared = uninstall::clear(&home)?;
+    let cleared = uninstall::clear_except(&home, &keep)?;
     for k in &cleared.kept {
         ui::warn(k);
     }
@@ -691,42 +699,36 @@ fn uninstall(opts: &Options) -> Result<(), String> {
         }
     } else if !cleared.running.is_empty() {
         // On Windows a running program -- this one, run from `bin` -- can
-        // only be moved aside. It is deleted once it has exited, and the
-        // rest of the home with it where nothing else is left, by a helper
-        // left waiting; or, failing that, by the next uninstall.
+        // only be moved aside. It is left, named, and the home keeps its
+        // mark, so that a second uninstall knows it for meadow's: deleting
+        // it later, from a program left waiting, would delete whatever had
+        // been put at that path in the meantime.
         let names: Vec<String> = cleared
             .running
             .iter()
             .map(|p| p.display().to_string())
             .collect();
-        if remove_after_exit(&home, &cleared.running) {
-            ui::info(format!(
-                "{} is running, so it is moved aside: it is removed a few seconds after this \
-                 exits, and with it {}, if nothing else is left in it",
-                names.join(", "),
-                home.display()
-            ));
-        } else {
-            ui::warn(format!(
-                "{} is running, so it is left, moved aside: run `meadowup uninstall` again \
-                 once it has exited, or delete it",
-                names.join(", ")
-            ));
-        }
-        let others: Vec<&String> = cleared
+        let others: Vec<&str> = cleared
             .left
             .iter()
+            .map(String::as_str)
             .filter(|n| *n != uninstall::MARKER && *n != "bin")
             .collect();
+        let then = if others.is_empty() {
+            format!(", and then {}", home.display())
+        } else {
+            String::new()
+        };
+        ui::warn(format!(
+            "{} is still running, so it is left: once it has exited, delete {}{then}",
+            names.join(", "),
+            if names.len() == 1 { "it" } else { "them" }
+        ));
         if !others.is_empty() {
             ui::warn(format!(
                 "{} also holds what meadowup did not put there, which is left: {}",
                 home.display(),
-                others
-                    .iter()
-                    .map(|n| n.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                others.join(", ")
             ));
         }
     } else {
@@ -747,63 +749,30 @@ fn uninstall(opts: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// Have the files `running` in `home`'s `bin` deleted once this program has
-/// exited, by a `cmd` left waiting for it -- and then `bin`, the mark and the
-/// home, each if nothing else is in it. Whether one was started.
-///
-/// `cmd` and `ping`, which it waits with, are the system's own, by their
-/// whole paths; `rmdir` takes away only an empty directory. A path `cmd`
-/// would read anything into -- a `%` or a `"` in it -- is left for the next
-/// uninstall instead.
-#[cfg(windows)]
-fn remove_after_exit(home: &Path, running: &[PathBuf]) -> bool {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let quote = |p: &Path| -> Option<String> {
-        let s = p.to_str()?;
-        (!s.contains(['%', '"'])).then(|| format!("\"{s}\""))
-    };
-    let (Ok(cmd), Ok(ping)) = (
-        meadowup::release::tool("cmd"),
-        meadowup::release::tool("PING"),
-    ) else {
-        return false;
-    };
-    let files: Option<Vec<String>> = running.iter().map(|p| quote(p)).collect();
-    let (Some(files), Some(bin), Some(marker), Some(home_q), Some(ping)) = (
-        files,
-        quote(&bin_dir(home)),
-        quote(&home.join(uninstall::MARKER)),
-        quote(home),
-        quote(&ping),
-    ) else {
-        return false;
-    };
-    let wait = format!("{ping} -n 3 127.0.0.1 >NUL");
-    let delete = format!("del /F /Q {} >NUL 2>&1", files.join(" "));
-    let gone: String = files.iter().map(|f| format!("if not exist {f} ")).collect();
-    let script = format!(
-        "{wait} & {delete} & {wait} & {delete} & rmdir {bin} >NUL 2>&1 & \
-         {gone}del /F /Q {marker} >NUL 2>&1 & rmdir {home_q} >NUL 2>&1"
-    );
-    let system = cmd.parent().map(Path::to_path_buf).unwrap_or_default();
-    std::process::Command::new(&cmd)
-        .raw_arg(format!("/D /S /C \"{script}\""))
-        .current_dir(system)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
-        .spawn()
-        .is_ok()
+/// Whether to hold the window open at the end, for what was printed to be
+/// read: for a meadowup that has its console to itself (`clicked`), was
+/// given no command (`no_args`) -- as a double-click gives none -- and has
+/// someone at that console (`at_console`). Started by a script, or hidden,
+/// nothing waits for a key no one will press.
+fn should_pause(clicked: bool, no_args: bool, at_console: bool) -> bool {
+    clicked && no_args && at_console
 }
 
-/// Elsewhere a running program's file can be deleted, so nothing is ever
-/// left running to wait for.
-#[cfg(not(windows))]
-fn remove_after_exit(_home: &Path, _running: &[PathBuf]) -> bool {
-    false
+/// Whether `bin` is on the PATH after an install that was to put it there
+/// (`modify_path`), as adding it went (`added`).
+fn on_path(modify_path: bool, added: &Result<bool, String>) -> bool {
+    modify_path && added.is_ok()
+}
+
+/// What is said last after a first install: how to start using what was
+/// installed. To source `env` only when it went on the PATH -- where it did
+/// not, `env` may be someone else's that meadowup would not replace.
+fn closing_hint(on_path: bool, windows: bool, lang: &str, env: &Path, bin: &Path) -> String {
+    match (on_path, windows) {
+        (true, true) => format!("Open a new terminal, then run `{lang}`."),
+        (true, false) => format!("Open a new shell, or run:  . \"{}\"", env.display()),
+        (false, _) => format!("Add this to your PATH: {}", bin.display()),
+    }
 }
 
 fn help() {
@@ -1088,5 +1057,37 @@ mod tests {
             "the link was left"
         );
         assert!(!real.exists());
+    }
+
+    #[test]
+    fn the_window_is_held_open_only_for_a_run_with_nothing_asked_of_it() {
+        // Double-clicked: its own console, no arguments, and someone at it.
+        assert!(should_pause(true, true, true));
+        // A command was given, as a script gives one: no one is waiting.
+        assert!(!should_pause(true, false, true));
+        // No one at the console: started hidden.
+        assert!(!should_pause(true, true, false));
+        assert!(!should_pause(false, true, true));
+    }
+
+    #[test]
+    fn what_is_said_at_the_end_follows_whether_bin_went_on_the_path() {
+        let env = Path::new("/h/env");
+        let bin = Path::new("/h/bin");
+        // Asked to, and it did: Windows' registry, or a profile.
+        assert!(on_path(true, &Ok(true)));
+        assert!(on_path(true, &Ok(false)));
+        // Asked to, and it could not; or not asked.
+        assert!(!on_path(true, &Err("no".into())));
+        assert!(!on_path(false, &Ok(true)));
+        let said = closing_hint(true, true, "meadow", env, bin);
+        assert!(said.contains("Open a new terminal"), "{said}");
+        let said = closing_hint(true, false, "meadow", env, bin);
+        assert!(said.contains(". \"/h/env\""), "{said}");
+        for windows in [true, false] {
+            let said = closing_hint(false, windows, "meadow", env, bin);
+            assert!(said.contains("Add this to your PATH"), "{said}");
+            assert!(!said.contains("env"), "{said}");
+        }
     }
 }

@@ -45,12 +45,33 @@ pub fn mark(home: &Path) -> std::io::Result<()> {
 /// install from before there was one, with the record of where the meadow in
 /// `bin` came from and `bin/meadowup` beside it -- or all that is left of
 /// one is what was moved aside in `bin` because it was running when an
-/// uninstall took the rest ([`aside_in_bin`]).
+/// uninstall took the rest, as an uninstall before the mark was kept for it
+/// left a home ([`only_aside_left`]).
 pub fn is_meadow_home(home: &Path) -> bool {
     home.join(MARKER).is_file()
         || (read_record(&crate::provenance_file(home)).is_some()
             && bin_dir(home).join(up_name()).is_file())
-        || !aside_in_bin(home).is_empty()
+        || only_aside_left(home)
+}
+
+/// Whether all `home` holds is `bin` -- and the lock file, and meadowup's
+/// scratch directory -- and all `bin` holds is a toolchain's files moved
+/// aside, `<name>.old`, at least one of them. Anything else, and the home
+/// may be anyone's: a `meadow.old` beside a build of one's own is.
+fn only_aside_left(home: &Path) -> bool {
+    let bin = bin_dir(home);
+    let known: Vec<String> = bin_files()
+        .into_iter()
+        .map(|f| format!("{f}.old"))
+        .collect();
+    let real_dir =
+        std::fs::symlink_metadata(&bin).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    real_dir
+        && !names_in(&bin).is_empty()
+        && only(&bin, |n, t| t.is_file() && known.iter().any(|k| k == n))
+        && names_in(home)
+            .iter()
+            .all(|n| n == "bin" || n == LOCK || n == SCRATCH)
 }
 
 /// The files of a toolchain in `home`'s `bin` that were moved aside to be
@@ -109,10 +130,24 @@ const ENTRIES: &[Entry] = &[
 /// [`is_meadow_home`] says is. The lock file is the caller's, as it holds
 /// the lock; and so is `home` itself, when nothing is left in it.
 pub fn clear(home: &Path) -> Result<Cleared, String> {
+    clear_except(home, &[])
+}
+
+/// [`clear`], leaving the entries named in `keep` as they are: `env`, where
+/// a shell profile that could not be changed still sources it.
+pub fn clear_except(home: &Path, keep: &[&str]) -> Result<Cleared, String> {
     let mut out = Cleared::default();
     clear_bin(home, &mut out)?;
     for (name, ours) in ENTRIES {
         let path = home.join(name);
+        if keep.contains(name) {
+            if std::fs::symlink_metadata(&path).is_ok() {
+                out.kept.push(format!(
+                    "{name} is left: a shell profile that could not be changed still sources it"
+                ));
+            }
+            continue;
+        }
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
@@ -660,9 +695,30 @@ mod tests {
         let home = crate::scratch_dir("meadowup-aside-home").unwrap();
         let bin = bin_dir(&home);
         std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(format!("{}.old", up_name())), "old").unwrap();
+        std::fs::write(home.join(LOCK), "").unwrap();
+        std::fs::create_dir_all(home.join(SCRATCH)).unwrap();
+        assert!(is_meadow_home(&home));
+        // Anything else in bin, or in the home, and it is someone's.
         std::fs::write(bin.join("myscript.old"), "mine").unwrap();
         assert!(!is_meadow_home(&home));
-        std::fs::write(bin.join(format!("{}.old", up_name())), "old").unwrap();
-        assert!(is_meadow_home(&home));
+        std::fs::remove_file(bin.join("myscript.old")).unwrap();
+        std::fs::write(home.join("notes.txt"), "mine").unwrap();
+        assert!(!is_meadow_home(&home));
+    }
+
+    #[test]
+    fn a_users_own_build_beside_its_old_copy_is_not_a_meadow_home() {
+        // A directory of the user's own: their build of meadow in bin, the
+        // copy before it, a tool, and a project.
+        let home = crate::scratch_dir("meadowup-userbin").unwrap();
+        let bin = bin_dir(&home);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(exe("meadow")), "mine").unwrap();
+        std::fs::write(bin.join(format!("{}.old", exe("meadow"))), "mine").unwrap();
+        std::fs::write(bin.join(exe("tool")), "mine").unwrap();
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        std::fs::write(home.join("projects/a.txt"), "mine").unwrap();
+        assert!(!is_meadow_home(&home));
     }
 }

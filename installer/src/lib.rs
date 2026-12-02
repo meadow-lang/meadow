@@ -72,6 +72,23 @@ pub fn home_from(
                 dir.display()
             ));
         }
+        // Windows drops a space or a `.` from the end of a name, so such a
+        // home would be made as one path and named as another.
+        if cfg!(windows)
+            && let Some(bad) = dir.components().find_map(|c| match c {
+                std::path::Component::Normal(n) => {
+                    let n = n.to_string_lossy();
+                    n.ends_with([' ', '.']).then(|| n.to_string())
+                }
+                _ => None,
+            })
+        {
+            return Err(format!(
+                "MEADOW_HOME is {}, and `{bad}` in it ends in a space or a `.`, which Windows \
+                 drops: name the home without them",
+                dir.display()
+            ));
+        }
         return Ok(without_trailing_separator(&dir));
     }
     match user_home.map(PathBuf::from) {
@@ -974,10 +991,14 @@ pub mod path {
             }
             let marker = env.display().to_string();
             let mut touched = false;
+            // A profile that cannot be written is said, and the others are
+            // changed still; but then it sources `env` yet, which is kept.
+            let mut failed = Vec::new();
             for profile in profiles {
                 let Ok(had) = std::fs::read_to_string(profile) else {
                     continue;
                 };
+                let nl = if had.contains("\r\n") { "\r\n" } else { "\n" };
                 // Only the line meadowup added, which is the one right after
                 // its comment, and the comment: a line the user wrote that
                 // sources the same file is theirs.
@@ -1005,17 +1026,23 @@ pub mod path {
                 }
                 // Trailing blank lines would pile up over install and uninstall
                 // cycles, since the line added ahead of ours was blank.
-                let mut text = kept.join("\n");
-                while text.ends_with("\n\n") {
-                    text.pop();
+                // In the profile's own line endings.
+                let text = format!("{}{nl}", kept.join(nl).trim_end());
+                match std::fs::write(profile, text) {
+                    Ok(()) => touched = true,
+                    Err(e) => failed.push(format!("{} ({e})", profile.display())),
                 }
-                let text = format!("{}\n", text.trim_end());
-                std::fs::write(profile, text)
-                    .map_err(|e| format!("could not write {}: {e}", profile.display()))?;
-                touched = true;
             }
-            if super::super::is_env_file(&env_file(home)) {
-                let _ = std::fs::remove_file(env_file(home));
+            if !failed.is_empty() {
+                return Err(format!(
+                    "could not take meadow out of {}, which still source {}, so it is kept: \
+                     take the lines after `{MARK}` out yourself, then delete it",
+                    failed.join(", "),
+                    env.display()
+                ));
+            }
+            if super::super::is_env_file(&env) {
+                let _ = std::fs::remove_file(&env);
             }
             Ok(touched)
         }
@@ -1279,6 +1306,15 @@ mod home_tests {
             PathBuf::from(r"\\?\D:\meadow\con")
         );
     }
+    #[cfg(windows)]
+    #[test]
+    fn a_home_with_a_name_windows_drops_the_end_of_is_refused() {
+        for bad in ["mh\\bad \\home", "mh\\dotted.\\home", "mh\\end "] {
+            let dir = format!("{}\\{bad}", std::env::temp_dir().display());
+            let err = home_from(Some(dir.clone().into()), None).unwrap_err();
+            assert!(err.contains("ends in"), "{dir}: {err}");
+        }
+    }
 }
 
 #[cfg(all(test, not(windows)))]
@@ -1488,6 +1524,67 @@ mod unix_path_tests {
         std::os::unix::fs::symlink(env_file(&other), env_file(&meadow_home)).unwrap();
         assert!(add_for(&bin, &profiles).is_err());
         assert_eq!(std::fs::read_to_string(env_file(&other)).unwrap(), theirs);
+    }
+    #[test]
+    fn a_profile_that_cannot_be_written_does_not_stop_the_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let shell_home = home("read-only", &[".profile", ".bashrc"]);
+        let meadow_home = shell_home.join(".meadow");
+        let bin = bin_dir(&meadow_home);
+        let profiles = profiles_in(&shell_home);
+        add_for(&bin, &profiles).unwrap();
+        let ro = shell_home.join(".profile");
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().append(true).open(&ro).is_ok() {
+            return; // run as root
+        }
+        let err = remove_for(&bin, &profiles).unwrap_err();
+        assert!(err.contains(".profile"), "{err}");
+        let marker = env_file(&meadow_home).display().to_string();
+        assert!(
+            !std::fs::read_to_string(shell_home.join(".bashrc"))
+                .unwrap()
+                .contains(&marker),
+            "the profile after it was left"
+        );
+        assert!(
+            env_file(&meadow_home).is_file(),
+            "env was taken while a profile still sources it"
+        );
+    }
+
+    #[test]
+    fn a_profile_with_crlf_line_endings_keeps_them() {
+        let shell_home = home("crlf", &[]);
+        let meadow_home = shell_home.join(".meadow");
+        let bin = bin_dir(&meadow_home);
+        let profiles = profiles_in(&shell_home);
+        let before = "# mine\r\nexport A=1\r\n";
+        std::fs::write(shell_home.join(".profile"), before).unwrap();
+        add_for(&bin, &profiles).unwrap();
+        remove_for(&bin, &profiles).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(shell_home.join(".profile")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn with_an_env_meadowup_did_not_write_no_profile_is_changed() {
+        let shell_home = home("foreign-env-pair", &[".profile"]);
+        let meadow_home = shell_home.join(".meadow");
+        let bin = bin_dir(&meadow_home);
+        let profiles = profiles_in(&shell_home);
+        add_for(&bin, &profiles).unwrap();
+        // The env is someone else's now: the line meadowup added sources
+        // what is theirs, and is left.
+        std::fs::write(env_file(&meadow_home), "export MYVAR=1\n").unwrap();
+        let before = std::fs::read_to_string(shell_home.join(".profile")).unwrap();
+        assert!(!remove_for(&bin, &profiles).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(shell_home.join(".profile")).unwrap(),
+            before
+        );
     }
 }
 

@@ -166,7 +166,7 @@ fn a_home_left_with_only_a_meadowup_put_aside_is_still_uninstalled() {
 
 #[cfg(windows)]
 #[test]
-fn uninstall_run_from_the_installed_meadowup_takes_everything_once_it_exits() {
+fn uninstall_run_from_the_installed_meadowup_names_it_and_deletes_nothing_later() {
     let base = meadowup::scratch_dir("meadowup-self").unwrap();
     let home = base.join("home");
     let bin = meadowup::bin_dir(&home);
@@ -174,34 +174,148 @@ fn uninstall_run_from_the_installed_meadowup_takes_everything_once_it_exits() {
     let installed = bin.join(meadowup::up_name());
     std::fs::copy(env!("CARGO_BIN_EXE_meadowup"), &installed).unwrap();
     meadowup::uninstall::mark(&home).unwrap();
-    let out = Command::new(&installed)
+    // Someone's files, which a junction put where meadowup.exe.old was
+    // will point at.
+    let victim = base.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("precious.txt"), "mine").unwrap();
+    // Its output to a file, not a pipe: waiting for a pipe to close would
+    // wait for anything it left running too.
+    let log = base.join("said.txt");
+    let status = Command::new(&installed)
         .args(["uninstall", "--no-modify-path"])
         .env("MEADOW_HOME", &home)
         .current_dir(&base)
         .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&log).unwrap())
+        .stderr(Stdio::from(
+            std::fs::OpenOptions::new().append(true).open(&log).unwrap(),
+        ))
+        .status()
+        .unwrap();
+    let said = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(status.success(), "{said}");
+    let aside = bin.join(format!("{}.old", meadowup::up_name()));
+    assert!(
+        said.contains(&aside.display().to_string()),
+        "the file left is not named: {said}"
+    );
+    // Replaced by a junction while anything left to delete it could be
+    // waiting.
+    std::fs::remove_file(&aside).unwrap();
+    let made = Command::new("cmd")
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(&aside)
+        .arg(&victim)
+        .stdin(Stdio::null())
         .output()
         .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    std::thread::sleep(std::time::Duration::from_secs(10));
+    assert!(
+        victim.join("precious.txt").is_file(),
+        "the junction was followed"
+    );
+    assert!(
+        home.join(meadowup::uninstall::MARKER).is_file(),
+        "the home's mark was taken while it was left"
+    );
+    // With the junction gone, a second uninstall finishes the first.
+    std::fs::remove_dir(&aside).unwrap();
+    std::fs::write(&aside, "old").unwrap();
+    let out = meadowup(
+        &base,
+        home.to_str().unwrap(),
+        &["uninstall", "--no-modify-path"],
+    );
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    // The running image is taken once it has exited, by a helper left to
-    // wait for it.
-    let begun = std::time::Instant::now();
-    while home.exists() && begun.elapsed() < std::time::Duration::from_secs(30) {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-    let left: Vec<String> = std::fs::read_dir(&bin)
-        .map(|d| {
-            d.flatten()
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .collect()
-        })
-        .unwrap_or_default();
-    assert!(!home.exists(), "the home was left, holding bin: {left:?}");
+    assert!(!home.exists());
 }
 
+#[test]
+fn a_failed_install_into_a_home_meadow_already_marked_leaves_it_as_it_was() {
+    let base = meadowup::scratch_dir("meadowup-marked-fail").unwrap();
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    meadowup::uninstall::mark(&home).unwrap();
+    let out = meadowup(
+        &base,
+        home.to_str().unwrap(),
+        &[
+            "install",
+            "--no-modify-path",
+            "--from",
+            base.join("nothing-here").to_str().unwrap(),
+        ],
+    );
+    assert!(!out.status.success());
+    // A home that is meadow's keeps what a run put in it, the lock file
+    // among them: only what a run made of a home that was not is undone.
+    assert!(home.join(meadowup::uninstall::MARKER).is_file());
+    assert!(home.join(meadowup::LOCK).is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_env_a_profile_still_sources_is_kept_by_uninstall() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = meadowup::scratch_dir("meadowup-ro-profile").unwrap();
+    let user = base.join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    for p in [".profile", ".bashrc"] {
+        std::fs::write(user.join(p), "# mine\n").unwrap();
+    }
+    let home = base.join("home");
+    let from = from_dir(&base);
+    let out = meadowup_as(
+        &user,
+        home.to_str().unwrap(),
+        &["install", "--from", from.to_str().unwrap()],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env = home.join("env");
+    assert!(
+        std::fs::read_to_string(user.join(".profile"))
+            .unwrap()
+            .contains(&env.display().to_string())
+    );
+    // A profile that cannot be written.
+    std::fs::set_permissions(
+        user.join(".profile"),
+        std::fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+    if std::fs::OpenOptions::new()
+        .append(true)
+        .open(user.join(".profile"))
+        .is_ok()
+    {
+        return; // run as root, which no permission stops
+    }
+    let out = meadowup_as(&user, home.to_str().unwrap(), &["uninstall"]);
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(said.contains(".profile"), "{said}");
+    assert!(
+        env.is_file(),
+        "env was taken while .profile still sources it"
+    );
+    assert!(
+        !std::fs::read_to_string(user.join(".bashrc"))
+            .unwrap()
+            .contains(&env.display().to_string()),
+        "the next profile was left as it was"
+    );
+}
 #[test]
 fn a_failed_install_into_an_empty_directory_leaves_it_empty() {
     let base = meadowup::scratch_dir("meadowup-empty-home").unwrap();
