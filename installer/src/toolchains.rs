@@ -54,7 +54,7 @@
 //! installed, or the default, change.
 
 use crate::lang::{Lang, Support, exe};
-use crate::release::{LookupError, Release, Releases, find};
+use crate::release::{Download, LookupError, Release, Releases, find};
 use crate::requires::{self, Candidate, Requires};
 use crate::toolchain::{self, Archive, Placed};
 use crate::{Channel, NIGHTLY_TAG, Provenance, Record, read_record, write_record};
@@ -202,6 +202,8 @@ fn fixed_version(tag: &str) -> Option<&str> {
 pub enum Note {
     Info(String),
     Warn(String),
+    /// How a download is going.
+    Download(Download),
 }
 
 /// One installed toolchain.
@@ -994,9 +996,12 @@ impl<'a> Manager<'a> {
             },
             crate::ui::bold(&self.target)
         ));
+        let say = &mut self.say;
         let unpacked = self
             .releases
-            .fetch(lang.repo(), &release.tag, &asset)
+            .fetch(lang.repo(), &release.tag, &asset, &mut |d| {
+                say(Note::Download(d))
+            })
             .map_err(|e| match &resolved.doubt {
                 Some(doubt) => format!(
                     "{e}\nGitHub would not say what the {} release is, either: {doubt}",
@@ -1672,4 +1677,4 @@ pub fn number(said: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

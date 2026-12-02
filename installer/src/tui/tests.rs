@@ -1,0 +1,330 @@
+//! The TUI's model, against releases faked from directories: what each key
+//! asks for, what a change does to a home, and what is drawn.
+
+use super::*;
+use crate::toolchains::tests::{Fake, TARGET};
+use crate::{Scratch, scratch_dir};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+const NIGHTLY: &str = "nightly 2026-11-28 84c9bd8";
+const NO_FINISH: Finish = Finish {
+    place_self: false,
+    modify_path: false,
+};
+
+fn fake() -> Fake {
+    let fake = Fake::new();
+    fake.meadow("v0.5.0", None, true);
+    fake.meadow("nightly", Some(NIGHTLY), false);
+    fake
+}
+
+fn press(app: &mut App, code: KeyCode) -> Option<Op> {
+    app.key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn typed(app: &mut App, text: &str) {
+    for c in text.chars() {
+        assert_eq!(press(app, KeyCode::Char(c)), None);
+    }
+}
+
+fn run(home: &Path, fake: &Fake, op: Op) -> (Result<String, String>, Vec<Note>) {
+    let mut notes = Vec::new();
+    let done = perform(home, TARGET, fake, &op, NO_FINISH, &mut |n| notes.push(n));
+    (done, notes)
+}
+
+/// A home with meadow's stable and nightly installed, stable the default.
+fn home_with_two(fake: &Fake) -> Scratch {
+    let home = scratch_dir("meadowup-tui-home").unwrap();
+    for wanted in ["nightly", "stable"] {
+        let op = Op::Install {
+            lang: Lang::Meadow,
+            wanted: Some(wanted.to_string()),
+        };
+        run(&home, fake, op).0.unwrap();
+    }
+    home
+}
+
+fn screen(app: &App) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let mut text = String::new();
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width {
+            text.push_str(buffer[(x, y)].symbol());
+        }
+        text.push('\n');
+    }
+    text
+}
+
+fn names(home: &Path) -> Vec<String> {
+    toolchains::installed(home, Lang::Meadow)
+        .into_iter()
+        .map(|b| b.name)
+        .collect()
+}
+
+#[test]
+fn an_install_says_how_its_download_goes_and_what_it_did() {
+    let fake = fake();
+    let home = scratch_dir("meadowup-tui-install").unwrap();
+    let op = Op::Install {
+        lang: Lang::Meadow,
+        wanted: Some("stable".to_string()),
+    };
+    let (done, notes) = run(&home, &fake, op);
+    assert_eq!(done.unwrap(), "meadow installed - 0.5.0");
+    assert!(
+        notes.contains(&Note::Download(Download::Started(Some(100)))),
+        "{notes:?}"
+    );
+    assert!(
+        notes.contains(&Note::Download(Download::Finished(100))),
+        "{notes:?}"
+    );
+    assert_eq!(names(&home), ["stable-0.5.0"]);
+}
+
+#[test]
+fn the_default_is_changed_and_a_toolchain_removed_as_the_command_line_would() {
+    let fake = fake();
+    let home = home_with_two(&fake);
+    let nightly = "nightly-2026-11-28-84c9bd8";
+    assert_eq!(names(&home), [nightly, "stable-0.5.0"]);
+
+    let op = Op::Default {
+        lang: Lang::Meadow,
+        name: nightly.to_string(),
+    };
+    assert_eq!(
+        run(&home, &fake, op).0.unwrap(),
+        format!("{nightly} is the default meadow now")
+    );
+    let default = toolchains::default_build(&home, Lang::Meadow).unwrap();
+    assert_eq!(default.name, nightly);
+
+    let op = Op::Remove {
+        lang: Lang::Meadow,
+        name: "stable-0.5.0".to_string(),
+    };
+    assert_eq!(
+        run(&home, &fake, op).0.unwrap(),
+        "removed meadow stable-0.5.0"
+    );
+    assert_eq!(names(&home), [nightly]);
+
+    // The default is refused, as it is on the command line.
+    let op = Op::Remove {
+        lang: Lang::Meadow,
+        name: nightly.to_string(),
+    };
+    assert!(run(&home, &fake, op).0.is_err());
+    assert_eq!(names(&home), [nightly]);
+}
+
+#[test]
+fn a_change_waits_its_turn_behind_another_meadowup() {
+    let fake = fake();
+    let home = home_with_two(&fake);
+    let held = crate::lock(&home, false).unwrap();
+    let op = Op::Remove {
+        lang: Lang::Meadow,
+        name: "nightly-2026-11-28-84c9bd8".to_string(),
+    };
+    let e = run(&home, &fake, op.clone()).0.unwrap_err();
+    assert!(e.contains("another meadowup"), "{e}");
+    assert_eq!(names(&home).len(), 2);
+    drop(held);
+    run(&home, &fake, op).0.unwrap();
+    assert_eq!(names(&home), ["stable-0.5.0"]);
+}
+
+#[test]
+fn a_failed_install_into_a_new_home_leaves_no_home_behind() {
+    let fake = Fake::new();
+    let parent = scratch_dir("meadowup-tui-new").unwrap();
+    let home = parent.join("home");
+    let op = Op::Install {
+        lang: Lang::Meadow,
+        wanted: Some("stable".to_string()),
+    };
+    assert!(run(&home, &fake, op).0.is_err());
+    assert!(!home.exists());
+}
+
+#[test]
+fn removing_asks_first() {
+    let fake = fake();
+    let home = home_with_two(&fake);
+    let mut app = App::new(&home, Some(TARGET));
+    // The first line selected is the first toolchain: the nightly.
+    assert!(matches!(&app.rows[app.at], Row::Build(b) if b.name.starts_with("nightly")));
+
+    assert_eq!(press(&mut app, KeyCode::Char('x')), None);
+    assert!(matches!(app.mode, Mode::Confirm(_)));
+    assert_eq!(press(&mut app, KeyCode::Char('n')), None);
+    assert_eq!(app.mode, Mode::Browse);
+
+    press(&mut app, KeyCode::Char('x'));
+    let op = press(&mut app, KeyCode::Char('y'));
+    assert_eq!(
+        op,
+        Some(Op::Remove {
+            lang: Lang::Meadow,
+            name: "nightly-2026-11-28-84c9bd8".to_string()
+        })
+    );
+}
+
+#[test]
+fn only_one_change_runs_at_a_time_and_quitting_waits_for_it() {
+    let fake = fake();
+    let home = home_with_two(&fake);
+    let mut app = App::new(&home, Some(TARGET));
+    let op = press(&mut app, KeyCode::Char('u')).unwrap();
+    assert_eq!(op, Op::Update { lang: Lang::Meadow });
+
+    // Another change is refused while it runs.
+    assert_eq!(press(&mut app, KeyCode::Char('u')), None);
+    press(&mut app, KeyCode::Char('x'));
+    assert_eq!(press(&mut app, KeyCode::Char('y')), None);
+    assert!(
+        app.log
+            .iter()
+            .any(|(_, s)| s.contains("one change at a time"))
+    );
+
+    press(&mut app, KeyCode::Char('q'));
+    assert!(!app.done());
+    app.finished(Ok("meadow unchanged - 0.5.0".to_string()));
+    assert!(app.done());
+}
+
+#[test]
+fn install_offers_the_channels_or_a_version_typed_in() {
+    let fake = fake();
+    let home = home_with_two(&fake);
+    let mut app = App::new(&home, Some(TARGET));
+    let install = |wanted: &str| {
+        Some(Op::Install {
+            lang: Lang::Meadow,
+            wanted: Some(wanted.to_string()),
+        })
+    };
+
+    press(&mut app, KeyCode::Char('i'));
+    assert_eq!(press(&mut app, KeyCode::Enter), install("stable"));
+    app.finished(Ok(String::new()));
+
+    press(&mut app, KeyCode::Char('i'));
+    press(&mut app, KeyCode::Down);
+    assert_eq!(press(&mut app, KeyCode::Enter), install("nightly"));
+    app.finished(Ok(String::new()));
+
+    // Typing goes to the version, and what a tag cannot hold is not taken.
+    press(&mut app, KeyCode::Char('i'));
+    typed(&mut app, "0.4/.0 ");
+    assert_eq!(press(&mut app, KeyCode::Enter), install("0.4.0"));
+    app.finished(Ok(String::new()));
+
+    // Nothing typed is not an install; Esc goes back.
+    press(&mut app, KeyCode::Char('i'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(press(&mut app, KeyCode::Enter), None);
+    assert_eq!(press(&mut app, KeyCode::Esc), None);
+    assert_eq!(app.mode, Mode::Browse);
+}
+
+#[test]
+fn a_language_not_built_here_is_not_offered() {
+    let home = scratch_dir("meadowup-tui-unsupported").unwrap();
+    let mut app = App::new(&home, Some("aarch64-pc-windows-msvc"));
+    let idyll = app
+        .rows
+        .iter()
+        .position(|r| matches!(r, Row::Nothing(Lang::Idyll)))
+        .unwrap();
+    app.at = idyll;
+    assert_eq!(press(&mut app, KeyCode::Char('i')), None);
+    assert_eq!(app.mode, Mode::Browse);
+    assert!(screen(&app).contains("not built for this machine"));
+}
+
+#[test]
+fn the_window_shows_each_toolchain_and_marks_the_default() {
+    let fake = fake();
+    let home = home_with_two(&fake);
+    let app = App::new(&home, Some(TARGET));
+    let text = screen(&app);
+    assert!(text.contains("meadow  follows stable"), "{text}");
+    assert!(text.contains("* stable-0.5.0"), "{text}");
+    assert!(text.contains("  nightly-2026-11-28-84c9bd8"), "{text}");
+    assert!(text.contains(NIGHTLY), "{text}");
+    assert!(text.contains("nothing installed: press i"), "{text}");
+}
+
+#[test]
+fn a_download_is_drawn_as_it_goes_and_logged_when_done() {
+    let home = scratch_dir("meadowup-tui-download").unwrap();
+    let mut app = App::new(&home, Some(TARGET));
+    app.running = Some(Op::Update { lang: Lang::Meadow });
+    app.note(Note::Download(Download::Started(Some(4 * 1024 * 1024))));
+    app.note(Note::Download(Download::Got(1024 * 1024)));
+    assert_eq!(app.download, Some((1024 * 1024, Some(4 * 1024 * 1024))));
+    let text = screen(&app);
+    assert!(text.contains("1.0 MiB / 4.0 MiB"), "{text}");
+    assert!(text.contains("updating meadow..."), "{text}");
+
+    app.note(Note::Download(Download::Finished(4 * 1024 * 1024)));
+    assert_eq!(app.download, None);
+    assert!(
+        app.log.iter().any(|(_, s)| s == "downloaded 4.0 MiB"),
+        "{:?}",
+        app.log
+    );
+}
+
+#[test]
+fn what_is_said_is_drawn_without_escapes() {
+    let home = scratch_dir("meadowup-tui-plain").unwrap();
+    let mut app = App::new(&home, Some(TARGET));
+    app.note(Note::Info(
+        "latest release is \x1b[1mv0.5.0\x1b[0m\r\x07".to_string(),
+    ));
+    assert_eq!(app.log.last().unwrap().1, "latest release is v0.5.0");
+}
+
+#[test]
+fn a_selected_toolchain_stays_selected_when_the_list_is_read_again() {
+    let fake = fake();
+    let home = home_with_two(&fake);
+    let mut app = App::new(&home, Some(TARGET));
+    press(&mut app, KeyCode::Down);
+    assert!(matches!(&app.rows[app.at], Row::Build(b) if b.name == "stable-0.5.0"));
+    // Another toolchain installed above it moves it down a line.
+    fake.meadow("v0.4.0", None, false);
+    let op = Op::Install {
+        lang: Lang::Meadow,
+        wanted: Some("0.4.0".to_string()),
+    };
+    run(&home, &fake, op).0.unwrap();
+    app.refresh();
+    assert!(matches!(&app.rows[app.at], Row::Build(b) if b.name == "stable-0.5.0"));
+    // A toolchain removed leaves the selection on its language.
+    app.at = 1;
+    assert!(matches!(&app.rows[app.at], Row::Build(b) if b.name.starts_with("nightly")));
+    let op = Op::Remove {
+        lang: Lang::Meadow,
+        name: "nightly-2026-11-28-84c9bd8".to_string(),
+    };
+    run(&home, &fake, op).0.unwrap();
+    app.refresh();
+    assert!(matches!(&app.rows[app.at], Row::Build(b) if b.lang == Lang::Meadow));
+}

@@ -4,7 +4,6 @@
 //! essentially every Linux, and Windows 10 1803 and later, and a program whose
 //! only job is to install another one should not carry a TLS stack to do it.
 
-use super::ui::Progress;
 use super::{Scratch, scratch_in, valid_tag};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -230,6 +229,21 @@ impl Release {
     }
 }
 
+/// How a download is going, told as it goes: to the command line, which
+/// draws it as a bar on stderr, or to the TUI, which draws it in its window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Download {
+    /// It has begun, and is this many bytes long, where the server said.
+    Started(Option<u64>),
+    /// This many bytes have arrived. Told often -- what draws it decides
+    /// how often to redraw.
+    Got(u64),
+    /// It is done: this many bytes.
+    Finished(u64),
+    /// It failed, and an error follows.
+    Abandoned,
+}
+
 /// Where releases come from: GitHub, or in a test, a directory.
 pub trait Releases {
     /// The release `tag` of `repo`, or with `None` its newest -- the newest
@@ -238,8 +252,14 @@ pub trait Releases {
 
     /// Download and unpack `asset` of the release `tag` of `repo`,
     /// answering the directory it was unpacked into, removed when it is
-    /// dropped.
-    fn fetch(&self, repo: &str, tag: &str, asset: &str) -> Result<Scratch, String>;
+    /// dropped, and telling `progress` how the download goes.
+    fn fetch(
+        &self,
+        repo: &str,
+        tag: &str,
+        asset: &str,
+        progress: &mut dyn FnMut(Download),
+    ) -> Result<Scratch, String>;
 }
 
 /// Releases on GitHub, through `curl` and `tar`, downloaded into the
@@ -290,8 +310,14 @@ impl Releases for GitHub {
             .ok_or_else(|| LookupError::Failed(format!("GitHub named no {what} of {repo}")))
     }
 
-    fn fetch(&self, repo: &str, tag: &str, asset: &str) -> Result<Scratch, String> {
-        fetch(repo, tag, asset, &self.home).map(|(dir, _)| dir)
+    fn fetch(
+        &self,
+        repo: &str,
+        tag: &str,
+        asset: &str,
+        progress: &mut dyn FnMut(Download),
+    ) -> Result<Scratch, String> {
+        fetch(repo, tag, asset, &self.home, progress).map(|(dir, _)| dir)
     }
 }
 
@@ -300,10 +326,16 @@ impl Releases for GitHub {
 /// dropped, so a failed download takes its partial archive with it -- and
 /// how many bytes were fetched.
 ///
-/// The download is drawn as a progress bar. `curl` does the fetching and this
-/// watches the file grow -- which is all a bar needs, and keeps an HTTP library
-/// out of a program whose only job is installing another one.
-pub fn fetch(repo: &str, tag: &str, asset: &str, home: &Path) -> Result<(Scratch, u64), String> {
+/// How the download goes is told to `progress`. `curl` does the fetching and
+/// this watches the file grow -- which is all a progress bar needs, and keeps
+/// an HTTP library out of a program whose only job is installing another one.
+pub fn fetch(
+    repo: &str,
+    tag: &str,
+    asset: &str,
+    home: &Path,
+    progress: &mut dyn FnMut(Download),
+) -> Result<(Scratch, u64), String> {
     if !valid_tag(tag) {
         return Err(format!("`{tag}` is not a release tag"));
     }
@@ -327,23 +359,23 @@ pub fn fetch(repo: &str, tag: &str, asset: &str, home: &Path) -> Result<(Scratch
         .spawn()
         .map_err(|e| format!("could not run curl: {e}"))?;
 
-    let mut bar = Progress::new(total);
+    progress(Download::Started(total));
     let grown = || std::fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                bar.update(grown());
+                progress(Download::Got(grown()));
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
-                bar.abandon();
+                progress(Download::Abandoned);
                 return Err(format!("could not wait for curl: {e}"));
             }
         }
     };
     if !status.success() {
-        bar.abandon();
+        progress(Download::Abandoned);
         let mut said = String::new();
         if let Some(mut err) = child.stderr.take() {
             let _ = err.read_to_string(&mut said);
@@ -367,7 +399,7 @@ pub fn fetch(repo: &str, tag: &str, asset: &str, home: &Path) -> Result<(Scratch
         ));
     }
     let fetched = grown();
-    bar.finish(fetched);
+    progress(Download::Finished(fetched));
     open(&archive, &dir)?;
     // What is installed is looked for by name under `dir`; the archive
     // itself is not part of what it holds.

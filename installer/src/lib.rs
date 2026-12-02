@@ -192,6 +192,57 @@ fn locked(
     }
 }
 
+/// Run `f`, which changes `home`, with the home locked ([`lock`]; with
+/// `installs`, made if it is not there), telling `warn` where it could not
+/// be locked.
+///
+/// A run that fails in a home it found with no lock file in it -- where
+/// nothing was installed -- takes away what it made, so that the home is no
+/// more meadow's than it was: the lock file and the scratch directory, if it
+/// is empty; and the home itself, if the run made it and it is empty now.
+pub fn changing<T>(
+    home: &Path,
+    installs: bool,
+    warn: &mut dyn FnMut(String),
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let new_home = !home.exists();
+    let new_lock = !home.join(LOCK).exists();
+    let held = lock(home, installs)?;
+    if let Some(w) = &held.warning {
+        warn(w.clone());
+    }
+    let done = f();
+    drop(held);
+    if done.is_err() && new_lock && !home.join(uninstall::MARKER).exists() {
+        let _ = std::fs::remove_file(home.join(LOCK));
+        let _ = std::fs::remove_dir(home.join(SCRATCH));
+        if new_home {
+            let _ = std::fs::remove_dir(home);
+        }
+    }
+    done
+}
+
+/// Put the running program in `bin` as meadowup, unless it is already the
+/// one there; answering whether it was put there.
+///
+/// A downloaded `meadowup` installs itself first and the toolchain after, so
+/// one download is all it takes -- and an update that goes on to replace this
+/// file with a newer one simply overwrites what was just written.
+pub fn install_self(bin: &Path) -> Result<bool, String> {
+    let Ok(running) = std::env::current_exe() else {
+        return Ok(false);
+    };
+    let dest = bin.join(up_name());
+    // Already in place: `meadowup update` run from the installed copy.
+    if std::fs::canonicalize(&running).ok() == std::fs::canonicalize(&dest).ok() {
+        return Ok(false);
+    }
+    toolchain::place(&running, &dest)?;
+    Ok(true)
+}
+
 /// `path` with no separator at its end, nor `.` in it: the same path.
 ///
 /// A home that is a link, named with a separator at its end, is taken by
@@ -681,6 +732,7 @@ pub mod release;
 pub mod requires;
 pub mod toolchain;
 pub mod toolchains;
+pub mod tui;
 pub mod ui;
 pub mod uninstall;
 
