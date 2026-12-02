@@ -44,7 +44,9 @@ pub fn tool(name: &str) -> Result<PathBuf, String> {
 /// headers -- the token among them -- where meadowup says them; fail on an
 /// HTTP error, follow redirects, say only errors; and over HTTPS alone,
 /// redirects included, so that nothing fetched can have been changed on the
-/// way.
+/// way. And not for ever: a server that does not answer in thirty seconds,
+/// or a download that has not moved for a minute, is given up on -- in
+/// `meadowup tui`, where Ctrl-C is a key, nothing else would end it.
 fn curl_https() -> Result<Command, String> {
     let mut curl = Command::new(tool("curl")?);
     curl.args([
@@ -54,6 +56,12 @@ fn curl_https() -> Result<Command, String> {
         "=https",
         "--proto-redir",
         "=https",
+        "--connect-timeout",
+        "30",
+        "--speed-limit",
+        "1",
+        "--speed-time",
+        "60",
     ]);
     Ok(curl)
 }
@@ -104,7 +112,8 @@ fn ask_for_token(curl: &mut Command, url: &str, token: bool) {
 
 /// What `curl` said, fit to be shown: an `Authorization` header in it, as a
 /// `.curlrc` asking for `verbose` would have it say, and the token anywhere,
-/// are blotted out.
+/// are blotted out; and since some of what it says is a server's, and it is
+/// written to a terminal, nothing in it is an escape ([`crate::ui::printable`]).
 fn redact(said: &str, token: Option<&str>) -> String {
     let lines: Vec<String> = said
         .lines()
@@ -120,7 +129,7 @@ fn redact(said: &str, token: Option<&str>) -> String {
     if let Some(t) = token.filter(|t| t.len() >= 4) {
         out = out.replace(t, "[GITHUB_TOKEN]");
     }
-    out
+    crate::ui::printable(&out)
 }
 
 /// Why a release could not be looked up.

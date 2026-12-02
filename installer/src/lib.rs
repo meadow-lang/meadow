@@ -224,6 +224,17 @@ pub fn changing<T>(
     done
 }
 
+/// What is said last after a first install: how to start using what was
+/// installed. To source `env` only when it went on the PATH -- where it did
+/// not, `env` may be someone else's that meadowup would not replace.
+pub fn closing_hint(on_path: bool, windows: bool, lang: &str, env: &Path, bin: &Path) -> String {
+    match (on_path, windows) {
+        (true, true) => format!("Open a new terminal, then run `{lang}`."),
+        (true, false) => format!("Open a new shell, or run:  . \"{}\"", env.display()),
+        (false, _) => format!("Add this to your PATH: {}", bin.display()),
+    }
+}
+
 /// Put the running program in `bin` as meadowup, unless it is already the
 /// one there; answering whether it was put there.
 ///

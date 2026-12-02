@@ -103,6 +103,9 @@ pub fn perform(
         &mut |w| (say.borrow_mut())(Note::Warn(w)),
         || {
             let mut note = |n: Note| (say.borrow_mut())(n);
+            // Whether this puts the language in `bin` for the first time,
+            // when what is said ends with how to start using it.
+            let first = |lang: Lang| !crate::bin_dir(home).join(lang.exe()).exists();
             let mut m = Manager::new(home.to_path_buf(), target, releases, &mut note);
             match op {
                 Op::Install { lang, wanted } => {
@@ -110,18 +113,20 @@ pub fn perform(
                         wanted: wanted.clone(),
                         ..Request::new(*lang)
                     };
+                    let was_first = first(*lang);
                     let out = m.install(&req)?;
                     drop(m);
-                    installed(home, *lang, out, false, finish, &mut note)
+                    installed(home, *lang, out, false, was_first, finish, &mut note)
                 }
                 Op::Update { lang } => {
                     let req = Request {
                         updating: true,
                         ..Request::new(*lang)
                     };
+                    let was_first = first(*lang);
                     let out = m.install(&req)?;
                     drop(m);
-                    installed(home, *lang, out, true, finish, &mut note)
+                    installed(home, *lang, out, true, was_first, finish, &mut note)
                 }
                 Op::Default { lang, name } => {
                     m.set_default(*lang, name)?;
@@ -137,12 +142,14 @@ pub fn perform(
 }
 
 /// After an install: the rest of what the command line does, and the line
-/// saying what changed.
+/// saying what changed -- and after the `first` install of `lang`, how to
+/// start using it, as the command line ends.
 fn installed(
     home: &Path,
     lang: Lang,
     out: toolchains::Outcome,
     updating: bool,
+    first: bool,
     finish: Finish,
     note: &mut dyn FnMut(Note),
 ) -> Result<String, String> {
@@ -157,13 +164,19 @@ fn installed(
     if finish.place_self && !out.meadowup && crate::install_self(&bin)? {
         note(Note::Info("installing component 'meadowup'".to_string()));
     }
-    if finish.modify_path {
-        match crate::path::add(&bin) {
-            Ok(true) => note(Note::Info(format!("added {} to your PATH", bin.display()))),
-            Ok(false) => {}
-            Err(e) => note(Note::Warn(format!("could not update PATH: {e}"))),
-        }
-    }
+    let on_path = finish.modify_path
+        && match crate::path::add(&bin) {
+            Ok(added) => {
+                if added {
+                    note(Note::Info(format!("added {} to your PATH", bin.display())));
+                }
+                true
+            }
+            Err(e) => {
+                note(Note::Warn(format!("could not update PATH: {e}")));
+                false
+            }
+        };
     for gone in &out.removed {
         note(Note::Info(format!(
             "removed {name} {gone}, which this replaces"
@@ -177,11 +190,22 @@ fn installed(
             if b.default { ", as the default" } else { "" }
         )));
     }
-    Ok(format!(
+    let mut said = format!(
         "{name} {} - {}",
         if updating { "updated" } else { "installed" },
         out.build.describe()
-    ))
+    );
+    if first && bin.join(lang.exe()).exists() {
+        said.push('\n');
+        said.push_str(&crate::closing_hint(
+            on_path,
+            cfg!(windows),
+            name,
+            &crate::env_file(home),
+            &bin,
+        ));
+    }
+    Ok(said)
 }
 
 /// One line of the list.
@@ -250,6 +274,8 @@ pub struct App {
     running: Option<Op>,
     /// Asked to quit while a change was running: quit when it is done.
     quitting: bool,
+    /// Asked twice: quit now, leaving it part way.
+    stopped: bool,
     quit: bool,
 }
 
@@ -265,6 +291,7 @@ impl App {
             mode: Mode::Browse,
             running: None,
             quitting: false,
+            stopped: false,
             quit: false,
         };
         app.refresh();
@@ -295,6 +322,8 @@ impl App {
         }
         let same = |r: &Row| match (&was, r) {
             (Some(Row::Build(a)), Row::Build(b)) => a.lang == b.lang && a.name == b.name,
+            // A language's line, whatever channel it follows now.
+            (Some(Row::Lang { lang: a, .. }), Row::Lang { lang: b, .. }) => a == b,
             (Some(a), b) => a == b,
             (None, _) => false,
         };
@@ -320,7 +349,7 @@ impl App {
     }
 
     fn say(&mut self, level: Level, text: impl AsRef<str>) {
-        for line in plain(text.as_ref()).lines() {
+        for line in crate::ui::printable(text.as_ref()).lines() {
             self.log.push((level, line.to_string()));
         }
         let over = self.log.len().saturating_sub(LOG);
@@ -362,7 +391,14 @@ impl App {
         self.download = None;
         let op = self.running.take();
         match done {
-            Ok(said) => self.say(Level::Done, said),
+            // Not twice, where the change said it last already: `removed
+            // meadow X`.
+            Ok(said) => {
+                if self.log.last().is_some_and(|(_, l)| *l == said) {
+                    self.log.pop();
+                }
+                self.say(Level::Done, said)
+            }
             Err(e) => {
                 let what = op.map(|o| o.doing()).unwrap_or_default();
                 self.say(Level::Error, format!("{what} failed: {e}"));
@@ -376,13 +412,19 @@ impl App {
 
     /// A key pressed; answering the change to start, if it asks for one.
     pub fn key(&mut self, key: KeyEvent) -> Option<Op> {
+        // Windows tells of a key let go of as well as pressed.
         if key.kind != KeyEventKind::Press {
             return None;
         }
-        let ctrl_c =
-            key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
-        if ctrl_c {
-            self.ask_to_quit();
+        let held = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if held && matches!(key.code, KeyCode::Char('c' | 'C')) {
+            self.ctrl_c();
+            return None;
+        }
+        // Ctrl-D is not `d`: no key held with another does anything else.
+        if held {
             return None;
         }
         match std::mem::replace(&mut self.mode, Mode::Browse) {
@@ -408,12 +450,29 @@ impl App {
                     let doing = op.doing();
                     self.say(
                         Level::Warn,
-                        format!("closing once {doing} is done: stopping it part way could leave it half installed"),
+                        format!("closing once {doing} is done; Ctrl-C again stops it now"),
                     );
                 }
                 self.quitting = true;
             }
         }
+    }
+
+    /// Ctrl-C: quit, and pressed again while a change runs, stop it -- as
+    /// it stops one on the command line, where it is not a key but a signal.
+    /// For a download that will not finish, which nothing else would end.
+    fn ctrl_c(&mut self) {
+        if self.running.is_some() && self.quitting {
+            self.stopped = true;
+            self.quit = true;
+        } else {
+            self.ask_to_quit();
+        }
+    }
+
+    /// Whether the change running is to be stopped part way.
+    pub fn stopped(&self) -> bool {
+        self.stopped
     }
 
     fn start(&mut self, op: Op) -> Option<Op> {
@@ -524,7 +583,7 @@ impl App {
             }
             // A tag is short, and only of these: see `crate::valid_tag`.
             KeyCode::Char(c)
-                if (c.is_ascii_alphanumeric() || "._-".contains(c)) && typed.len() < 64 =>
+                if (c.is_ascii_alphanumeric() || "._-+".contains(c)) && typed.len() < 64 =>
             {
                 choice = CHOICES.len() - 1;
                 typed.push(c);
@@ -783,25 +842,6 @@ fn capitalised(s: &str) -> String {
     }
 }
 
-/// `text` without the colour escapes [`crate::ui`] puts in for a terminal,
-/// nor any other control character, which would break the drawing.
-fn plain(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            for c in chars.by_ref() {
-                if c.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else if c == '\n' || !c.is_control() {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// What the thread doing a change sends back.
 enum Msg {
     Note(Note),
@@ -841,43 +881,61 @@ fn spawn(home: &Path, op: Op, modify_path: bool) -> mpsc::Receiver<Msg> {
     rx
 }
 
+/// Hand `app` what the change running has said since it was last asked,
+/// answering whether it is over.
+fn drain(app: &mut App, rx: &mpsc::Receiver<Msg>, wait: bool) -> bool {
+    loop {
+        let got = if wait {
+            rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
+        } else {
+            rx.try_recv()
+        };
+        match got {
+            Ok(Msg::Note(n)) => app.note(n),
+            Ok(Msg::Done(done)) => {
+                app.finished(done);
+                return true;
+            }
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                app.finished(Err("it stopped before it was done".to_string()));
+                return true;
+            }
+        }
+    }
+}
+
 /// `meadowup tui`: open the window on `home`, and keep it open until it is
 /// closed.
 pub fn run(home: &Path, modify_path: bool) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(
-            "`meadowup tui` needs a terminal to draw in; `meadowup help` lists the commands \
-             that do the same from a script"
+            "`meadowup tui` needs a terminal to draw in; `meadowup help` lists the commands              that do the same from a script"
                 .to_string(),
         );
     }
     let mut app = App::new(home, crate::target_triple().ok());
-    let mut terminal = ratatui::init();
+    let mut terminal = ratatui::try_init()
+        .map_err(|e| format!("could not take over this terminal to draw in: {e}"))?;
     let mut working: Option<mpsc::Receiver<Msg>> = None;
     let outcome = loop {
-        if let Err(e) = terminal.draw(|f| app.draw(f)) {
-            break Err(format!("could not draw: {e}"));
+        // What has happened first, so that a key acts on what was drawn.
+        if let Some(rx) = &working
+            && drain(&mut app, rx, false)
+        {
+            working = None;
         }
-        if let Some(rx) = &working {
-            loop {
-                match rx.try_recv() {
-                    Ok(Msg::Note(n)) => app.note(n),
-                    Ok(Msg::Done(done)) => {
-                        app.finished(done);
-                        working = None;
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        app.finished(Err("it stopped before it was done".to_string()));
-                        working = None;
-                        break;
-                    }
-                }
-            }
+        if app.stopped() {
+            let doing = app.running.as_ref().map(Op::doing).unwrap_or_default();
+            break Err(format!(
+                "stopped part way through {doing}: run it again to finish it"
+            ));
         }
         if app.done() {
             break Ok(());
+        }
+        if let Err(e) = terminal.draw(|f| app.draw(f)) {
+            break Err(format!("could not draw: {e}"));
         }
         match event::poll(Duration::from_millis(50)) {
             Ok(true) => match event::read() {
@@ -894,15 +952,24 @@ pub fn run(home: &Path, modify_path: bool) -> Result<(), String> {
         }
     };
     ratatui::restore();
-    // What was done stays on the screen once the window is gone.
-    for (level, text) in app
-        .log
-        .iter()
-        .filter(|(l, _)| matches!(l, Level::Done | Level::Error))
+    // The window failed with a change running: it is let finish, rather
+    // than ended part way by this process ending.
+    if let Some(rx) = &working
+        && !app.stopped()
     {
+        if let Some(op) = &app.running {
+            eprintln!("waiting for {} to finish...", op.doing());
+        }
+        drain(&mut app, rx, true);
+    }
+    // What was done stays on the screen once the window is gone, and what
+    // went wrong on the way.
+    for (level, text) in &app.log {
         match level {
             Level::Error => crate::ui::error(text),
-            _ => eprintln!("{text}"),
+            Level::Warn => crate::ui::warn(text),
+            Level::Done => eprintln!("{text}"),
+            Level::Info => {}
         }
     }
     outcome

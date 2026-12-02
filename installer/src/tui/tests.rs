@@ -79,7 +79,16 @@ fn an_install_says_how_its_download_goes_and_what_it_did() {
         wanted: Some("stable".to_string()),
     };
     let (done, notes) = run(&home, &fake, op);
-    assert_eq!(done.unwrap(), "meadow installed - 0.5.0");
+    // The first install ends, as the command line's does, with how to start
+    // using it: here, with the PATH left alone, by putting `bin` on it.
+    let bin = crate::bin_dir(&home);
+    assert_eq!(
+        done.unwrap(),
+        format!(
+            "meadow installed - 0.5.0\nAdd this to your PATH: {}",
+            bin.display()
+        )
+    );
     assert!(
         notes.contains(&Note::Download(Download::Started(Some(100)))),
         "{notes:?}"
@@ -327,4 +336,134 @@ fn a_selected_toolchain_stays_selected_when_the_list_is_read_again() {
     run(&home, &fake, op).0.unwrap();
     app.refresh();
     assert!(matches!(&app.rows[app.at], Row::Build(b) if b.lang == Lang::Meadow));
+}
+
+#[test]
+fn a_key_let_go_of_or_held_with_ctrl_does_nothing() {
+    let fake = fake();
+    let home = home_with_two(&fake);
+    let mut app = App::new(&home, Some(TARGET));
+    let at = app.at;
+    // Windows tells of each key twice: pressed, and let go of.
+    let mut up = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
+    up.kind = KeyEventKind::Release;
+    assert_eq!(app.key(up), None);
+    assert_eq!(app.at, at);
+    let mut x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+    x.kind = KeyEventKind::Release;
+    app.key(x);
+    assert_eq!(app.mode, Mode::Browse);
+    // Ctrl-D is not `d`, nor Alt-I `i`.
+    press(&mut app, KeyCode::Down);
+    let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    assert_eq!(app.key(ctrl_d), None);
+    assert!(app.running.is_none());
+    let alt_i = KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT);
+    app.key(alt_i);
+    assert_eq!(app.mode, Mode::Browse);
+    // Nor, typing a version, Ctrl-A an `a`; and `+` is a tag's.
+    press(&mut app, KeyCode::Char('i'));
+    app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    typed(&mut app, "1.0.0+b1");
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Some(Op::Install {
+            lang: Lang::Meadow,
+            wanted: Some("1.0.0+b1".to_string())
+        })
+    );
+}
+
+#[test]
+fn ctrl_c_twice_stops_a_change_that_will_not_finish() {
+    let fake = fake();
+    let home = home_with_two(&fake);
+    let mut app = App::new(&home, Some(TARGET));
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char('u')).unwrap();
+    app.key(ctrl_c);
+    assert!(!app.done() && !app.stopped());
+    assert!(
+        app.log
+            .iter()
+            .any(|(_, s)| s.contains("Ctrl-C again stops it now"))
+    );
+    app.key(ctrl_c);
+    assert!(app.done() && app.stopped());
+
+    // With nothing running, once is enough, and nothing is stopped.
+    let mut app = App::new(&home, Some(TARGET));
+    app.key(ctrl_c);
+    assert!(app.done() && !app.stopped());
+}
+
+#[test]
+fn a_language_selected_stays_selected_when_its_channel_changes() {
+    let fake = fake();
+    let home = home_with_two(&fake);
+    let mut app = App::new(&home, Some(TARGET));
+    app.at = 0;
+    assert!(matches!(
+        app.rows[0],
+        Row::Lang {
+            follows: "stable",
+            ..
+        }
+    ));
+    crate::toolchains::set_channel(&home, Lang::Meadow, crate::Channel::Nightly).unwrap();
+    app.refresh();
+    assert_eq!(app.at, 0);
+    assert!(matches!(
+        app.rows[0],
+        Row::Lang {
+            follows: "nightly",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn what_a_change_said_last_is_not_said_twice() {
+    let home = scratch_dir("meadowup-tui-twice").unwrap();
+    let mut app = App::new(&home, Some(TARGET));
+    app.running = Some(Op::Remove {
+        lang: Lang::Meadow,
+        name: "x".to_string(),
+    });
+    app.note(Note::Info("removed meadow x".to_string()));
+    app.finished(Ok("removed meadow x".to_string()));
+    let said: Vec<_> = app
+        .log
+        .iter()
+        .filter(|(_, s)| s == "removed meadow x")
+        .collect();
+    assert_eq!(said, [&(Level::Done, "removed meadow x".to_string())]);
+}
+
+#[test]
+fn a_change_that_was_drawn_is_what_a_key_acts_on() {
+    // What a change ending says is handed over before the window is drawn,
+    // and keys are read only after: `drain` runs whatever is waiting, and
+    // says when the change is over.
+    let home = scratch_dir("meadowup-tui-drain").unwrap();
+    let mut app = App::new(&home, Some(TARGET));
+    app.running = Some(Op::Update { lang: Lang::Meadow });
+    let (tx, rx) = mpsc::channel();
+    tx.send(Msg::Note(Note::Info("one".to_string()))).unwrap();
+    assert!(!drain(&mut app, &rx, false));
+    tx.send(Msg::Done(Ok("done".to_string()))).unwrap();
+    assert!(drain(&mut app, &rx, false));
+    assert!(app.running.is_none());
+    // A thread that ends without saying is over too.
+    app.running = Some(Op::Update { lang: Lang::Meadow });
+    let (tx, rx) = mpsc::channel::<Msg>();
+    drop(tx);
+    assert!(drain(&mut app, &rx, true));
+    assert!(
+        app.log
+            .last()
+            .unwrap()
+            .1
+            .contains("stopped before it was done")
+    );
 }

@@ -34,7 +34,9 @@ use meadowup::lang::Lang;
 use meadowup::release::{Download, GitHub};
 use meadowup::toolchains::{self, Build, Manager, Note, Request, number};
 use meadowup::ui::{self, bold};
-use meadowup::{Provenance, bin_dir, exe_name, home, path, uninstall, up_name, version_of};
+use meadowup::{
+    Provenance, bin_dir, closing_hint, exe_name, home, path, uninstall, up_name, version_of,
+};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -752,17 +754,6 @@ fn should_pause(clicked: bool, no_args: bool, at_console: bool) -> bool {
 /// (`modify_path`), as adding it went (`added`).
 fn on_path(modify_path: bool, added: &Result<bool, String>) -> bool {
     modify_path && added.is_ok()
-}
-
-/// What is said last after a first install: how to start using what was
-/// installed. To source `env` only when it went on the PATH -- where it did
-/// not, `env` may be someone else's that meadowup would not replace.
-fn closing_hint(on_path: bool, windows: bool, lang: &str, env: &Path, bin: &Path) -> String {
-    match (on_path, windows) {
-        (true, true) => format!("Open a new terminal, then run `{lang}`."),
-        (true, false) => format!("Open a new shell, or run:  . \"{}\"", env.display()),
-        (false, _) => format!("Add this to your PATH: {}", bin.display()),
-    }
 }
 
 fn help() {
