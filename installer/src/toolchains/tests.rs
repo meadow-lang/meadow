@@ -7,7 +7,7 @@ use crate::toolchain::{boot_name, host_name, meadow_name, rust_name};
 use crate::{Scratch, bin_dir, scratch_dir};
 use std::cell::RefCell;
 
-const TARGET: &str = "x86_64-unknown-linux-gnu";
+pub(crate) const TARGET: &str = "x86_64-unknown-linux-gnu";
 
 fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -20,7 +20,7 @@ fn read(path: &Path) -> String {
 
 /// Releases that are directories, as a release's archive would unpack.
 #[derive(Default)]
-struct Fake {
+pub(crate) struct Fake {
     dir: Option<Scratch>,
     /// (repo, release, whether it is `/releases/latest`, its files)
     releases: RefCell<Vec<(String, Release, bool, PathBuf)>>,
@@ -31,7 +31,7 @@ struct Fake {
 }
 
 impl Fake {
-    fn new() -> Fake {
+    pub(crate) fn new() -> Fake {
         Fake {
             dir: Some(scratch_dir("meadowup-fake").unwrap()),
             ..Fake::default()
@@ -72,14 +72,14 @@ impl Fake {
         ));
     }
 
-    fn meadow(&self, tag: &str, name: Option<&str>, latest: bool) {
+    pub(crate) fn meadow(&self, tag: &str, name: Option<&str>, latest: bool) {
         let said = name.unwrap_or(tag).to_string();
         self.publish(Lang::Meadow, tag, name, latest, |d| {
             meadow_archive(d, &said)
         });
     }
 
-    fn idyll(&self, tag: &str, name: &str, requires: Option<&str>) {
+    pub(crate) fn idyll(&self, tag: &str, name: &str, requires: Option<&str>) {
         let said = name.to_string();
         let requires = requires.map(str::to_string);
         self.publish(Lang::Idyll, tag, Some(name), tag != NIGHTLY_TAG, |d| {
@@ -110,7 +110,13 @@ impl Releases for Fake {
             .ok_or_else(|| LookupError::Missing(format!("no release {tag:?} of {repo}")))
     }
 
-    fn fetch(&self, repo: &str, tag: &str, asset: &str) -> Result<Scratch, String> {
+    fn fetch(
+        &self,
+        repo: &str,
+        tag: &str,
+        asset: &str,
+        progress: &mut dyn FnMut(Download),
+    ) -> Result<Scratch, String> {
         let all = self.releases.borrow();
         let (_, _, _, files) = all
             .iter()
@@ -124,8 +130,11 @@ impl Releases for Fake {
                 .asset(TARGET)
         );
         self.fetched.borrow_mut().push(format!("{repo} {tag}"));
+        progress(Download::Started(Some(100)));
+        progress(Download::Got(50));
         let into = scratch_dir("meadowup-fetched").unwrap();
         toolchain::copy_dir(files, &into)?;
+        progress(Download::Finished(100));
         Ok(into)
     }
 }
@@ -201,8 +210,9 @@ impl Home {
     fn said(&self) -> String {
         self.notes
             .iter()
-            .map(|n| match n {
-                Note::Info(s) | Note::Warn(s) => s.as_str(),
+            .filter_map(|n| match n {
+                Note::Info(s) | Note::Warn(s) => Some(s.as_str()),
+                Note::Download(_) => None,
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -1027,6 +1037,13 @@ fn a_moving_tag_github_will_not_say_is_not_unchanged() {
         "{err}"
     );
     assert_eq!(fake.fetched.borrow().len(), fetched);
+
+    // A lookup stopped part way (`meadowup tui`) stops the install: it is
+    // not a reason to go on and download the tag regardless.
+    *fake.failing.borrow_mut() = Some(LookupError::Stopped);
+    let err = h.install(&fake, Lang::Meadow, Some("0.3.0")).unwrap_err();
+    assert_eq!(err, "stopped");
+    assert_eq!(fake.fetched.borrow().len(), fetched);
 }
 
 #[test]
@@ -1199,7 +1216,13 @@ impl Releases for Archived {
             .ok_or_else(|| LookupError::Missing(format!("no release {tag:?} of {repo}")))
     }
 
-    fn fetch(&self, repo: &str, tag: &str, _asset: &str) -> Result<Scratch, String> {
+    fn fetch(
+        &self,
+        repo: &str,
+        tag: &str,
+        _asset: &str,
+        _progress: &mut dyn FnMut(Download),
+    ) -> Result<Scratch, String> {
         let (_, _, archive) = self
             .releases
             .iter()

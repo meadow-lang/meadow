@@ -233,6 +233,88 @@ impl Progress {
     }
 }
 
+/// `text` as it may be written to a terminal when it came from elsewhere --
+/// curl, a server: with no escape sequence in it, of any kind, nor any other
+/// control character but a line break, nor a character that is drawn as
+/// nothing or turns the text around (U+202E and the like). A tab is a space.
+///
+/// An escape left unfinished ends with its line, so that what follows it is
+/// still said.
+pub fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek().copied() {
+                // CSI: parameters, then a final byte from `@` to `~`.
+                Some('[') => {
+                    chars.next();
+                    while let Some(&n) = chars.peek() {
+                        if n == '\n' {
+                            break;
+                        }
+                        chars.next();
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                // OSC and the other strings: to BEL, or to ESC `\`.
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(&n) = chars.peek() {
+                        if n == '\n' {
+                            break;
+                        }
+                        chars.next();
+                        if n == '\x07' {
+                            break;
+                        }
+                        if n == '\x1b' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(n) if n != '\n' => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            '\n' => out.push(c),
+            '\t' => out.push(' '),
+            c if c.is_control() || invisible(c) => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A character drawn as nothing, or that changes the way text runs.
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
 /// How many columns `line` takes: its characters, less any colour escapes.
 fn visible(line: &str) -> usize {
     let mut n = 0;
@@ -328,6 +410,23 @@ mod tests {
     fn a_finished_bar_turns_green() {
         let line = render(100, Some(100), Duration::from_secs(1), true, true);
         assert!(line.contains("\x1b[1;32m"), "{line:?}");
+    }
+
+    #[test]
+    fn what_came_from_elsewhere_is_written_without_escapes() {
+        let said = "curl: (6) \x1b]0;OWNED-TITLE\x07host\x1b]52;c;aGk=\x1b\\ \x1b[2J\u{9b}31m\
+                    gone \u{202e}txt.exe\tok\x1b[1mbold\x1b[0m";
+        assert_eq!(printable(said), "curl: (6) host 31mgone txt.exe okbold");
+        // An escape left open ends with its line, and the next is kept.
+        assert_eq!(printable("a\x1b]0;title\nnext"), "a\nnext");
+        assert_eq!(printable("a\x1b"), "a");
+        assert_eq!(printable("plain, ünïcode"), "plain, ünïcode");
+        // Nor what is drawn as nothing: a soft hyphen, a line separator, a
+        // Hangul filler, a tag.
+        assert_eq!(
+            printable("a\u{ad}b\u{2028}c\u{3164}d\u{e0041}e\u{206a}f"),
+            "abcdef"
+        );
     }
 
     #[test]

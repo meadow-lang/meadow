@@ -21,6 +21,11 @@ name = "meadowup"
 path = "src/bin/meadowup.rs"
 
 
+# `meadowup tui`. What `meadow new` draws its wizard with, so nothing new to
+# the targets a release builds for.
+[dependencies]
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
 windows-sys = { version = "0.61", features = [

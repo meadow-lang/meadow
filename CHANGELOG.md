@@ -204,6 +204,12 @@ last release is under _Unreleased_.
 
 ### Added
 
+- `meadowup tui` shows the toolchains installed, each language's default
+  marked, and installs, updates, sets the default and removes with a key:
+  `i`, `u`, `d` and `x` (which asks first). It changes them as the
+  commands do, one change at a time, with the home locked only while a
+  change runs, so a `meadowup` in another terminal is turned away only
+  then. A download's progress is drawn in its window.
 - `meadowup` installs Idyll as well as Meadow, and keeps more than one
   toolchain of each side by side. `meadowup install idyll [stable|nightly]`
   installs Idyll, a language built on Meadow, from `meadow-lang/idyll`'s

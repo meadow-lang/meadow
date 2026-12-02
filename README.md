@@ -116,8 +116,16 @@ meadowup default meadow stable-0.4.0      # the meadow on the PATH
 meadowup remove meadow nightly-2026-11-28-84c9bd8
 meadowup update idyll                     # just Idyll
 meadowup show                             # what is installed, and where
+meadowup tui                              # the toolchains, in a window
 meadowup uninstall
 ```
+
+`meadowup tui` shows every language and toolchain installed, the default
+of each marked, and changes them with a key: `i` installs a toolchain of the
+language selected (stable, nightly, or a version typed in), `u` updates it,
+`d` makes the toolchain selected the default and `x` removes it, after
+asking. It does what the commands above do, and draws a download's progress
+in its window.
 
 **Toolchains side by side.** Each toolchain installed is kept in
 `~/.meadow/toolchains/<language>/<name>`, and the default one of each

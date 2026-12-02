@@ -21,6 +21,7 @@
 //! meadowup show                 what is installed, and where
 //! meadowup which                the path to the meadow binary
 //! meadowup uninstall            remove it all and undo the PATH entry
+//! meadowup tui                  install, update, default and remove, in a window
 //! ```
 //!
 //! A channel or a version with no language before it is Meadow's, as it was
@@ -30,10 +31,12 @@
 //! others are kept, and `meadowup::toolchain` for how Meadow's is laid out.
 
 use meadowup::lang::Lang;
-use meadowup::release::GitHub;
+use meadowup::release::{Download, GitHub};
 use meadowup::toolchains::{self, Build, Manager, Note, Request, number};
 use meadowup::ui::{self, bold};
-use meadowup::{Provenance, bin_dir, exe_name, home, path, uninstall, up_name, version_of};
+use meadowup::{
+    Provenance, bin_dir, closing_hint, exe_name, home, path, uninstall, up_name, version_of,
+};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -98,6 +101,8 @@ enum Command {
         lang: Lang,
     },
     Uninstall,
+    /// `tui`: the toolchains in a window, and keys to change them.
+    Tui,
     Help,
     Version,
 }
@@ -137,33 +142,10 @@ fn run(argv: &[String]) -> Result<(), String> {
     if !changes {
         return run_in(command, &opts);
     }
-    let new_home = !opts.home.exists();
-    let new_lock = !opts.home.join(meadowup::LOCK).exists();
-    let lock = meadowup::lock(&opts.home, installs)?;
-    if let Some(w) = &lock.warning {
-        ui::warn(w);
-    }
-    let done = run_in(command, &opts);
-    drop(lock);
-    if done.is_err() && new_lock {
-        undo_failed(&opts.home, new_home);
-    }
-    done
-}
-
-/// Take away what a failed run made of a home it found with no lock file in
-/// it -- where nothing was installed, so that the home is no more meadow's
-/// than it was: the lock file and the scratch directory, if it is empty;
-/// and the home itself, if the run made it and it is empty now.
-fn undo_failed(home: &Path, new_home: bool) {
-    if home.join(uninstall::MARKER).exists() {
-        return;
-    }
-    let _ = std::fs::remove_file(home.join(meadowup::LOCK));
-    let _ = std::fs::remove_dir(home.join(meadowup::SCRATCH));
-    if new_home {
-        let _ = std::fs::remove_dir(home);
-    }
+    let home = opts.home.clone();
+    meadowup::changing(&home, installs, &mut |w| ui::warn(w), || {
+        run_in(command, &opts)
+    })
 }
 
 fn run_in(command: Command, opts: &Options) -> Result<(), String> {
@@ -176,6 +158,8 @@ fn run_in(command: Command, opts: &Options) -> Result<(), String> {
         Command::Show => show(opts),
         Command::Which { lang } => which(lang, opts),
         Command::Uninstall => uninstall(opts),
+        // It locks the home for each change it makes, not while it is open.
+        Command::Tui => meadowup::tui::run(&opts.home, opts.modify_path),
         Command::Help => {
             help();
             Ok(())
@@ -269,13 +253,14 @@ fn parse(argv: &[String]) -> Result<(Command, Options), String> {
                 lang: lang.unwrap_or(Lang::Meadow),
             }
         }
-        "list" | "show" | "uninstall" => {
+        "list" | "show" | "uninstall" | "tui" => {
             if let Some(extra) = words.first() {
                 return Err(format!("`{extra}` is not an option here"));
             }
             match command.as_str() {
                 "list" => Command::List,
                 "show" => Command::Show,
+                "tui" => Command::Tui,
                 _ => Command::Uninstall,
             }
         }
@@ -290,11 +275,29 @@ fn parse(argv: &[String]) -> Result<(Command, Options), String> {
     Ok((cmd, opts))
 }
 
-/// Say a note as rustup would.
-fn say(note: Note) {
-    match note {
+/// What says notes as rustup would: on stderr, with a download drawn as a
+/// progress bar.
+fn sayer() -> impl FnMut(Note) {
+    let mut bar: Option<ui::Progress> = None;
+    move |note| match note {
         Note::Info(s) => ui::info(s),
         Note::Warn(s) => ui::warn(s),
+        Note::Download(Download::Started(total)) => bar = Some(ui::Progress::new(total)),
+        Note::Download(Download::Got(n)) => {
+            if let Some(b) = &mut bar {
+                b.update(n);
+            }
+        }
+        Note::Download(Download::Finished(n)) => {
+            if let Some(b) = bar.take() {
+                b.finish(n);
+            }
+        }
+        Note::Download(Download::Abandoned) => {
+            if let Some(b) = bar.take() {
+                b.abandon();
+            }
+        }
     }
 }
 
@@ -334,7 +337,7 @@ fn default(lang: Lang, which: Option<String>, opts: &Options) -> Result<(), Stri
     };
     let target = meadowup::target_triple().unwrap_or("unknown");
     let github = GitHub::new(&opts.home);
-    let mut note = say;
+    let mut note = sayer();
     let mut m = Manager::new(opts.home.clone(), target, &github, &mut note);
     m.set_default(lang, &which)?;
     Ok(())
@@ -371,7 +374,7 @@ fn install(
         updating,
     };
     let github = GitHub::new(&opts.home);
-    let mut note = say;
+    let mut note = sayer();
     let mut m = Manager::new(opts.home.clone(), target, &github, &mut note);
     let out = m.install(&req)?;
     drop(m);
@@ -469,22 +472,11 @@ fn install(
     Ok(())
 }
 
-/// Put the running program in `bin`, unless it is already the one there.
-///
-/// A downloaded `meadowup` installs itself first and the toolchain after, so
-/// one download is all it takes -- and an update that goes on to replace this
-/// file with a newer one simply overwrites what was just written.
+/// Put the running program in `bin` ([`meadowup::install_self`]), saying so.
 fn install_self(bin: &Path) -> Result<(), String> {
-    let Ok(running) = std::env::current_exe() else {
-        return Ok(());
-    };
-    let dest = bin.join(up_name());
-    // Already in place: `meadowup update` run from the installed copy.
-    if std::fs::canonicalize(&running).ok() == std::fs::canonicalize(&dest).ok() {
-        return Ok(());
+    if meadowup::install_self(bin)? {
+        ui::info(format!("installing component '{}'", bold("meadowup")));
     }
-    meadowup::toolchain::place(&running, &dest)?;
-    ui::info(format!("installing component '{}'", bold("meadowup")));
     Ok(())
 }
 
@@ -536,7 +528,7 @@ fn list(opts: &Options) -> Result<(), String> {
 fn remove(lang: Lang, name: &str, opts: &Options) -> Result<(), String> {
     let target = meadowup::target_triple().unwrap_or("unknown");
     let github = GitHub::new(&opts.home);
-    let mut note = say;
+    let mut note = sayer();
     let mut m = Manager::new(opts.home.clone(), target, &github, &mut note);
     m.remove(lang, name, opts.force)
 }
@@ -764,17 +756,6 @@ fn on_path(modify_path: bool, added: &Result<bool, String>) -> bool {
     modify_path && added.is_ok()
 }
 
-/// What is said last after a first install: how to start using what was
-/// installed. To source `env` only when it went on the PATH -- where it did
-/// not, `env` may be someone else's that meadowup would not replace.
-fn closing_hint(on_path: bool, windows: bool, lang: &str, env: &Path, bin: &Path) -> String {
-    match (on_path, windows) {
-        (true, true) => format!("Open a new terminal, then run `{lang}`."),
-        (true, false) => format!("Open a new shell, or run:  . \"{}\"", env.display()),
-        (false, _) => format!("Add this to your PATH: {}", bin.display()),
-    }
-}
-
 fn help() {
     println!(
         "meadowup {} — installs and updates Meadow, and Idyll",
@@ -798,6 +779,8 @@ fn help() {
     println!("  show         what is installed, and where");
     println!("  which        the path to the meadow binary, or `which idyll`");
     println!("  uninstall    remove everything and undo the PATH entry");
+    println!("  tui          the toolchains in a window: install, update, set the");
+    println!("               default and remove with a key");
     println!();
     println!("LANGUAGES");
     println!("  meadow       the default when none is named");

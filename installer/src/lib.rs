@@ -132,6 +132,19 @@ impl HomeLock {
     }
 }
 
+/// The lock is let go of before its file is closed. On Unix the lock goes
+/// with the open file, and a child that another thread is starting shares
+/// every open file until it has started: closing alone would leave the lock
+/// held, for that moment, by the child's copy. Letting go of it frees it for
+/// every copy.
+impl Drop for HomeLock {
+    fn drop(&mut self) {
+        if let Some(file) = &self.file {
+            let _ = file.unlock();
+        }
+    }
+}
+
 /// Lock `home` against any other meadowup changing it at the same time.
 /// Refused, saying so, when another holds it.
 ///
@@ -190,6 +203,68 @@ fn locked(
             )),
         }),
     }
+}
+
+/// Run `f`, which changes `home`, with the home locked ([`lock`]; with
+/// `installs`, made if it is not there), telling `warn` where it could not
+/// be locked.
+///
+/// A run that fails in a home it found with no lock file in it -- where
+/// nothing was installed -- takes away what it made, so that the home is no
+/// more meadow's than it was: the lock file and the scratch directory, if it
+/// is empty; and the home itself, if the run made it and it is empty now.
+pub fn changing<T>(
+    home: &Path,
+    installs: bool,
+    warn: &mut dyn FnMut(String),
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let new_home = !home.exists();
+    let new_lock = !home.join(LOCK).exists();
+    let held = lock(home, installs)?;
+    if let Some(w) = &held.warning {
+        warn(w.clone());
+    }
+    let done = f();
+    drop(held);
+    if done.is_err() && new_lock && !home.join(uninstall::MARKER).exists() {
+        let _ = std::fs::remove_file(home.join(LOCK));
+        let _ = std::fs::remove_dir(home.join(SCRATCH));
+        if new_home {
+            let _ = std::fs::remove_dir(home);
+        }
+    }
+    done
+}
+
+/// What is said last after a first install: how to start using what was
+/// installed. To source `env` only when it went on the PATH -- where it did
+/// not, `env` may be someone else's that meadowup would not replace.
+pub fn closing_hint(on_path: bool, windows: bool, lang: &str, env: &Path, bin: &Path) -> String {
+    match (on_path, windows) {
+        (true, true) => format!("Open a new terminal, then run `{lang}`."),
+        (true, false) => format!("Open a new shell, or run:  . \"{}\"", env.display()),
+        (false, _) => format!("Add this to your PATH: {}", bin.display()),
+    }
+}
+
+/// Put the running program in `bin` as meadowup, unless it is already the
+/// one there; answering whether it was put there.
+///
+/// A downloaded `meadowup` installs itself first and the toolchain after, so
+/// one download is all it takes -- and an update that goes on to replace this
+/// file with a newer one simply overwrites what was just written.
+pub fn install_self(bin: &Path) -> Result<bool, String> {
+    let Ok(running) = std::env::current_exe() else {
+        return Ok(false);
+    };
+    let dest = bin.join(up_name());
+    // Already in place: `meadowup update` run from the installed copy.
+    if std::fs::canonicalize(&running).ok() == std::fs::canonicalize(&dest).ok() {
+        return Ok(false);
+    }
+    toolchain::place(&running, &dest)?;
+    Ok(true)
 }
 
 /// `path` with no separator at its end, nor `.` in it: the same path.
@@ -681,6 +756,7 @@ pub mod release;
 pub mod requires;
 pub mod toolchain;
 pub mod toolchains;
+pub mod tui;
 pub mod ui;
 pub mod uninstall;
 
@@ -1219,6 +1295,19 @@ mod home_tests {
     }
 
     #[test]
+    fn a_lock_let_go_of_is_free_while_a_copy_of_its_file_is_still_open() {
+        let home = scratch_dir("meadowup-lock-shared").unwrap();
+        let held = lock(&home, false).unwrap();
+        // What a child another thread is starting holds until it has
+        // started: the same open file.
+        let shared = held.file.as_ref().unwrap().try_clone().unwrap();
+        drop(held);
+        let again = lock(&home, false);
+        drop(shared);
+        assert!(again.is_ok(), "{again:?}");
+    }
+
+    #[test]
     fn only_an_install_makes_a_home_that_is_not_there() {
         let base = scratch_dir("meadowup-lock-new").unwrap();
         let mistyped = base.join("not-a-home");
@@ -1242,7 +1331,7 @@ mod home_tests {
             &home,
         )
         .unwrap();
-        let said = held.warning.unwrap();
+        let said = held.warning.clone().unwrap();
         assert!(said.contains("No locks available"), "{said}");
         let file = std::fs::File::create(home.join(LOCK)).unwrap();
         let err = locked(
