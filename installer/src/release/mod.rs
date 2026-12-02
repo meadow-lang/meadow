@@ -1095,6 +1095,17 @@ mod tests {
     }
 
     #[test]
+    fn a_lookup_stopped_part_way_is_stopped_not_failed() {
+        // Asked to stop before curl can have answered: the lookup is
+        // `Stopped`, which ends an install, and not `Failed`, from which an
+        // install of a tag would go on to download it regardless.
+        let home = crate::scratch_dir("meadowup-stopped-lookup").unwrap();
+        let github = GitHub::cancellable(&home, Arc::new(AtomicBool::new(true)));
+        let got = github.lookup("meadow-lang/meadow", Some("v0.4.0"));
+        assert_eq!(got, Err(LookupError::Stopped));
+    }
+
+    #[test]
     fn a_child_is_stopped_once_it_is_cancelled() {
         let cancel = Arc::new(AtomicBool::new(false));
         let set = cancel.clone();
