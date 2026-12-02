@@ -1459,3 +1459,70 @@ fn an_install_that_cannot_replace_a_toolchain_in_use_leaves_no_staging_behind() 
     );
     assert!(dir.join(meadow_name()).is_file());
 }
+
+#[test]
+fn an_install_marks_its_home_as_meadows() {
+    let fake = Fake::new();
+    fake.meadow("v0.4.0", Some("v0.4.0"), true);
+    let mut h = Home::new("marked");
+    assert!(!h.home.join(crate::uninstall::MARKER).exists());
+    h.install(&fake, Lang::Meadow, None).unwrap();
+    assert!(h.home.join(crate::uninstall::MARKER).is_file());
+    assert!(crate::uninstall::is_meadow_home(&h.home));
+}
+
+#[test]
+fn a_lib_old_in_bin_that_is_not_a_toolchains_library_is_not_swept() {
+    let fake = Fake::new();
+    fake.meadow("v0.4.0", Some("v0.4.0"), true);
+    let mut h = Home::new("sweep-own-lib-old");
+    // A home shared with other programs: someone's own `lib.old` in bin.
+    write(&h.bin().join("lib.old/python/mod.py"), "mine");
+    h.install(&fake, Lang::Meadow, None).unwrap();
+    assert!(h.bin().join("lib.old/python/mod.py").is_file());
+}
+
+#[test]
+fn a_download_an_interrupted_run_left_is_removed_by_the_next_install() {
+    let fake = Fake::new();
+    fake.meadow("v0.4.0", Some("v0.4.0"), true);
+    let mut h = Home::new("stale-scratch");
+    let scratch = h.home.join(crate::SCRATCH);
+    let stale = scratch.join("meadowup-install-0123456789abcdef0123456789abcdef");
+    write(&stale.join("meadow.tar.gz"), "half a download");
+    for mine in [
+        "meadowup-install-mine",
+        "notes",
+        "meadowup-x-0123456789ABCDEF0123456789ABCDEF",
+    ] {
+        write(&scratch.join(mine).join("data"), "mine");
+    }
+    h.install(&fake, Lang::Meadow, None).unwrap();
+    assert!(!stale.exists(), "the interrupted download was left");
+    for mine in [
+        "meadowup-install-mine",
+        "notes",
+        "meadowup-x-0123456789ABCDEF0123456789ABCDEF",
+    ] {
+        assert!(
+            scratch.join(mine).join("data").is_file(),
+            "{mine} was taken"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_downloads_are_not_looked_for_through_a_link() {
+    let fake = Fake::new();
+    fake.meadow("v0.4.0", Some("v0.4.0"), true);
+    let mut h = Home::new("stale-scratch-link");
+    let elsewhere = scratch_dir("meadowup-stale-elsewhere").unwrap();
+    let theirs = elsewhere.join("meadowup-install-0123456789abcdef0123456789abcdef");
+    write(&theirs.join("data"), "mine");
+    std::os::unix::fs::symlink(&*elsewhere, h.home.join(crate::SCRATCH)).unwrap();
+    // The scratch directory is refused, being a link; and nothing through
+    // it is touched.
+    let _ = h.install(&fake, Lang::Meadow, None);
+    assert!(theirs.join("data").is_file());
+}

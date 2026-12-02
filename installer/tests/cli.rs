@@ -114,3 +114,325 @@ fn the_init_script_hands_curl_the_token_on_its_input_and_not_its_command_line() 
     let stdin = std::fs::read_to_string(dir.join("stdin")).unwrap();
     assert_eq!(stdin, format!("Authorization: Bearer {token}\n"));
 }
+
+/// `meadowup <args>` with `MEADOW_HOME` set to `home` and the user's home
+/// directory, where shell profiles are, set to `user`.
+#[cfg(unix)]
+fn meadowup_as(user: &std::path::Path, home: &str, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_meadowup"))
+        .args(args)
+        .current_dir(user)
+        .env("MEADOW_HOME", home)
+        .env("HOME", user)
+        .env("USERPROFILE", user)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// A directory of binaries `install --from` takes: this meadowup, as both
+/// `meadow` and `meadowup`.
+#[cfg(unix)]
+fn from_dir(base: &std::path::Path) -> std::path::PathBuf {
+    let from = base.join("from");
+    std::fs::create_dir_all(&from).unwrap();
+    let me = env!("CARGO_BIN_EXE_meadowup");
+    std::fs::copy(me, from.join(meadowup::exe_name())).unwrap();
+    std::fs::copy(me, from.join(meadowup::up_name())).unwrap();
+    from
+}
+
+#[test]
+fn a_home_left_with_only_a_meadowup_put_aside_is_still_uninstalled() {
+    // What an uninstall run from bin/meadowup.exe on Windows left, when it
+    // took the mark away first: the running image moved aside, and no mark.
+    let base = meadowup::scratch_dir("meadowup-stranded").unwrap();
+    let home = base.join("home");
+    let bin = meadowup::bin_dir(&home);
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join(format!("{}.old", meadowup::up_name())), "old").unwrap();
+    let out = meadowup(
+        &base,
+        home.to_str().unwrap(),
+        &["uninstall", "--no-modify-path"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!home.exists(), "the home was left");
+}
+
+#[cfg(windows)]
+#[test]
+fn uninstall_run_from_the_installed_meadowup_names_it_and_deletes_nothing_later() {
+    let base = meadowup::scratch_dir("meadowup-self").unwrap();
+    let home = base.join("home");
+    let bin = meadowup::bin_dir(&home);
+    std::fs::create_dir_all(&bin).unwrap();
+    let installed = bin.join(meadowup::up_name());
+    std::fs::copy(env!("CARGO_BIN_EXE_meadowup"), &installed).unwrap();
+    meadowup::uninstall::mark(&home).unwrap();
+    // Someone's files, which a junction put where meadowup.exe.old was
+    // will point at.
+    let victim = base.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("precious.txt"), "mine").unwrap();
+    // Its output to a file, not a pipe: waiting for a pipe to close would
+    // wait for anything it left running too.
+    let log = base.join("said.txt");
+    let status = Command::new(&installed)
+        .args(["uninstall", "--no-modify-path"])
+        .env("MEADOW_HOME", &home)
+        .current_dir(&base)
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&log).unwrap())
+        .stderr(Stdio::from(
+            std::fs::OpenOptions::new().append(true).open(&log).unwrap(),
+        ))
+        .status()
+        .unwrap();
+    let said = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(status.success(), "{said}");
+    let aside = bin.join(format!("{}.old", meadowup::up_name()));
+    assert!(
+        said.contains(&aside.display().to_string()),
+        "the file left is not named: {said}"
+    );
+    // Replaced by a junction while anything left to delete it could be
+    // waiting.
+    std::fs::remove_file(&aside).unwrap();
+    let made = Command::new("cmd")
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(&aside)
+        .arg(&victim)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    std::thread::sleep(std::time::Duration::from_secs(10));
+    assert!(
+        victim.join("precious.txt").is_file(),
+        "the junction was followed"
+    );
+    assert!(
+        home.join(meadowup::uninstall::MARKER).is_file(),
+        "the home's mark was taken while it was left"
+    );
+    // With the junction gone, a second uninstall finishes the first.
+    std::fs::remove_dir(&aside).unwrap();
+    std::fs::write(&aside, "old").unwrap();
+    let out = meadowup(
+        &base,
+        home.to_str().unwrap(),
+        &["uninstall", "--no-modify-path"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!home.exists());
+}
+
+#[test]
+fn a_failed_install_into_a_home_meadow_already_marked_leaves_it_as_it_was() {
+    let base = meadowup::scratch_dir("meadowup-marked-fail").unwrap();
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    meadowup::uninstall::mark(&home).unwrap();
+    let out = meadowup(
+        &base,
+        home.to_str().unwrap(),
+        &[
+            "install",
+            "--no-modify-path",
+            "--from",
+            base.join("nothing-here").to_str().unwrap(),
+        ],
+    );
+    assert!(!out.status.success());
+    // A home that is meadow's keeps what a run put in it, the lock file
+    // among them: only what a run made of a home that was not is undone.
+    assert!(home.join(meadowup::uninstall::MARKER).is_file());
+    assert!(home.join(meadowup::LOCK).is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_env_a_profile_still_sources_is_kept_by_uninstall() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = meadowup::scratch_dir("meadowup-ro-profile").unwrap();
+    let user = base.join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    for p in [".profile", ".bashrc"] {
+        std::fs::write(user.join(p), "# mine\n").unwrap();
+    }
+    let home = base.join("home");
+    let from = from_dir(&base);
+    let out = meadowup_as(
+        &user,
+        home.to_str().unwrap(),
+        &["install", "--from", from.to_str().unwrap()],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env = home.join("env");
+    assert!(
+        std::fs::read_to_string(user.join(".profile"))
+            .unwrap()
+            .contains(&env.display().to_string())
+    );
+    // A profile that cannot be written.
+    std::fs::set_permissions(
+        user.join(".profile"),
+        std::fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+    if std::fs::OpenOptions::new()
+        .append(true)
+        .open(user.join(".profile"))
+        .is_ok()
+    {
+        return; // run as root, which no permission stops
+    }
+    let out = meadowup_as(&user, home.to_str().unwrap(), &["uninstall"]);
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(said.contains(".profile"), "{said}");
+    assert!(
+        env.is_file(),
+        "env was taken while .profile still sources it"
+    );
+    assert!(
+        !std::fs::read_to_string(user.join(".bashrc"))
+            .unwrap()
+            .contains(&env.display().to_string()),
+        "the next profile was left as it was"
+    );
+    // Once the profile can be written, the next uninstall finishes: the home
+    // is still known for meadow's.
+    std::fs::set_permissions(
+        user.join(".profile"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let out = meadowup_as(&user, home.to_str().unwrap(), &["uninstall"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !home.exists(),
+        "the home was left after the second uninstall"
+    );
+    assert!(
+        !std::fs::read_to_string(user.join(".profile"))
+            .unwrap()
+            .contains(&env.display().to_string()),
+        "the second uninstall left meadow in .profile"
+    );
+}
+#[test]
+fn a_failed_install_into_an_empty_directory_leaves_it_empty() {
+    let base = meadowup::scratch_dir("meadowup-empty-home").unwrap();
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let out = meadowup(
+        &base,
+        home.to_str().unwrap(),
+        &[
+            "install",
+            "--no-modify-path",
+            "--from",
+            base.join("nothing-here").to_str().unwrap(),
+        ],
+    );
+    assert!(!out.status.success());
+    let left: Vec<_> = std::fs::read_dir(&home)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(left.is_empty(), "left in the home: {left:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_home_that_is_a_link_named_with_a_trailing_slash_is_uninstalled() {
+    let base = meadowup::scratch_dir("meadowup-link-slash").unwrap();
+    let real = base.join("real");
+    std::fs::create_dir_all(meadowup::bin_dir(&real)).unwrap();
+    std::fs::write(meadowup::bin_dir(&real).join("meadow"), "meadow").unwrap();
+    meadowup::uninstall::mark(&real).unwrap();
+    let link = base.join("link2");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let home = format!("{}/", link.display());
+    let out = meadowup(&base, &home, &["uninstall", "--no-modify-path"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        std::fs::symlink_metadata(&link).is_err(),
+        "the link was left"
+    );
+    assert!(!real.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_env_meadowup_did_not_write_is_neither_sourced_nor_unsourced() {
+    let base = meadowup::scratch_dir("meadowup-own-env").unwrap();
+    let user = base.join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    // The user's own `env` in a home they share, sourced from their own
+    // profile line.
+    let env = home.join("env");
+    std::fs::write(&env, "export MYVAR=1\n").unwrap();
+    let profile = format!("# mine\n. \"{}\"\n", env.display());
+    std::fs::write(user.join(".profile"), &profile).unwrap();
+    let from = from_dir(&base);
+    let out = meadowup_as(
+        &user,
+        home.to_str().unwrap(),
+        &["install", "--from", from.to_str().unwrap()],
+    );
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !said.contains(". \""),
+        "told to source an env meadowup did not write: {said}"
+    );
+    assert!(said.contains("Add this to your PATH"), "{said}");
+    assert_eq!(
+        std::fs::read_to_string(user.join(".profile")).unwrap(),
+        profile
+    );
+
+    let out = meadowup_as(&user, home.to_str().unwrap(), &["uninstall"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(user.join(".profile")).unwrap(),
+        profile,
+        "uninstall took the user's own line"
+    );
+    assert_eq!(std::fs::read_to_string(&env).unwrap(), "export MYVAR=1\n");
+}

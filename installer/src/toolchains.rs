@@ -173,12 +173,7 @@ pub fn valid_name(name: &str) -> bool {
     {
         return false;
     }
-    let stem = lower.split('.').next().unwrap_or_default();
-    let numbered = |prefix: &str| {
-        stem.strip_prefix(prefix)
-            .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
-    };
-    !(matches!(stem, "con" | "prn" | "aux" | "nul") || numbered("com") || numbered("lpt"))
+    !crate::windows_device(&lower)
 }
 
 /// What the toolchain of the release `tag`, called `release_name`, is
@@ -705,6 +700,8 @@ impl<'a> Manager<'a> {
             return Err(e);
         }
         self.tidy();
+        // What an interrupted download left; this run holds the lock.
+        crate::sweep_scratch(&self.home);
         let asked = req.wanted.as_deref();
         let asked_channel = asked.and_then(Channel::named);
         let channel = asked_channel.unwrap_or_else(|| channel(&self.home, req.lang));
@@ -724,7 +721,12 @@ impl<'a> Manager<'a> {
     /// an earlier meadowup named as no toolchain is now named a name it can
     /// have.
     fn tidy(&mut self) {
-        toolchain::sweep(&self.bin(), |n| n == "lib.old");
+        // `bin/lib.old` only when it is a toolchain's library: in a home
+        // shared with other programs, one of theirs may be called that.
+        let bin = self.bin();
+        toolchain::sweep(&bin, |n| {
+            n == "lib.old" && crate::uninstall::is_toolchain_lib(&bin.join(n))
+        });
         for lang in Lang::all() {
             toolchain::sweep(&lang_dir(&self.home, lang), |n| {
                 n.strip_suffix(".old").is_some_and(valid_name)

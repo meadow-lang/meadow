@@ -613,6 +613,44 @@ last release is under _Unreleased_.
     not say its day and commit is called `legacy-nightly` rather than
     `nightly`, and one an earlier meadowup installed as `nightly` is renamed
     so, or for what its record says it is.
+  - `meadowup uninstall` run on Windows from the installed `meadowup.exe`,
+    the usual way, no longer strands the home. The running `meadowup.exe`
+    can only be moved aside, so it is left, and named, with what to delete
+    once it has exited; the home keeps its mark until nothing of meadow's
+    is in it, so that a second uninstall finishes the first. Nothing is
+    left running to delete it later, which would delete whatever had been
+    put at its path in the meantime. A home whose only content is such a
+    file, in an otherwise empty `bin`, is still taken for meadow's -- but
+    not a home with anything else in it, such as a build of one's own
+    beside its `meadow.exe.old`.
+  - `meadowup uninstall` takes from a shell profile only the line meadowup
+    added, the one after its `# added by the meadow installer` comment, and
+    the comment: a line of the user's own sourcing the same file is left.
+    Where the home's `env` is not meadowup's, no profile is changed, and
+    `meadowup install` no longer tells you to source it. A profile that
+    cannot be written no longer stops the others being changed, it is
+    named, and `env` is kept while it still sources it. A profile's
+    line endings are kept.
+  - A meadowup with a console of its own holds its window open at the end
+    only when it was given no command and someone is at that console, as
+    when it is double-clicked; started hidden or by a script, it no longer
+    waits for a key.
+  - On Windows, a `MEADOW_HOME` with a name in it that ends in a space or a
+    `.`, which Windows drops, is refused rather than made under another
+    name.
+  - `meadowup install` does not write through an `env` that is a link,
+    which made a file where a dangling link pointed, or replaced another
+    home's `env`.
+  - What an interrupted download left in the home's `.tmp` is removed by
+    the next install or update; only meadowup's own directories, and never
+    through a link. A `bin/lib.old` is removed only when it is a
+    toolchain's library.
+  - A home that is a link, named with a `/` at its end, is uninstalled as
+    one that is not: the separator is dropped wherever the home is read.
+  - A failed install into a directory meadowup had not used leaves no lock
+    file in it.
+  - On Windows, a home that is a junction is shown as `D:\...`, not
+    `\\?\D:\...`.
 - MeadowBoot could call one package's `impl` for another's. An `impl`'s
   dictionary is named by a binder below every binder of the packages its
   own package depends on, so two packages that do not depend on each other
