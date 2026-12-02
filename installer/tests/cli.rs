@@ -315,6 +315,29 @@ fn an_env_a_profile_still_sources_is_kept_by_uninstall() {
             .contains(&env.display().to_string()),
         "the next profile was left as it was"
     );
+    // Once the profile can be written, the next uninstall finishes: the home
+    // is still known for meadow's.
+    std::fs::set_permissions(
+        user.join(".profile"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let out = meadowup_as(&user, home.to_str().unwrap(), &["uninstall"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !home.exists(),
+        "the home was left after the second uninstall"
+    );
+    assert!(
+        !std::fs::read_to_string(user.join(".profile"))
+            .unwrap()
+            .contains(&env.display().to_string()),
+        "the second uninstall left meadow in .profile"
+    );
 }
 #[test]
 fn a_failed_install_into_an_empty_directory_leaves_it_empty() {

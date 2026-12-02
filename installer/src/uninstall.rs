@@ -138,10 +138,14 @@ pub fn clear(home: &Path) -> Result<Cleared, String> {
 pub fn clear_except(home: &Path, keep: &[&str]) -> Result<Cleared, String> {
     let mut out = Cleared::default();
     clear_bin(home, &mut out)?;
+    // Something of meadow's kept on purpose: the next uninstall must still
+    // know the home for meadow's, to take it once it can.
+    let mut kept_ours = false;
     for (name, ours) in ENTRIES {
         let path = home.join(name);
         if keep.contains(name) {
             if std::fs::symlink_metadata(&path).is_ok() {
+                kept_ours = true;
                 out.kept.push(format!(
                     "{name} is left: a shell profile that could not be changed still sources it"
                 ));
@@ -167,7 +171,7 @@ pub fn clear_except(home: &Path, keep: &[&str]) -> Result<Cleared, String> {
     // home for meadow's.
     out.running = aside_in_bin(home);
     let marker = home.join(MARKER);
-    if marker.is_file() && out.running.is_empty() {
+    if marker.is_file() && out.running.is_empty() && !kept_ours {
         remove(&marker, false)?;
         out.removed.push(MARKER.to_string());
     }

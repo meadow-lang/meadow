@@ -995,8 +995,28 @@ pub mod path {
             // changed still; but then it sources `env` yet, which is kept.
             let mut failed = Vec::new();
             for profile in profiles {
-                let Ok(had) = std::fs::read_to_string(profile) else {
-                    continue;
+                // One that is not there has nothing of meadow's. One that
+                // cannot be read, or is not UTF-8 yet names `env`, may source
+                // it still: said, like one that cannot be written.
+                let had = match std::fs::read(profile) {
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Ok(text) => text,
+                        Err(e) => {
+                            let bytes = e.into_bytes();
+                            let named = bytes
+                                .windows(marker.len().max(1))
+                                .any(|w| w == marker.as_bytes());
+                            if named {
+                                failed.push(format!("{} (not UTF-8)", profile.display()));
+                            }
+                            continue;
+                        }
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        failed.push(format!("{} ({e})", profile.display()));
+                        continue;
+                    }
                 };
                 let nl = if had.contains("\r\n") { "\r\n" } else { "\n" };
                 // Only the line meadowup added, which is the one right after
@@ -1550,6 +1570,49 @@ mod unix_path_tests {
         assert!(
             env_file(&meadow_home).is_file(),
             "env was taken while a profile still sources it"
+        );
+    }
+
+    #[test]
+    fn a_profile_that_cannot_be_read_keeps_env() {
+        use std::os::unix::fs::PermissionsExt;
+        let shell_home = home("unreadable", &[".profile", ".zshenv"]);
+        let meadow_home = shell_home.join(".meadow");
+        let bin = bin_dir(&meadow_home);
+        let profiles = profiles_in(&shell_home);
+        add_for(&bin, &profiles).unwrap();
+        let hidden = shell_home.join(".zshenv");
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&hidden).is_ok() {
+            return; // run as root
+        }
+        let err = remove_for(&bin, &profiles).unwrap_err();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(err.contains(".zshenv"), "{err}");
+        assert!(
+            env_file(&meadow_home).is_file(),
+            "env was taken while a profile that could not be read may source it"
+        );
+    }
+
+    #[test]
+    fn a_profile_that_is_not_utf8_and_names_env_keeps_it() {
+        let shell_home = home("not-utf8", &[".profile"]);
+        let meadow_home = shell_home.join(".meadow");
+        let bin = bin_dir(&meadow_home);
+        let profiles = profiles_in(&shell_home);
+        add_for(&bin, &profiles).unwrap();
+        let profile = shell_home.join(".profile");
+        let mut bytes = b"# caf\xe9\n".to_vec();
+        bytes.extend(std::fs::read(&profile).unwrap());
+        std::fs::write(&profile, &bytes).unwrap();
+        let err = remove_for(&bin, &profiles).unwrap_err();
+        assert!(err.contains("not UTF-8"), "{err}");
+        assert!(env_file(&meadow_home).is_file());
+        assert_eq!(
+            std::fs::read(&profile).unwrap(),
+            bytes,
+            "the profile was changed"
         );
     }
 
