@@ -132,6 +132,19 @@ impl HomeLock {
     }
 }
 
+/// The lock is let go of before its file is closed. On Unix the lock goes
+/// with the open file, and a child that another thread is starting shares
+/// every open file until it has started: closing alone would leave the lock
+/// held, for that moment, by the child's copy. Letting go of it frees it for
+/// every copy.
+impl Drop for HomeLock {
+    fn drop(&mut self) {
+        if let Some(file) = &self.file {
+            let _ = file.unlock();
+        }
+    }
+}
+
 /// Lock `home` against any other meadowup changing it at the same time.
 /// Refused, saying so, when another holds it.
 ///
@@ -156,24 +169,9 @@ pub fn lock(home: &Path, create: bool) -> Result<HomeLock, String> {
         .truncate(false)
         .open(&path)
         .map_err(|e| format!("could not open {}: {e}", path.display()))?;
-    // A lock held is waited on a moment before it is refused. On Unix the
-    // lock goes with the open file, and a child that another thread of the
-    // holder is starting shares every open file until it has started: for
-    // that moment a lock let go of still looks held. A meadowup about to
-    // finish is waited for too.
-    let patient_until = std::time::Instant::now() + LOCK_PATIENCE;
-    let mut tried = file.try_lock();
-    while matches!(tried, Err(std::fs::TryLockError::WouldBlock))
-        && std::time::Instant::now() < patient_until
-    {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        tried = file.try_lock();
-    }
+    let tried = file.try_lock();
     locked(file, tried, &path, home)
 }
-
-/// How long [`lock`] waits on a lock held before refusing.
-const LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The lock on `home`'s lock file `path`, `file`, as trying it went.
 fn locked(
@@ -1297,20 +1295,15 @@ mod home_tests {
     }
 
     #[test]
-    fn a_lock_still_shared_for_a_moment_is_waited_for() {
+    fn a_lock_let_go_of_is_free_while_a_copy_of_its_file_is_still_open() {
         let home = scratch_dir("meadowup-lock-shared").unwrap();
         let held = lock(&home, false).unwrap();
         // What a child another thread is starting holds until it has
-        // started: the same open file, which keeps the lock after `held`
-        // lets go of it.
+        // started: the same open file.
         let shared = held.file.as_ref().unwrap().try_clone().unwrap();
         drop(held);
-        let letting_go = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            drop(shared);
-        });
         let again = lock(&home, false);
-        letting_go.join().unwrap();
+        drop(shared);
         assert!(again.is_ok(), "{again:?}");
     }
 
@@ -1338,7 +1331,7 @@ mod home_tests {
             &home,
         )
         .unwrap();
-        let said = held.warning.unwrap();
+        let said = held.warning.clone().unwrap();
         assert!(said.contains("No locks available"), "{said}");
         let file = std::fs::File::create(home.join(LOCK)).unwrap();
         let err = locked(
