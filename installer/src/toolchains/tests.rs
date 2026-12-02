@@ -1037,6 +1037,13 @@ fn a_moving_tag_github_will_not_say_is_not_unchanged() {
         "{err}"
     );
     assert_eq!(fake.fetched.borrow().len(), fetched);
+
+    // A lookup stopped part way (`meadowup tui`) stops the install: it is
+    // not a reason to go on and download the tag regardless.
+    *fake.failing.borrow_mut() = Some(LookupError::Stopped);
+    let err = h.install(&fake, Lang::Meadow, Some("0.3.0")).unwrap_err();
+    assert_eq!(err, "stopped");
+    assert_eq!(fake.fetched.borrow().len(), fetched);
 }
 
 #[test]

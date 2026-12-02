@@ -430,8 +430,11 @@ impl App {
         }
         // Ctrl-D is not `d`, nor Alt-I `i`. Both at once is AltGr as Windows
         // tells of it, and what is typed with AltGr is a character like any
-        // other: on some keyboards, a digit or a `.`.
-        if ctrl != alt {
+        // other: on some keyboards, a digit or a `.`. But never an ASCII
+        // letter, and never Enter or Esc -- those, with both held, are a
+        // chord (Ctrl-Alt-U), not a key, and do nothing.
+        let altgr = |code: KeyCode| matches!(code, KeyCode::Char(c) if !c.is_ascii_alphabetic());
+        if (ctrl || alt) && !(ctrl && alt && altgr(key.code)) {
             return None;
         }
         match std::mem::replace(&mut self.mode, Mode::Browse) {
@@ -940,10 +943,11 @@ fn drain(app: &mut App, rx: &mpsc::Receiver<Msg>, wait: Wait) -> bool {
     }
 }
 
-/// How long a change stopped part way is given to stop: a download stops at
-/// once, but looking a release up is not something that can be stopped,
-/// and is let end by itself (see `CURL_LIMITS` in [`crate::release`]),
-/// having written nothing anywhere.
+/// How long a change stopped part way is given to stop, so that what it made
+/// is taken away ([`crate::changing`]): every `curl` it runs stops at once,
+/// but unpacking an archive and putting it in place cannot be stopped, and
+/// may still be going when this is up -- as it may when Ctrl-C ends the
+/// command line.
 const STOPPING: Duration = Duration::from_secs(3);
 
 /// `meadowup tui`: open the window on `home`, and keep it open until it is

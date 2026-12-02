@@ -109,8 +109,11 @@ fn run_with_token(
     output(child, cancel)
 }
 
+/// What a call stopped part way answers.
+const STOPPED: &str = "stopped";
+
 /// What `child` writes, once it has ended -- as `wait_with_output`, but
-/// stopping it, and answering an error, once `cancel` is set.
+/// stopping it, and answering [`STOPPED`], once `cancel` is set.
 fn output(mut child: Child, cancel: Option<&AtomicBool>) -> Result<Output, String> {
     // Read as it is written, or a child that writes more than a pipe holds
     // would wait for this as this waits for it.
@@ -141,7 +144,7 @@ fn output(mut child: Child, cancel: Option<&AtomicBool>) -> Result<Output, Strin
             Ok(None) if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("stopped".to_string());
+                return Err(STOPPED.to_string());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => return Err(format!("could not wait for curl: {e}")),
@@ -200,12 +203,15 @@ pub enum LookupError {
     /// GitHub could not be asked, or would not say: the network, or its rate
     /// limit. Whether the release is there is not known.
     Failed(String),
+    /// It was stopped part way ([`GitHub::cancellable`]).
+    Stopped,
 }
 
 impl std::fmt::Display for LookupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             LookupError::Missing(s) | LookupError::Failed(s) => f.write_str(s),
+            LookupError::Stopped => f.write_str(STOPPED),
         }
     }
 }
@@ -382,8 +388,13 @@ impl Releases for GitHub {
         curl.args(["-H", "Accept: application/vnd.github+json"]);
         let token = token();
         let cancel = self.cancel.as_deref();
-        let out =
-            run_with_token(curl, &url, token.as_deref(), cancel).map_err(LookupError::Failed)?;
+        let out = run_with_token(curl, &url, token.as_deref(), cancel).map_err(|e| {
+            if e == STOPPED {
+                LookupError::Stopped
+            } else {
+                LookupError::Failed(e)
+            }
+        })?;
         if !out.status.success() {
             let said = redact(&String::from_utf8_lossy(&out.stderr), token.as_deref());
             return Err(lookup_failure(repo, tag, &said, token.is_some()));

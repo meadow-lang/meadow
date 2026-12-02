@@ -492,6 +492,21 @@ fn what_is_typed_with_altgr_is_typed() {
         app.key(KeyEvent::new(KeyCode::Char('c'), m));
         assert!(!app.done());
     }
+    // AltGr never types an ASCII letter, nor Enter: Ctrl-Alt-U is a chord,
+    // not `u`, and starts no update; Ctrl-Alt-Q does not quit.
+    let mut app = App::new(&home, Some(TARGET));
+    for code in [
+        KeyCode::Char('u'),
+        KeyCode::Char('U'),
+        KeyCode::Char('q'),
+        KeyCode::Enter,
+    ] {
+        assert_eq!(app.key(KeyEvent::new(code, altgr)), None);
+    }
+    assert!(app.running.is_none() && !app.done());
+    press(&mut app, KeyCode::Char('i'));
+    app.key(KeyEvent::new(KeyCode::Enter, altgr));
+    assert!(app.running.is_none());
 }
 
 #[test]

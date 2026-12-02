@@ -831,6 +831,9 @@ impl<'a> Manager<'a> {
                         doubt: None,
                     }),
                     Err(LookupError::Missing(e)) => Err(e),
+                    // Stopped by the person who asked: not a reason to go on
+                    // without what GitHub would have said.
+                    Err(e @ LookupError::Stopped) => Err(e.to_string()),
                     Err(LookupError::Failed(e)) => Ok(Resolved {
                         release: Release::tagged(&tag),
                         doubt: Some(e),
