@@ -38,7 +38,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 /// A change to make, as the command line would make it.
@@ -238,6 +239,9 @@ enum Level {
     Warn,
     Error,
     Done,
+    /// What the window says of its own keys -- one change at a time, type a
+    /// version -- drawn as a warning, and not said again once it is closed.
+    Hint,
 }
 
 /// What the keys do now.
@@ -397,7 +401,9 @@ impl App {
                 if self.log.last().is_some_and(|(_, l)| *l == said) {
                     self.log.pop();
                 }
-                self.say(Level::Done, said)
+                self.say(Level::Done, said);
+                // Asked to stop just as it finished: it was not stopped.
+                self.stopped = false;
             }
             Err(e) => {
                 let what = op.map(|o| o.doing()).unwrap_or_default();
@@ -416,15 +422,16 @@ impl App {
         if key.kind != KeyEventKind::Press {
             return None;
         }
-        let held = key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        if held && matches!(key.code, KeyCode::Char('c' | 'C')) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl && !alt && matches!(key.code, KeyCode::Char('c' | 'C')) {
             self.ctrl_c();
             return None;
         }
-        // Ctrl-D is not `d`: no key held with another does anything else.
-        if held {
+        // Ctrl-D is not `d`, nor Alt-I `i`. Both at once is AltGr as Windows
+        // tells of it, and what is typed with AltGr is a character like any
+        // other: on some keyboards, a digit or a `.`.
+        if ctrl != alt {
             return None;
         }
         match std::mem::replace(&mut self.mode, Mode::Browse) {
@@ -449,7 +456,7 @@ impl App {
                 if !self.quitting {
                     let doing = op.doing();
                     self.say(
-                        Level::Warn,
+                        Level::Hint,
                         format!("closing once {doing} is done; Ctrl-C again stops it now"),
                     );
                 }
@@ -478,7 +485,7 @@ impl App {
     fn start(&mut self, op: Op) -> Option<Op> {
         if let Some(running) = &self.running {
             let doing = running.doing();
-            self.say(Level::Warn, format!("{doing} first: one change at a time"));
+            self.say(Level::Hint, format!("{doing} first: one change at a time"));
             return None;
         }
         self.say(Level::Done, format!("{}...", op.doing()));
@@ -571,7 +578,7 @@ impl App {
                 };
                 if wanted.is_empty() {
                     self.say(
-                        Level::Warn,
+                        Level::Hint,
                         "type a version, such as 0.5.0, or a release's tag",
                     );
                 } else {
@@ -722,7 +729,7 @@ impl App {
                 Level::Info => {
                     Line::from(vec![Span::raw("info: ").bold(), Span::raw(text.as_str())])
                 }
-                Level::Warn => Line::from(vec![
+                Level::Warn | Level::Hint => Line::from(vec![
                     Span::raw("warning: ").bold().yellow(),
                     Span::raw(text.as_str()),
                 ]),
@@ -848,10 +855,18 @@ enum Msg {
     Done(Result<String, String>),
 }
 
-/// Make the change `op` on a thread of its own, answering what it says as
-/// it goes.
-fn spawn(home: &Path, op: Op, modify_path: bool) -> mpsc::Receiver<Msg> {
+/// A change running on a thread of its own: what it says, and what stops
+/// its download.
+struct Working {
+    rx: mpsc::Receiver<Msg>,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Make the change `op` on a thread of its own.
+fn spawn(home: &Path, op: Op, modify_path: bool) -> Working {
     let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
     let home = home.to_path_buf();
     std::thread::spawn(move || {
         let notes = tx.clone();
@@ -865,7 +880,7 @@ fn spawn(home: &Path, op: Op, modify_path: bool) -> mpsc::Receiver<Msg> {
         let done = match crate::target_triple() {
             Err(e) if op.installs() => Err(e),
             target => {
-                let github = GitHub::new(&home);
+                let github = GitHub::cancellable(&home, stop);
                 perform(
                     &home,
                     target.unwrap_or("unknown"),
@@ -878,17 +893,37 @@ fn spawn(home: &Path, op: Op, modify_path: bool) -> mpsc::Receiver<Msg> {
         };
         let _ = tx.send(Msg::Done(done));
     });
-    rx
+    Working { rx, cancel }
+}
+
+/// How long [`drain`] waits for the change to be over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    No,
+    For(Duration),
+    Forever,
 }
 
 /// Hand `app` what the change running has said since it was last asked,
 /// answering whether it is over.
-fn drain(app: &mut App, rx: &mpsc::Receiver<Msg>, wait: bool) -> bool {
+fn drain(app: &mut App, rx: &mpsc::Receiver<Msg>, wait: Wait) -> bool {
+    let until = match wait {
+        Wait::For(d) => Some(std::time::Instant::now() + d),
+        _ => None,
+    };
     loop {
-        let got = if wait {
-            rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
-        } else {
-            rx.try_recv()
+        let got = match wait {
+            Wait::No => rx.try_recv(),
+            Wait::Forever => rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected),
+            Wait::For(_) => {
+                let left = until
+                    .unwrap()
+                    .saturating_duration_since(std::time::Instant::now());
+                rx.recv_timeout(left).map_err(|e| match e {
+                    mpsc::RecvTimeoutError::Timeout => mpsc::TryRecvError::Empty,
+                    mpsc::RecvTimeoutError::Disconnected => mpsc::TryRecvError::Disconnected,
+                })
+            }
         };
         match got {
             Ok(Msg::Note(n)) => app.note(n),
@@ -905,31 +940,53 @@ fn drain(app: &mut App, rx: &mpsc::Receiver<Msg>, wait: bool) -> bool {
     }
 }
 
+/// How long a change stopped part way is given to stop: a download stops at
+/// once, but looking a release up is not something that can be stopped,
+/// and is let end by itself (see `CURL_LIMITS` in [`crate::release`]),
+/// having written nothing anywhere.
+const STOPPING: Duration = Duration::from_secs(3);
+
 /// `meadowup tui`: open the window on `home`, and keep it open until it is
 /// closed.
 pub fn run(home: &Path, modify_path: bool) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(
-            "`meadowup tui` needs a terminal to draw in; `meadowup help` lists the commands              that do the same from a script"
+            "`meadowup tui` needs a terminal to draw in; `meadowup help` lists the commands \
+             that do the same from a script"
                 .to_string(),
         );
     }
     let mut app = App::new(home, crate::target_triple().ok());
-    let mut terminal = ratatui::try_init()
-        .map_err(|e| format!("could not take over this terminal to draw in: {e}"))?;
-    let mut working: Option<mpsc::Receiver<Msg>> = None;
+    // Failing part way, it may have left the terminal raw.
+    let mut terminal = ratatui::try_init().map_err(|e| {
+        ratatui::restore();
+        format!("could not take over this terminal to draw in: {e}")
+    })?;
+    let mut working: Option<Working> = None;
     let outcome = loop {
         // What has happened first, so that a key acts on what was drawn.
-        if let Some(rx) = &working
-            && drain(&mut app, rx, false)
+        if let Some(w) = &working
+            && drain(&mut app, &w.rx, Wait::No)
         {
             working = None;
         }
         if app.stopped() {
-            let doing = app.running.as_ref().map(Op::doing).unwrap_or_default();
-            break Err(format!(
-                "stopped part way through {doing}: run it again to finish it"
-            ));
+            let doing = app.running.as_ref().map(Op::doing);
+            if let Some(w) = &working {
+                w.cancel.store(true, Ordering::SeqCst);
+                if drain(&mut app, &w.rx, Wait::For(STOPPING)) {
+                    working = None;
+                }
+            }
+            // It may have finished all the same.
+            match doing {
+                Some(doing) if app.stopped() => {
+                    break Err(format!(
+                        "stopped part way through {doing}: run it again to finish it"
+                    ));
+                }
+                _ => break Ok(()),
+            }
         }
         if app.done() {
             break Ok(());
@@ -954,25 +1011,32 @@ pub fn run(home: &Path, modify_path: bool) -> Result<(), String> {
     ratatui::restore();
     // The window failed with a change running: it is let finish, rather
     // than ended part way by this process ending.
-    if let Some(rx) = &working
+    if let Some(w) = &working
         && !app.stopped()
     {
         if let Some(op) = &app.running {
             eprintln!("waiting for {} to finish...", op.doing());
         }
-        drain(&mut app, rx, true);
+        drain(&mut app, &w.rx, Wait::Forever);
     }
-    // What was done stays on the screen once the window is gone, and what
-    // went wrong on the way.
-    for (level, text) in &app.log {
+    for (level, text) in app.after() {
         match level {
             Level::Error => crate::ui::error(text),
             Level::Warn => crate::ui::warn(text),
-            Level::Done => eprintln!("{text}"),
-            Level::Info => {}
+            _ => eprintln!("{text}"),
         }
     }
     outcome
+}
+
+impl App {
+    /// What stays on the screen once the window is gone: what was done, and
+    /// what went wrong on the way -- not what the window said of its keys.
+    fn after(&self) -> impl Iterator<Item = &(Level, String)> {
+        self.log
+            .iter()
+            .filter(|(l, _)| matches!(l, Level::Done | Level::Error | Level::Warn))
+    }
 }
 
 #[cfg(test)]

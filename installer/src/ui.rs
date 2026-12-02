@@ -296,11 +296,17 @@ pub fn printable(text: &str) -> String {
 fn invisible(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}'
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2069}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
@@ -410,6 +416,12 @@ mod tests {
         assert_eq!(printable("a\x1b]0;title\nnext"), "a\nnext");
         assert_eq!(printable("a\x1b"), "a");
         assert_eq!(printable("plain, ünïcode"), "plain, ünïcode");
+        // Nor what is drawn as nothing: a soft hyphen, a line separator, a
+        // Hangul filler, a tag.
+        assert_eq!(
+            printable("a\u{ad}b\u{2028}c\u{3164}d\u{e0041}e\u{206a}f"),
+            "abcdef"
+        );
     }
 
     #[test]

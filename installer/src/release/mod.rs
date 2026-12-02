@@ -7,7 +7,9 @@
 use super::{Scratch, scratch_in, valid_tag};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The system's own `curl` or `tar`.
@@ -44,9 +46,7 @@ pub fn tool(name: &str) -> Result<PathBuf, String> {
 /// headers -- the token among them -- where meadowup says them; fail on an
 /// HTTP error, follow redirects, say only errors; and over HTTPS alone,
 /// redirects included, so that nothing fetched can have been changed on the
-/// way. And not for ever: a server that does not answer in thirty seconds,
-/// or a download that has not moved for a minute, is given up on -- in
-/// `meadowup tui`, where Ctrl-C is a key, nothing else would end it.
+/// way. And not for ever ([`CURL_LIMITS`]).
 fn curl_https() -> Result<Command, String> {
     let mut curl = Command::new(tool("curl")?);
     curl.args([
@@ -56,15 +56,23 @@ fn curl_https() -> Result<Command, String> {
         "=https",
         "--proto-redir",
         "=https",
-        "--connect-timeout",
-        "30",
-        "--speed-limit",
-        "1",
-        "--speed-time",
-        "60",
     ]);
+    curl.args(CURL_LIMITS);
     Ok(curl)
 }
+
+/// How long every `curl` here waits: a server that does not answer in
+/// thirty seconds, or a transfer that has not moved for a minute, is given
+/// up on. In `meadowup tui`, where Ctrl-C is a key and not a signal,
+/// nothing else would end a call that hangs.
+const CURL_LIMITS: [&str; 6] = [
+    "--connect-timeout",
+    "30",
+    "--speed-limit",
+    "1",
+    "--speed-time",
+    "60",
+];
 
 /// The token in `GITHUB_TOKEN`, if one is set.
 fn token() -> Option<String> {
@@ -78,7 +86,12 @@ fn token() -> Option<String> {
 /// and macOS (`/proc/<pid>/cmdline`, `ps`), and written to a file, it could
 /// be left on disk by a meadowup that was killed. `curl` must not have been
 /// given its URL yet, as `-H` is put after what it was given.
-fn run_with_token(mut curl: Command, url: &str, token: Option<&str>) -> Result<Output, String> {
+fn run_with_token(
+    mut curl: Command,
+    url: &str,
+    token: Option<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Output, String> {
     if token.is_some_and(|t| t.contains(['\r', '\n'])) {
         return Err("GITHUB_TOKEN holds a line break, so it is not a token".to_string());
     }
@@ -93,9 +106,52 @@ fn run_with_token(mut curl: Command, url: &str, token: Option<&str>) -> Result<O
         // it writes anything, so this cannot wait on curl.
         let _ = stdin.write_all(format!("Authorization: Bearer {token}\n").as_bytes());
     }
-    child
-        .wait_with_output()
-        .map_err(|e| format!("could not wait for curl: {e}"))
+    output(child, cancel)
+}
+
+/// What `child` writes, once it has ended -- as `wait_with_output`, but
+/// stopping it, and answering an error, once `cancel` is set.
+fn output(mut child: Child, cancel: Option<&AtomicBool>) -> Result<Output, String> {
+    // Read as it is written, or a child that writes more than a pipe holds
+    // would wait for this as this waits for it.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut all);
+            }
+            all
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("stopped".to_string());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(format!("could not wait for curl: {e}")),
+        }
+    };
+    Ok(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
 }
 
 /// Give `curl` its URL, and with `token`, have it read a header from its
@@ -114,7 +170,10 @@ fn ask_for_token(curl: &mut Command, url: &str, token: bool) {
 /// `.curlrc` asking for `verbose` would have it say, and the token anywhere,
 /// are blotted out; and since some of what it says is a server's, and it is
 /// written to a terminal, nothing in it is an escape ([`crate::ui::printable`]).
+/// The escapes go first, so that one cannot split the token, or the header's
+/// name, to get it past the blotting and be taken out after.
 fn redact(said: &str, token: Option<&str>) -> String {
+    let said = crate::ui::printable(said);
     let lines: Vec<String> = said
         .lines()
         .map(|l| {
@@ -129,7 +188,7 @@ fn redact(said: &str, token: Option<&str>) -> String {
     if let Some(t) = token.filter(|t| t.len() >= 4) {
         out = out.replace(t, "[GITHUB_TOKEN]");
     }
-    crate::ui::printable(&out)
+    out
 }
 
 /// Why a release could not be looked up.
@@ -275,6 +334,7 @@ pub trait Releases {
 /// scratch directory of a home (see [`crate::scratch_in`]).
 pub struct GitHub {
     home: PathBuf,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl GitHub {
@@ -282,6 +342,18 @@ impl GitHub {
     pub fn new(home: &Path) -> GitHub {
         GitHub {
             home: home.to_path_buf(),
+            cancel: None,
+        }
+    }
+
+    /// The same, with a download given up on -- `curl` stopped, and what it
+    /// had fetched taken away -- once `cancel` is set: for `meadowup tui`,
+    /// where Ctrl-C is a key, and so does not stop `curl` as the signal
+    /// does on the command line.
+    pub fn cancellable(home: &Path, cancel: Arc<AtomicBool>) -> GitHub {
+        GitHub {
+            home: home.to_path_buf(),
+            cancel: Some(cancel),
         }
     }
 }
@@ -309,7 +381,9 @@ impl Releases for GitHub {
         let mut curl = curl_https().map_err(LookupError::Failed)?;
         curl.args(["-H", "Accept: application/vnd.github+json"]);
         let token = token();
-        let out = run_with_token(curl, &url, token.as_deref()).map_err(LookupError::Failed)?;
+        let cancel = self.cancel.as_deref();
+        let out =
+            run_with_token(curl, &url, token.as_deref(), cancel).map_err(LookupError::Failed)?;
         if !out.status.success() {
             let said = redact(&String::from_utf8_lossy(&out.stderr), token.as_deref());
             return Err(lookup_failure(repo, tag, &said, token.is_some()));
@@ -326,7 +400,8 @@ impl Releases for GitHub {
         asset: &str,
         progress: &mut dyn FnMut(Download),
     ) -> Result<Scratch, String> {
-        fetch(repo, tag, asset, &self.home, progress).map(|(dir, _)| dir)
+        let cancel = self.cancel.as_deref();
+        fetch(repo, tag, asset, &self.home, cancel, progress).map(|(dir, _)| dir)
     }
 }
 
@@ -338,11 +413,13 @@ impl Releases for GitHub {
 /// How the download goes is told to `progress`. `curl` does the fetching and
 /// this watches the file grow -- which is all a progress bar needs, and keeps
 /// an HTTP library out of a program whose only job is installing another one.
+/// Once `cancel` is set, `curl` is stopped and the download given up on.
 pub fn fetch(
     repo: &str,
     tag: &str,
     asset: &str,
     home: &Path,
+    cancel: Option<&AtomicBool>,
     progress: &mut dyn FnMut(Download),
 ) -> Result<(Scratch, u64), String> {
     if !valid_tag(tag) {
@@ -357,7 +434,7 @@ pub fn fetch(
     let dir = scratch_in(home, "meadowup-install")?;
     let archive = dir.join(asset);
 
-    let total = content_length(&url);
+    let total = content_length(&url, cancel);
     let mut child = curl_https()?
         .arg("-o")
         .arg(&archive)
@@ -373,6 +450,12 @@ pub fn fetch(
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
+            Ok(None) if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                progress(Download::Abandoned);
+                return Err(format!("the download of {asset} was stopped"));
+            }
             Ok(None) => {
                 progress(Download::Got(grown()));
                 std::thread::sleep(Duration::from_millis(50));
@@ -427,21 +510,17 @@ pub fn open(archive: &Path, dir: &Path) -> Result<(), String> {
 ///
 /// A release asset redirects to storage elsewhere, so the length that counts is
 /// the last response's -- the first is the redirect's own, which is nothing.
-fn content_length(url: &str) -> Option<u64> {
-    let out = Command::new(tool("curl").ok()?)
-        .args([
-            "-q",
-            "-sIL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            url,
-        ])
+fn content_length(url: &str, cancel: Option<&AtomicBool>) -> Option<u64> {
+    let child = Command::new(tool("curl").ok()?)
+        .args(["-q", "-sIL", "--proto", "=https", "--proto-redir", "=https"])
+        .args(CURL_LIMITS)
+        .arg(url)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
+    let out = output(child, cancel).ok()?;
     lengths(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -925,7 +1004,7 @@ mod tests {
                 "the token is on curl's command line: {arg:?}"
             );
         }
-        let out = run_with_token(local_curl(&rc), &url, Some(token)).unwrap();
+        let out = run_with_token(local_curl(&rc), &url, Some(token), None).unwrap();
         let said = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{said}");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ok");
@@ -935,7 +1014,7 @@ mod tests {
             request.contains(&format!("Authorization: Bearer {token}\r\n")),
             "{request}"
         );
-        assert!(run_with_token(local_curl(&rc), &url, Some("a\nb")).is_err());
+        assert!(run_with_token(local_curl(&rc), &url, Some("a\nb"), None).is_err());
 
         // And the `.curlrc` is one curl reads, without `-q`: what the test
         // shows is `-q`'s doing.
@@ -946,7 +1025,7 @@ mod tests {
             .env("CURL_HOME", &*rc)
             .env("HOME", &*rc)
             .env("APPDATA", &*rc);
-        let out = run_with_token(plain, &url, Some(token)).unwrap();
+        let out = run_with_token(plain, &url, Some(token), None).unwrap();
         server.join().unwrap();
         assert!(
             String::from_utf8_lossy(&out.stderr).contains(token),
@@ -966,6 +1045,87 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains("error: 403"), "{shown}");
+    }
+
+    #[test]
+    fn an_escape_neither_splits_the_token_past_redaction_nor_reaches_the_terminal() {
+        let token = "ghp_secret0123";
+        let said = "> author\x1b[0mization: Bearer ghp_\x1b[0msecret0123\n\
+                    curl: (22) \x1b]0;title\x07error: 403 for ghp_sec\x1b[1mret0123";
+        let shown = redact(said, Some(token));
+        assert!(!shown.contains(token), "{shown}");
+        assert!(
+            !shown.contains('\x1b') && !shown.contains('\x07'),
+            "{shown:?}"
+        );
+        assert!(
+            !shown.to_ascii_lowercase().contains("authorization:"),
+            "{shown}"
+        );
+        assert!(shown.contains("error: 403 for [GITHUB_TOKEN]"), "{shown}");
+    }
+
+    /// A child that waits half a minute, writing nothing.
+    fn slow_child() -> Child {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_child_is_stopped_once_it_is_cancelled() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let set = cancel.clone();
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            set.store(true, Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        let out = output(slow_child(), Some(&cancel));
+        setter.join().unwrap();
+        assert_eq!(out.unwrap_err(), "stopped");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn what_a_child_writes_is_all_read() {
+        // More than a pipe holds, which `output` must read as it comes.
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "for /L %i in (1,1,20000) do @echo line %i"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args([
+                "-c",
+                "i=0; while [ $i -lt 20000 ]; do echo line $i; i=$((i+1)); done",
+            ]);
+            c
+        };
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = output(child, None).unwrap();
+        assert!(out.status.success());
+        assert!(out.stdout.len() > 100_000, "{}", out.stdout.len());
     }
 
     #[test]

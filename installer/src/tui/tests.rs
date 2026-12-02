@@ -450,15 +450,15 @@ fn a_change_that_was_drawn_is_what_a_key_acts_on() {
     app.running = Some(Op::Update { lang: Lang::Meadow });
     let (tx, rx) = mpsc::channel();
     tx.send(Msg::Note(Note::Info("one".to_string()))).unwrap();
-    assert!(!drain(&mut app, &rx, false));
+    assert!(!drain(&mut app, &rx, Wait::No));
     tx.send(Msg::Done(Ok("done".to_string()))).unwrap();
-    assert!(drain(&mut app, &rx, false));
+    assert!(drain(&mut app, &rx, Wait::No));
     assert!(app.running.is_none());
     // A thread that ends without saying is over too.
     app.running = Some(Op::Update { lang: Lang::Meadow });
     let (tx, rx) = mpsc::channel::<Msg>();
     drop(tx);
-    assert!(drain(&mut app, &rx, true));
+    assert!(drain(&mut app, &rx, Wait::Forever));
     assert!(
         app.log
             .last()
@@ -466,4 +466,86 @@ fn a_change_that_was_drawn_is_what_a_key_acts_on() {
             .1
             .contains("stopped before it was done")
     );
+}
+
+#[test]
+fn what_is_typed_with_altgr_is_typed() {
+    // Windows tells of AltGr as Ctrl and Alt at once, and some keyboards
+    // need it for a digit or a `.`.
+    let home = scratch_dir("meadowup-tui-altgr").unwrap();
+    let mut app = App::new(&home, Some(TARGET));
+    press(&mut app, KeyCode::Char('i'));
+    let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    for c in "0.4.0".chars() {
+        app.key(KeyEvent::new(KeyCode::Char(c), altgr));
+    }
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Some(Op::Install {
+            lang: Lang::Meadow,
+            wanted: Some("0.4.0".to_string())
+        })
+    );
+    // Nor is Alt-C, or AltGr-C, Ctrl-C.
+    for m in [KeyModifiers::ALT, altgr] {
+        let mut app = App::new(&home, Some(TARGET));
+        app.key(KeyEvent::new(KeyCode::Char('c'), m));
+        assert!(!app.done());
+    }
+}
+
+#[test]
+fn a_change_that_finishes_as_it_is_stopped_was_not_stopped() {
+    let home = scratch_dir("meadowup-tui-late-stop").unwrap();
+    let mut app = App::new(&home, Some(TARGET));
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char('u')).unwrap();
+    app.key(ctrl_c);
+    app.key(ctrl_c);
+    assert!(app.stopped());
+    app.finished(Ok("meadow updated - 0.5.0".to_string()));
+    assert!(!app.stopped() && app.done());
+    // Failing, it was stopped part way.
+    let mut app = App::new(&home, Some(TARGET));
+    press(&mut app, KeyCode::Char('u')).unwrap();
+    app.key(ctrl_c);
+    app.key(ctrl_c);
+    app.finished(Err("the download was stopped".to_string()));
+    assert!(app.stopped());
+}
+
+#[test]
+fn what_the_window_said_of_its_keys_is_not_said_after_it() {
+    let home = scratch_dir("meadowup-tui-after").unwrap();
+    let mut app = App::new(&home, Some(TARGET));
+    press(&mut app, KeyCode::Char('u')).unwrap();
+    press(&mut app, KeyCode::Char('u'));
+    press(&mut app, KeyCode::Char('q'));
+    app.note(Note::Warn("could not update PATH: denied".to_string()));
+    app.finished(Ok("meadow updated - 0.5.0".to_string()));
+    let after: Vec<&str> = app.after().map(|(_, s)| s.as_str()).collect();
+    assert_eq!(
+        after,
+        [
+            "updating meadow...",
+            "could not update PATH: denied",
+            "meadow updated - 0.5.0"
+        ]
+    );
+}
+
+#[test]
+fn a_wait_for_a_change_ends_when_its_time_is_up() {
+    let home = scratch_dir("meadowup-tui-wait").unwrap();
+    let mut app = App::new(&home, Some(TARGET));
+    app.running = Some(Op::Update { lang: Lang::Meadow });
+    let (_tx, rx) = mpsc::channel::<Msg>();
+    let started = std::time::Instant::now();
+    assert!(!drain(&mut app, &rx, Wait::For(Duration::from_millis(200))));
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(200) && took < Duration::from_secs(5),
+        "{took:?}"
+    );
+    assert!(app.running.is_some());
 }
