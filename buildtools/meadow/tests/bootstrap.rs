@@ -5890,7 +5890,8 @@ pattern Zero = 0
         let short = run(&["--stdin".as_ref(), "100".as_ref(), "x.mw".as_ref()], Some(b"fun f = 1"));
         assert_eq!(short.status.code(), Some(1));
         assert!(short.stdout.is_empty());
-        for n in ["-1", "-100"] {
+        // A count too big for an `Int` is refused, not read wrapped round.
+        for n in ["-1", "-100", "18446744073709551616", "18446744073709551626", "010"] {
             let negative = run(&["--stdin".as_ref(), n.as_ref(), "x.mw".as_ref()], Some(b""));
             assert_eq!(negative.status.code(), Some(2), "--stdin {n}");
             assert!(negative.stdout.is_empty());
@@ -6085,9 +6086,11 @@ pattern Zero = 0
         let (done, stop) = std::sync::mpsc::channel::<()>();
         let watched = child.clone();
         let watchdog = std::thread::spawn(move || {
-            if stop.recv_timeout(std::time::Duration::from_secs(600)).is_err() {
+            let late = stop.recv_timeout(std::time::Duration::from_secs(600)).is_err();
+            if late {
                 let _ = watched.lock().unwrap().kill();
             }
+            late
         });
         let mut send = |msg: Value| {
             let body = msg.to_string();
@@ -6116,9 +6119,23 @@ pattern Zero = 0
         send(serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"}));
         send(serde_json::json!({"jsonrpc": "2.0", "method": "exit"}));
         drop(to);
+        // The watchdog stays armed until the server has gone: one that heeds
+        // neither `exit` nor the end of its input is killed, not waited for.
+        // Its status is asked without holding the lock, so that the watchdog
+        // can take it to kill.
+        let exited = loop {
+            if let Ok(Some(status)) = child.lock().unwrap().try_wait() {
+                break Some(status);
+            }
+            if watchdog.is_finished() {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
         let _ = done.send(());
-        let _ = watchdog.join();
+        let killed = watchdog.join().unwrap_or(true);
         let _ = child.lock().unwrap().wait();
+        assert!(exited.is_some() && !killed, "the server did not exit and was killed");
         let deep_answer = answers.get(&2).expect("the deep document is answered");
         assert_eq!(deep_answer["error"]["code"], -32803, "{deep_answer}");
         assert!(

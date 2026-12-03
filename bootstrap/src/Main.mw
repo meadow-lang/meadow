@@ -1600,8 +1600,11 @@ fun parseFile (path : String) : Bool ! { Fs, Console | e } =
 -- command line, status 2.
 fun syntaxFile (path : String) (bytes : Maybe Int) =
   match bytes with
-  | Just n if n < 0 ->
-      (let u = writeError "meadowboot: `--stdin` takes a count of bytes, not ${S.fromInt n}\n" in
+  | Just n if n < 0 or not (countAsWritten n) ->
+      (let u =
+         writeError
+           "meadowboot: `--stdin` takes a count of bytes, and `${countWritten ()}` is not one\n"
+       in
        exit 2)
   | _ ->
       let source =
@@ -1613,56 +1616,117 @@ fun syntaxFile (path : String) (bytes : Maybe Int) =
        | Err why -> (let u = writeError "meadowboot: cannot read ${path}: ${why}\n" in exit 1)
        | Ok text -> writeOutput (syntaxText path text ++ "\n"))
 
+-- What `--stdin` was given, as it was written: after it, or after its `=`.
+fun countWritten () =
+  let args = Proc.argv () in
+  match V.find (\i -> V.get args i == Just "--stdin") (V.range 0 (V.len args)) with
+  | Just i -> M.unwrapOr "" (V.get args (i + 1))
+  | None ->
+      (match V.find (\a -> S.startsWith "--stdin=" a) args with
+       | Just a -> S.drop a 8
+       | None -> "")
+
+-- Whether the count read is the number written: the command line reads a
+-- number too big for an `Int` as another, wrapped round.
+fun countAsWritten (n : Int) = S.fromInt n == countWritten ()
+
 -- --- standard input, as bytes ---------------------------------------------------
 --
 -- `Console.readExact` makes text of what it reads whatever it is, a byte
 -- that is not UTF-8 becoming U+FFFD -- which shifts every span after it, and
 -- which no check of the text afterwards can tell from a U+FFFD that was
--- there. So `--stdin` reads bytes, through the system's own call --
--- `ReadFile` on Windows, `read` elsewhere, by `Std.Ffi` -- and makes text
--- of them only once they are seen to be UTF-8, as a file's are.
+-- there. So `--stdin` reads bytes, through the system's own call by
+-- `Std.Ffi`, a chunk at a time, and makes text of them only once they are
+-- seen to be UTF-8, as a file's are.
+--
+-- Which call is decided by the system this program was built for, never by
+-- looking for a library: a library opened by a bare name is searched for,
+-- and one planted where the search looks would run. Windows's is
+-- `ReadFile`, in `kernel32.dll`, a known DLL the loader never searches for.
+-- Elsewhere it is C's `read`, in a C library opened where it cannot be
+-- planted: macOS's by its absolute path; glibc's by its soname,
+-- `libc.so.6`, which `dlopen` answers with the copy every process has
+-- loaded already, before it searches anywhere (`_dl_map_object` matches
+-- the name against each loaded object's soname first); Android's the same,
+-- `libc.so`.
 
 -- `n` bytes of standard input, as text.
 fun stdinText (n : Int) =
-  Ffi.withBuffer
-    (if n > 0 then n else 1)
-    (\buf ->
-      match stdinReader () with
-      | Err why -> Err why
-      | Ok readSome ->
-          (match readInto readSome buf 0 n with
-           | Err why -> Err why
-           | Ok got ->
-               if got < n then
-                 Err "standard input ended after ${S.fromInt got} of ${S.fromInt n} bytes"
-               else
-                 (match Ffi.readUnsigned buf 1 n with
-                  | Err why -> Err why
-                  | Ok bytes ->
-                      if isUtf8 bytes 0 n then Ok (Ffi.readText buf n)
-                      else Err "standard input is not UTF-8")))
+  match stdinReader () with
+  | Err why -> Err why
+  | Ok readSome ->
+      Ffi.withBuffer
+        chunk
+        (\buf ->
+          match readChunks readSome buf n [] 0 with
+          | Err why -> Err why
+          | Ok (pieces, got) ->
+              if got < n then
+                Err "standard input ended after ${S.fromInt got} of ${S.fromInt n} bytes"
+              else
+                (let bytes = V.concat pieces in
+                 if isUtf8 bytes 0 n then Ok (S.fromBytes (V.toArray (V.map toUInt8 bytes)))
+                 else Err "standard input is not UTF-8"))
 
--- Read into `buf` from `at` until `n` bytes are there or the input ends;
--- how many there are.
-fun readInto readSome buf (at : Int) (n : Int) =
-  if at >= n then Ok at
+-- How much is read at once: never more than this is asked of the system,
+-- nor held in C's memory.
+def chunk : Int = 65536
+
+-- Chunks of standard input into `pieces`, until `n` bytes are read or it
+-- ends; the pieces, and how many bytes they hold.
+fun readChunks readSome buf (n : Int) (pieces : [[Int]]) (got : Int) =
+  if got >= n then Ok (pieces, got)
   else
-    match readSome (Ffi.offset buf at) (n - at) with
+    let want = (if n - got < chunk then n - got else chunk) in
+    match readSome buf want with
     | Err why -> Err why
-    | Ok got -> if got <= 0 then Ok at else readInto readSome buf (at + got) n
+    | Ok k ->
+        if k <= 0 then Ok (pieces, got)
+        else
+          (match Ffi.readUnsigned buf 1 k with
+           | Err why -> Err why
+           | Ok bs -> readChunks readSome buf n (V.pushBack pieces bs) (got + k))
 
 -- A function that reads at most `want` bytes of standard input to `p` and
 -- says how many it read, 0 at its end.
 fun stdinReader () =
-  match Ffi.open "kernel32.dll" with
-  | Ok kernel -> windowsReader kernel
-  | Err _ ->
-      (match Ffi.own () with
-       | Err why -> Err why
-       | Ok libc ->
-           (match Ffi.function libc "read" with
-            | Err why -> Err why
-            | Ok rd -> Ok (\p want -> Ffi.callInt rd [Arg.Int 0, Arg.Ptr p, Arg.Int want])))
+  if hostOs == "windows" then
+    (match Ffi.open "kernel32.dll" with
+     | Err why -> Err why
+     | Ok kernel -> windowsReader kernel)
+  else
+    let libcAt =
+      (if hostOs == "macos" then "/usr/lib/libSystem.B.dylib"
+       else if hostOs == "android" then "libc.so"
+       else "libc.so.6")
+    in
+    let errnoAt =
+      (if hostOs == "macos" then "__error"
+       else if hostOs == "android" then "__errno"
+       else "__errno_location")
+    in
+    match Ffi.open libcAt with
+    | Err why -> Err why
+    | Ok libc ->
+        (match (Ffi.function libc "read", Ffi.function libc errnoAt) with
+         | (Ok rd, Ok errno) -> Ok (\p want -> readRetrying rd errno p want)
+         | (Err why, _) -> Err why
+         | (_, Err why) -> Err why)
+
+-- C's `read` of standard input, again where a signal stopped it before it
+-- read anything (`EINTR`, 4 on every Unix this runs on), as C programs do.
+fun readRetrying rd errno p (want : Int) =
+  match Ffi.callInt rd [Arg.Int 0, Arg.Ptr p, Arg.Int want] with
+  | Err why -> Err why
+  | Ok k ->
+      if k >= 0 then Ok k
+      else
+        (match M.andThen (\at -> Res.toMaybe (Ffi.readInts at 4 1)) (Res.toMaybe (Ffi.callPtr errno [])) with
+         | Just xs ->
+             (let e = V.getOr 0 xs 0 in
+              if e == 4 then readRetrying rd errno p want
+              else Err "reading standard input failed: error ${S.fromInt e}")
+         | None -> Err "reading standard input failed")
 
 -- `ReadFile` on the standard input's handle: what it read is written to a
 -- `DWORD`, and a pipe at its end fails with none read, which is 0 too.

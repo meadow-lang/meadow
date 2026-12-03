@@ -110,30 +110,35 @@ use Std.Sort (stableSortBy)
 -- of the tree at a time, so that however deep the tree is costs no stack.
 @pub fun syntaxText (file : String) (text : String) : String =
   match treeAndProblems text with
+  | (g, parsedWrong) -> treeText file text g parsedWrong
+
+-- The same, unless the tree is deeper than `most` levels: then how deep it
+-- is. One parse for both, as the language server asks it.
+@pub fun syntaxTextWithin (most : Int) (file : String) (text : String) : Result Int String =
+  match treeAndProblems text with
   | (g, parsedWrong) ->
-      let lexWrong = V.map (\(p : Problem) -> (p.from, p.to, p.message)) (lex text).problems in
-      let wrong = V.append lexWrong (V.map (\e -> (fst e, fst e, snd e)) parsedWrong) in
-      let head =
-        S.concatAll [
-          "{\"format\":",
-          J.quote syntaxFormat,
-          ",\"file\":",
-          J.quote file,
-          ",\"bytes\":",
-          S.fromInt (stringByteLength text),
-          ",\"errors\":[",
-          S.join "," (V.map errorText (stableSortBy byStart wrong)),
-          "],\"tree\":"
-        ]
-      in S.concatAll (V.pushBack (written text g (declIds g) 0 (G.slots g) [head] [] True) "}")
+      let depth = deepest g 0 (G.slots g) [] 0 in
+      if depth > most then Err depth else Ok (treeText file text g parsedWrong)
 
--- How many levels deep `text`'s tree is: the root is one.
-@pub fun syntaxDepth (text : String) : Int =
-  match parseSurface text with
-  | (g, _) -> deepest g 0 (G.slots g) [] 0
+fun treeText (file : String) (text : String) (g : Tree) (parsedWrong : [(Int, String)]) : String =
+  let lexWrong = V.map (\(p : Problem) -> (p.from, p.to, p.message)) (lex text).problems in
+  let wrong = V.append lexWrong (V.map (\e -> (fst e, fst e, snd e)) parsedWrong) in
+  let head =
+    S.concatAll [
+      "{\"format\":",
+      J.quote syntaxFormat,
+      ",\"file\":",
+      J.quote file,
+      ",\"bytes\":",
+      S.fromInt (stringByteLength text),
+      ",\"errors\":[",
+      S.join "," (V.map errorText (stableSortBy byStart wrong)),
+      "],\"tree\":"
+    ]
+  in S.concatAll (V.pushBack (written text g (declIds g) 0 (G.slots g) [head] [] True) "}")
 
--- Each slot's depth is its parent's and one, and a parent comes before its
--- children.
+-- How many levels deep the tree is, the root one: each slot's depth is its
+-- parent's and one, and a parent comes before its children.
 fun deepest (g : Tree) (i : Int) (n : Int) (depths : [Int]) (most : Int) : Int =
   if i >= n then most
   else
