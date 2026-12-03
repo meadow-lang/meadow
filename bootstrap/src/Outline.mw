@@ -17,16 +17,22 @@
 --     ]}
 --   }
 --
+-- * The source is UTF-8. A file or input that is not is refused, and
+--   nothing is written: no byte is ever replaced.
 -- * A node is a rule of the grammar (`Syntax`): its `kind`, `span` and
 --   `children`. A leaf is a token: its `kind`, `span` and `text`. A node's
 --   span runs from its first byte to its last, trivia inside it included.
+--   Tell the two apart by `children` and `text`, never by the kind: `Type`
+--   and `InterpMid` are each the name of a rule and of a token.
 -- * **The kinds are the format.** A node's kind is its rule's name and a
 --   token's is the lexer's name for it (`LowerIdent`, `Fun`, `LineLower`), as
 --   `syntax!` displays them; besides those there are `ErrorNode`, the trivia
---   kinds `whitespace` and `comment`, and `Unknown` for anything else the
---   lexer let through between tokens. Whoever reads the output matches on
---   them, so renaming a rule or a token in `Syntax` changes the output and
---   is a new version of the format: `syntaxFormat` below goes up with it.
+--   kinds `whitespace` and `comment`, and `Unknown`, a trivia leaf for
+--   anything else between two tokens -- which the lexer never lets through
+--   today, but a reader should take as trivia. (Lingua's `Eof` is no kind of
+--   the output.) Whoever reads the output matches on them, so renaming a
+--   rule or a token in `Syntax` changes the output and is a new version of
+--   the format: `syntaxFormat` below goes up with it.
 --   `syntax_kinds_are_pinned` in `buildtools/meadow/tests/bootstrap.rs` fails
 --   until both are done.
 -- * Trivia is what the lexer skips: whitespace, and `--` comments to the end
@@ -36,6 +42,11 @@
 --   its parent's.
 -- * Spans are UTF-8 byte offsets, half open, and every byte of the file is
 --   in exactly one leaf: the leaves' texts, in order, are the file.
+-- * The tree is as deep as the source nests -- a dozen levels for each
+--   nested expression, so a few hundred in ordinary code -- and the JSON
+--   twice that. `meadowboot syntax` writes any depth. The language server
+--   refuses a document deeper than `deepestServed` levels, with an error,
+--   since what it answers is a value it writes by recursion.
 -- * `errors` are what the lexer and the parser found, and what the parse
 --   test's `checkedTree` refuses besides, in the order of where they are. A
 --   parse error is said at one byte, so its span is empty; where the parser
@@ -46,14 +57,23 @@
 --   `<namespace>:<name>`. `value:` for `fun` and `def` (a pattern's `def`
 --   lists the names it binds, `value:a,b`), `type:` for `data`, `record` and
 --   `type`, `effect:`, `trait:`, `pattern:`, `macro:`, and
---   `impl:<Trait> <types>`. A declaration with no name is its keyword and
---   its text: `use:Std.Maybe`, `mod:Lex`, `infixl:+,-` (its operators),
---   `call:<macro path>`. Text in an id is the tokens, one space where the
---   source had any between two and none where it had none, nor after `(`
---   or `[` or before `)`, `]` or `,`. A key met again is numbered from the
---   second, `value:f#2`. A `fun` or `def` also has a `role`: `signature`
---   when it has a type and no body, `definition` otherwise; a signature and
---   the definition after it share an id.
+--   `impl:<Trait> <types>`, its `where` bounds left out. A declaration with
+--   no name is its keyword and its text: `use:Std.Maybe`, `mod:Lex`,
+--   `infixl:+,-` (its operators), `call:<macro path>`.
+-- * Text in an id is its tokens, spaced one way whatever the source's
+--   spacing, so that formatting a file keeps its ids: no space around `.`,
+--   none after `(`, `[` or `#`, none before `)`, `]`, `,` or `.*`, none
+--   before the `!` of a macro a `use` names, and one between any other two
+--   tokens -- `use Std.Maybe(a,b)` and `use Std.Maybe (a, b)` are both
+--   `use:Std.Maybe (a, b)`. Meadow's grammar reads tokens, not the space
+--   between them (layout decides only whether a line's macro call begins a
+--   declaration, which no id spells), so no two texts that mean different
+--   things share an id this way.
+-- * A key met again is numbered from the second in source order,
+--   `value:f#2`: adding a declaration of the same key above one renumbers
+--   it. A `fun` or `def` also has a `role`: `signature` when it has a type
+--   and no body, `definition` otherwise; a signature and the definition
+--   after it share an id, the numbering counting each role on its own.
 -- * Members are given ids under their declaration's, `<id>/<name>`: a
 --   `data` type's constructors (`type:Shape/Circle`), an effect's operations
 --   (`effect:State/get`), and a trait's or an impl's members
@@ -70,7 +90,6 @@ use MeadowBoot.Parse (treeAndProblems)
 use Lingua.Green as G
 use Lingua.Green (Green)
 use Std.Json as J
-use Std.Json (Json)
 use Std.Collections.Vector as V
 use Std.Collections.HashMap as H
 use Std.Collections.HashMap (HashMap)
@@ -83,29 +102,56 @@ use Std.Sort (stableSortBy)
 -- the shape of the output, is a new version.
 @pub def syntaxFormat : String = "meadow-syntax/1"
 
--- `text`, the file named `file`, as `meadow-syntax/1`.
-@pub fun syntaxJson (file : String) (text : String) : Json =
+-- How deep a tree the language server answers: some eight times the
+-- deepest source in the repository.
+@pub def deepestServed : Int = 5000
+
+-- `text`, the file named `file`, as `meadow-syntax/1`: JSON, written a slot
+-- of the tree at a time, so that however deep the tree is costs no stack.
+@pub fun syntaxText (file : String) (text : String) : String =
   match treeAndProblems text with
   | (g, parsedWrong) ->
       let lexWrong = V.map (\(p : Problem) -> (p.from, p.to, p.message)) (lex text).problems in
       let wrong = V.append lexWrong (V.map (\e -> (fst e, fst e, snd e)) parsedWrong) in
-      J.jObject [
-        ("format", J.jString syntaxFormat),
-        ("file", J.jString file),
-        ("bytes", J.jInt (stringByteLength text)),
-        ("errors", J.jArray (V.map errorJson (stableSortBy byStart wrong))),
-        ("tree", nodeJson text g (declIds g) 0)
-      ]
+      let head =
+        S.concatAll [
+          "{\"format\":",
+          J.quote syntaxFormat,
+          ",\"file\":",
+          J.quote file,
+          ",\"bytes\":",
+          S.fromInt (stringByteLength text),
+          ",\"errors\":[",
+          S.join "," (V.map errorText (stableSortBy byStart wrong)),
+          "],\"tree\":"
+        ]
+      in S.concatAll (V.pushBack (written text g (declIds g) 0 (G.slots g) [head] [] True) "}")
+
+-- How many levels deep `text`'s tree is: the root is one.
+@pub fun syntaxDepth (text : String) : Int =
+  match parseSurface text with
+  | (g, _) -> deepest g 0 (G.slots g) [] 0
+
+-- Each slot's depth is its parent's and one, and a parent comes before its
+-- children.
+fun deepest (g : Tree) (i : Int) (n : Int) (depths : [Int]) (most : Int) : Int =
+  if i >= n then most
+  else
+    let p = G.parentAt g i in
+    let d = (if p < 0 then 1 else V.getOr 0 depths p + 1) in
+    deepest g (i + 1) n (V.pushBack depths d) (if d > most then d else most)
 
 fun byStart (a : (Int, Int, String)) (b : (Int, Int, String)) =
   match (a, b) with
   | ((x, _, _), (y, _, _)) -> compare x y
 
-fun errorJson (e : (Int, Int, String)) : Json =
+fun errorText (e : (Int, Int, String)) : String =
   match e with
-  | (from, to, message) -> J.jObject [("span", spanJson from to), ("message", J.jString message)]
+  | (from, to, message) ->
+      S.concatAll ["{\"span\":", spanText from to, ",\"message\":", J.quote message, "}"]
 
-fun spanJson (from : Int) (to : Int) : Json = J.jArray [J.jInt from, J.jInt to]
+fun spanText (from : Int) (to : Int) : String =
+  S.concatAll ["[", S.fromInt from, ",", S.fromInt to, "]"]
 
 -- --- the tree ----------------------------------------------------------------
 
@@ -113,47 +159,78 @@ type Tree = Green Surface
 
 type Ids = HashMap Int (String, String)
 
-fun nodeJson (text : String) (g : Tree) (ids : Ids) (i : Int) : Json =
+-- The tree from slot `i` on, onto `out`: each node opened where its slot
+-- is and closed where the slots of its subtree end -- `open` holds where
+-- each node open ends, innermost last -- and each token a leaf, or the
+-- leaves its trivia is made of. `first` says nothing has been written in
+-- the node open yet.
+fun written
+    (text : String)
+    (g : Tree)
+    (ids : Ids)
+    (i : Int)
+    (n : Int)
+    (out : [String])
+    (open : [Int])
+    (first : Bool)
+    : [String] =
+  match V.last open with
+  | Just stop if stop <= i -> written text g ids i n (V.pushBack out "]}") (V.popBack open) False
+  | _ ->
+      if i >= n then out
+      else
+        let item = (if G.isTokenAt g i then leafText text g i else nodeHead g ids i) in
+        let more = V.pushBack (if first then out else V.pushBack out ",") item in
+        if G.isTokenAt g i then written text g ids (i + 1) n more open False
+        else written text g ids (i + 1) n more (V.pushBack open (G.after g i)) True
+
+-- A node up to its first child.
+fun nodeHead (g : Tree) (ids : Ids) (i : Int) : String =
   let named =
     match H.lookup i ids with
     | Just (id, role) ->
-        V.append [("id", J.jString id)] (if S.isEmpty role then [] else [("role", J.jString role)])
-    | None -> []
-  in
-  let kids = V.concatMap (\c -> itemsAt text g ids c) (G.childSlots g i) in
-  J.jObject
-    (V.concat [
-       [("kind", J.jString (display (G.kindAt g i))), ("span", spanJson (G.startAt g i) (G.endAt g i))],
+        S.concat
+          (S.concat ",\"id\":" (J.quote id))
+          (if S.isEmpty role then "" else S.concat ",\"role\":" (J.quote role))
+    | None -> ""
+  in S.concatAll [
+       "{\"kind\":",
+       J.quote (display (G.kindAt g i)),
+       ",\"span\":",
+       spanText (G.startAt g i) (G.endAt g i),
        named,
-       [("children", J.jArray kids)]
-     ])
+       ",\"children\":["
+     ]
 
--- Child `c` as the output has it: a node, a token, or the trivia `syntax!`
--- keeps as one token between two others, split into what it is made of.
-fun itemsAt (text : String) (g : Tree) (ids : Ids) (c : Int) : [Json] =
-  if not (G.isTokenAt g c) then [nodeJson text g ids c]
-  else if G.kindAt g c == Unknown then triviaFrom text (G.startAt g c) (G.endAt g c) []
-  else [leafJson (display (G.kindAt g c)) False text (G.startAt g c) (G.endAt g c)]
+-- Token `i` as the output has it: a leaf, or the trivia `syntax!` keeps as
+-- one token between two others, split into what it is made of.
+fun leafText (text : String) (g : Tree) (i : Int) : String =
+  if G.kindAt g i == Unknown then S.join "," (triviaFrom text (G.startAt g i) (G.endAt g i) [])
+  else leafOf (display (G.kindAt g i)) False text (G.startAt g i) (G.endAt g i)
 
-fun leafJson (kind : String) (trivia : Bool) (text : String) (from : Int) (to : Int) : Json =
-  J.jObject
-    (V.concat [
-       [("kind", J.jString kind)],
-       (if trivia then [("trivia", J.jBool True)] else []),
-       [("span", spanJson from to), ("text", J.jString (stringSlice text from to))]
-     ])
+fun leafOf (kind : String) (trivia : Bool) (text : String) (from : Int) (to : Int) : String =
+  S.concatAll [
+    "{\"kind\":",
+    J.quote kind,
+    (if trivia then ",\"trivia\":true" else ""),
+    ",\"span\":",
+    spanText from to,
+    ",\"text\":",
+    J.quote (stringSlice text from to),
+    "}"
+  ]
 
 -- --- trivia ------------------------------------------------------------------
 --
 -- What the lexer skips (`Lex.Code`): `[ \t\n\r]+`, and `--` to the end of the
 -- line.
 
-fun triviaFrom (text : String) (at : Int) (to : Int) (acc : [Json]) : [Json] =
+fun triviaFrom (text : String) (at : Int) (to : Int) (acc : [String]) : [String] =
   if at >= to then acc
   else
     let kind = triviaKind text at to in
     let stop = triviaEnd text kind (at + 1) to in
-    triviaFrom text stop to (V.pushBack acc (leafJson kind True text at stop))
+    triviaFrom text stop to (V.pushBack acc (leafOf kind True text at stop))
 
 fun byteOf (text : String) (i : Int) : Int = toInt (stringByteAt text i)
 
@@ -281,7 +358,9 @@ fun fixityKey (g : Tree) (it : Int) : String =
 -- The names a `def`'s pattern binds, in order; its text, where it binds
 -- none. Parentheses in a pattern are read as expressions (`Syntax`), so a
 -- name there is a `VarE`; a view's function binds nothing, its pattern does,
--- and a record field's name binds only where it has no pattern.
+-- and a record field's name binds only where it has no pattern. A view's
+-- pattern and a field's are the last of their node, so the walk goes on
+-- from there: it is one loop along the slots, however deep the pattern.
 fun patKey (g : Tree) (p : Int) : String =
   let names = namesFrom g (p + 1) (G.after g p) [] in
   if V.isEmpty names then spelled g (realTokens g p) else S.join "," names
@@ -300,19 +379,12 @@ fun namesFrom (g : Tree) (j : Int) (stop : Int) (acc : [String]) : [String] =
         stop
         (M.unwrapOr acc (M.map (\t -> adding acc (G.textAt g t)) (tokenOf g TokenLowerIdent j)))
     else if k == NodeElem and M.isSome (kidOf g NodeViewTail j) then
-      onlyIn g (kidOf g NodeViewTail j) j stop acc
+      namesFrom g (M.unwrapOr j (kidOf g NodeViewTail j)) stop acc
     else if k == NodeBraceItem and M.isSome (kidOf g NodeFieldValue j) then
-      onlyIn g (kidOf g NodeFieldValue j) j stop acc
+      namesFrom g (M.unwrapOr j (kidOf g NodeFieldValue j)) stop acc
     else if k == NodeMacCall or k == NodeQualAtom or k == NodeQualHead or k == NodeFieldTail then
       namesFrom g (G.after g j) stop acc
     else namesFrom g (j + 1) stop acc
-
--- The names in `part` of `j` alone, and then those after `j`: a view's
--- pattern and not its function, a field's pattern and not its name.
-fun onlyIn (g : Tree) (part : Maybe Int) (j : Int) (stop : Int) (acc : [String]) : [String] =
-  match part with
-  | Just v -> namesFrom g (G.after g j) stop (namesFrom g (v + 1) (G.after g v) acc)
-  | None -> namesFrom g (G.after g j) stop acc
 
 fun adding (acc : [String]) (n : String) : [String] = if V.elem n acc then acc else V.pushBack acc n
 
@@ -377,22 +449,28 @@ fun realKids (g : Tree) (i : Int) : [Int] = V.filter (\c -> G.kindAt g c != Unkn
 fun realTokens (g : Tree) (i : Int) : [Int] =
   V.filter (\j -> G.isTokenAt g j and G.kindAt g j != Unknown) (V.range i (G.after g i))
 
--- Tokens as an id spells them: one space where the source had any between
--- two, none where it had none, nor after an opening bracket or before a
--- closing one or a comma.
+-- Tokens as an id spells them, whatever the source's spacing: no space
+-- around `.`, none after `(`, `[` or `#`, none before `)`, `]`, `,` or `.*`,
+-- none before the `!` of a macro a `use` names, and one between any other
+-- two.
 fun spelled (g : Tree) (toks : [Int]) : String =
   S.concatAll (V.map (\n -> spacedAt g toks n) (V.range 0 (V.len toks)))
 
 fun spacedAt (g : Tree) (toks : [Int]) (n : Int) : String =
   let t = V.getOr 0 toks n in
-  let gap =
-    (if n == 0 then ""
-     else
-       (let a = V.getOr 0 toks (n - 1) in
-        if G.endAt g a == G.startAt g t then ""
-        else if G.kindAt g a == TokenLParen or G.kindAt g a == TokenLBrack then ""
-        else if
-          G.kindAt g t == TokenRParen or G.kindAt g t == TokenRBrack or G.kindAt g t == TokenComma
-        then ""
-        else " "))
-  in gap ++ G.textAt g t
+  let gap = (if n == 0 then "" else if touches g (V.getOr 0 toks (n - 1)) t then "" else " ") in
+  gap ++ G.textAt g t
+
+fun touches (g : Tree) (a : Int) (t : Int) : Bool =
+  let ka = G.kindAt g a in
+  let kt = G.kindAt g t in
+  ka == TokenPeriod
+    or ka == TokenLParen
+    or ka == TokenLBrack
+    or ka == TokenHash
+    or kt == TokenPeriod
+    or kt == TokenRParen
+    or kt == TokenRBrack
+    or kt == TokenComma
+    or kt == TokenDotStar
+    or ((kt == TokenBang or kt == TokenDeclBang) and G.kindAt g (G.parentAt g t) == NodeUseItem)

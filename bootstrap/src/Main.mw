@@ -60,7 +60,7 @@ use MeadowBoot.Tests as Tests
 use MeadowBoot.Testing (Asked, runTests)
 use MeadowBoot.Precompile (precompileStd)
 use MeadowBoot.Parse (parsed, checked)
-use MeadowBoot.Outline (syntaxJson)
+use MeadowBoot.Outline (syntaxText)
 use MeadowBoot.Fixity (chainsOf)
 use MeadowBoot.Unit (
   packageOf, absolute, packageName, rustMeadow, rustFallback, profileManifest, profileIn, fetches
@@ -84,7 +84,7 @@ use Std.Maybe as M
 use Std.Maybe.Maybe.*
 use Std.Collections.Vector as V
 use Std.Fs (Fs, readToString, writeString, createDirAll, copy, exists)
-use Std.Console (writeOutput, writeError, readExact)
+use Std.Console (writeOutput, writeError)
 use Std.Exn (catch)
 use Lingua.Query (QueryError)
 use Std.Process (exit, getEnv)
@@ -439,7 +439,7 @@ cli! {
         stdin
           : Option
             Int
-            "Read the source from standard input, exactly BYTES bytes of it: an editor's buffer, saved or not"
+            "Read the source from standard input, exactly BYTES bytes of UTF-8: an editor's buffer, saved or not"
             value
             "BYTES"
       }
@@ -1595,19 +1595,136 @@ fun parseFile (path : String) : Bool ! { Fs, Console | e } =
 
 -- `path`'s syntax tree as JSON (`Outline`), on one line: of the file, or
 -- of `bytes` bytes of standard input named `path`. Whatever is wrong in the
--- source is in what is written; only a source that cannot be read fails.
+-- source is in what is written; a source that cannot be read, or is not
+-- UTF-8, fails with status 1, and a negative count is a mistake on the
+-- command line, status 2.
 fun syntaxFile (path : String) (bytes : Maybe Int) =
-  let source =
-    match bytes with
-    | Just n ->
-        (match readExact n with
-         | Just text -> Ok text
-         | None -> Err "standard input ended before ${S.fromInt n} bytes")
-    | None -> readToString path
-  in
-  match source with
-  | Err why -> (let u = writeError "meadowboot: cannot read ${path}: ${why}\n" in exit 1)
-  | Ok text -> writeOutput (J.render (syntaxJson path text) ++ "\n")
+  match bytes with
+  | Just n if n < 0 ->
+      (let u = writeError "meadowboot: `--stdin` takes a count of bytes, not ${S.fromInt n}\n" in
+       exit 2)
+  | _ ->
+      let source =
+        match bytes with
+        | Just n -> stdinText n
+        | None -> readToString path
+      in
+      (match source with
+       | Err why -> (let u = writeError "meadowboot: cannot read ${path}: ${why}\n" in exit 1)
+       | Ok text -> writeOutput (syntaxText path text ++ "\n"))
+
+-- --- standard input, as bytes ---------------------------------------------------
+--
+-- `Console.readExact` makes text of what it reads whatever it is, a byte
+-- that is not UTF-8 becoming U+FFFD -- which shifts every span after it, and
+-- which no check of the text afterwards can tell from a U+FFFD that was
+-- there. So `--stdin` reads bytes, through the system's own call --
+-- `ReadFile` on Windows, `read` elsewhere, by `Std.Ffi` -- and makes text
+-- of them only once they are seen to be UTF-8, as a file's are.
+
+-- `n` bytes of standard input, as text.
+fun stdinText (n : Int) =
+  Ffi.withBuffer
+    (if n > 0 then n else 1)
+    (\buf ->
+      match stdinReader () with
+      | Err why -> Err why
+      | Ok readSome ->
+          (match readInto readSome buf 0 n with
+           | Err why -> Err why
+           | Ok got ->
+               if got < n then
+                 Err "standard input ended after ${S.fromInt got} of ${S.fromInt n} bytes"
+               else
+                 (match Ffi.readUnsigned buf 1 n with
+                  | Err why -> Err why
+                  | Ok bytes ->
+                      if isUtf8 bytes 0 n then Ok (Ffi.readText buf n)
+                      else Err "standard input is not UTF-8")))
+
+-- Read into `buf` from `at` until `n` bytes are there or the input ends;
+-- how many there are.
+fun readInto readSome buf (at : Int) (n : Int) =
+  if at >= n then Ok at
+  else
+    match readSome (Ffi.offset buf at) (n - at) with
+    | Err why -> Err why
+    | Ok got -> if got <= 0 then Ok at else readInto readSome buf (at + got) n
+
+-- A function that reads at most `want` bytes of standard input to `p` and
+-- says how many it read, 0 at its end.
+fun stdinReader () =
+  match Ffi.open "kernel32.dll" with
+  | Ok kernel -> windowsReader kernel
+  | Err _ ->
+      (match Ffi.own () with
+       | Err why -> Err why
+       | Ok libc ->
+           (match Ffi.function libc "read" with
+            | Err why -> Err why
+            | Ok rd -> Ok (\p want -> Ffi.callInt rd [Arg.Int 0, Arg.Ptr p, Arg.Int want])))
+
+-- `ReadFile` on the standard input's handle: what it read is written to a
+-- `DWORD`, and a pipe at its end fails with none read, which is 0 too.
+fun windowsReader kernel =
+  match (Ffi.function kernel "GetStdHandle", Ffi.function kernel "ReadFile") with
+  | (Ok getHandle, Ok readFile) ->
+      (match Ffi.callInt getHandle [Arg.Int (0 - 10)] with
+       | Err why -> Err why
+       | Ok stdinHandle ->
+           Ok
+             (\p want ->
+               Ffi.withBuffer
+                 8
+                 (\count ->
+                   let cleared = Ffi.writeInts count 4 [0] in
+                   let called =
+                     Ffi.callInt
+                       readFile
+                       [Arg.Int stdinHandle, Arg.Ptr p, Arg.Int want, Arg.Ptr count, Arg.Int 0]
+                   in
+                   match called with
+                   | Err why -> Err why
+                   | Ok _ -> Res.map (\xs -> V.getOr 0 xs 0) (Ffi.readUnsigned count 4 1))))
+  | (Err why, _) -> Err why
+  | (_, Err why) -> Err why
+
+-- Whether `bytes` from `i` to `n` are UTF-8 as Unicode defines it (its
+-- table 3-7): no overlong form, no surrogate, nothing past U+10FFFF, no
+-- sequence cut short.
+fun isUtf8 (bytes : [Int]) (i : Int) (n : Int) : Bool =
+  if i >= n then True
+  else
+    let b = V.getOr 0 bytes i in
+    if b < 128 then isUtf8 bytes (i + 1) n
+    else
+      match leadOf b with
+      | (0, _, _) -> False
+      | (more, lo, hi) ->
+          let second = V.getOr 0 bytes (i + 1) in
+          if i + more >= n then False
+          else if second < lo or second > hi then False
+          else if not (continuing bytes (i + 2) (i + more)) then False
+          else isUtf8 bytes (i + more + 1) n
+
+-- How many bytes follow a lead byte `b`, and the range the first of them
+-- must be in; 0 for a byte that leads nothing.
+fun leadOf (b : Int) : (Int, Int, Int) =
+  if b >= 194 and b <= 223 then (1, 128, 191)
+  else if b == 224 then (2, 160, 191)
+  else if b == 237 then (2, 128, 159)
+  else if b >= 225 and b <= 239 then (2, 128, 191)
+  else if b == 240 then (3, 144, 191)
+  else if b >= 241 and b <= 243 then (3, 128, 191)
+  else if b == 244 then (3, 128, 143)
+  else (0, 0, 0)
+
+-- Whether the bytes from `i` to `last` are each a continuation byte.
+fun continuing (bytes : [Int]) (i : Int) (last : Int) : Bool =
+  if i > last then True
+  else
+    let b = V.getOr 0 bytes i in
+    if b < 128 or b > 191 then False else continuing bytes (i + 1) last
 
 -- Each of `files`, its operators grouped by the fixities of the unit it is in
 -- -- a package, built with the units it depends on first (`Compiler`) --

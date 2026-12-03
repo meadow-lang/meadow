@@ -233,7 +233,7 @@ file; each rule of the grammar a node; what the lexer and the parser found
 wrong beside it, the tree written whatever it is; and an id on each
 top-level declaration, read off its syntax (`value:main`, `impl:Show (List
 a)`), that an editor showing the file can follow while the file is edited.
-`--stdin BYTES` reads the source from standard input instead, an editor's
+`--stdin BYTES` reads the source, UTF-8, from standard input instead, an editor's
 buffer, saved or not, with `FILE` only its name; the language server answers
 the same for an open document, `meadowboot/syntax`. A kind in the output is a
 rule or a token of `src/Syntax.mw` by name, so renaming one is a new version
