@@ -224,12 +224,28 @@ Lingua's `lsp!` once could not say, it now does: a closed document's text
 stops standing for its file (`closed`), and the package goes back to what is
 on the disk.
 
+## The syntax tree, for an editor
+
+`meadowboot syntax FILE` writes a file's lossless tree as JSON, the format
+`meadow-syntax/1` that `src/Outline.mw` describes: every token, space and
+comment as a leaf with its bytes, so that the leaves' texts in order are the
+file; each rule of the grammar a node; what the lexer and the parser found
+wrong beside it, the tree written whatever it is; and an id on each
+top-level declaration, read off its syntax (`value:main`, `impl:Show (List
+a)`), that an editor showing the file can follow while the file is edited.
+`--stdin BYTES` reads the source from standard input instead, an editor's
+buffer, saved or not, with `FILE` only its name; the language server answers
+the same for an open document, `meadowboot/syntax`. A kind in the output is a
+rule or a token of `src/Syntax.mw` by name, so renaming one is a new version
+of the format: `syntax_kinds_are_pinned` holds the list.
+
 ## Running
 
 ```sh
 meadow run --release bootstrap -- lex FILE…     # tokens, one a line
 meadow run --release bootstrap -- eval FILE…    # a core program's value
 meadow run --release bootstrap -- parse FILE…   # each file's abstract syntax
+meadow run --release bootstrap -- syntax FILE    # one file's lossless tree, as JSON
 meadow run --release bootstrap -- fixity FILE…  # each chain of operators, grouped
 meadow run --release bootstrap -- rename FILE…  # each name, and what it names
 meadow run --release bootstrap -- infer FILE…   # each top-level name's scheme

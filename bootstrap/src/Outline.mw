@@ -1,0 +1,398 @@
+-- A source's lossless syntax tree as JSON, for an editor that shows a file as
+-- it is and keeps up with it: `meadowboot syntax`, and the language server's
+-- `meadowboot/syntax`.
+--
+-- The format is `meadow-syntax/1`:
+--
+--   {
+--     "format": "meadow-syntax/1",
+--     "file": "src/Main.mw",
+--     "bytes": 1234,
+--     "errors": [{"span": [88, 88], "message": "expected `=`"}],
+--     "tree": {"kind": "File", "span": [0, 1234], "children": [
+--       {"kind": "comment", "trivia": true, "span": [0, 11], "text": "-- greeting"},
+--       {"kind": "whitespace", "trivia": true, "span": [11, 12], "text": "\n"},
+--       {"kind": "Decl", "span": [12, 57], "id": "value:main", "role": "definition",
+--        "children": [ ... ]}
+--     ]}
+--   }
+--
+-- * A node is a rule of the grammar (`Syntax`): its `kind`, `span` and
+--   `children`. A leaf is a token: its `kind`, `span` and `text`. A node's
+--   span runs from its first byte to its last, trivia inside it included.
+-- * **The kinds are the format.** A node's kind is its rule's name and a
+--   token's is the lexer's name for it (`LowerIdent`, `Fun`, `LineLower`), as
+--   `syntax!` displays them; besides those there are `ErrorNode`, the trivia
+--   kinds `whitespace` and `comment`, and `Unknown` for anything else the
+--   lexer let through between tokens. Whoever reads the output matches on
+--   them, so renaming a rule or a token in `Syntax` changes the output and
+--   is a new version of the format: `syntaxFormat` below goes up with it.
+--   `syntax_kinds_are_pinned` in `buildtools/meadow/tests/bootstrap.rs` fails
+--   until both are done.
+-- * Trivia is what the lexer skips: whitespace, and `--` comments to the end
+--   of their line (Meadow has no other kind). A comment's text stops before
+--   its line's `\n`, and before a `\r` just before it. Trivia sits in the
+--   node that was open when it was read: what is before a declaration is
+--   its parent's.
+-- * Spans are UTF-8 byte offsets, half open, and every byte of the file is
+--   in exactly one leaf: the leaves' texts, in order, are the file.
+-- * `errors` are what the lexer and the parser found, and what the parse
+--   test's `checkedTree` refuses besides, in the order of where they are. A
+--   parse error is said at one byte, so its span is empty; where the parser
+--   skipped tokens to go on, they are in an `ErrorNode`. A token the lexer
+--   could not read is an `Error` leaf, and its problem is one of `errors`.
+-- * Each top-level `Decl` has an `id`, worked out from its syntax alone, so
+--   that the same declaration keeps it while the file is edited around it:
+--   `<namespace>:<name>`. `value:` for `fun` and `def` (a pattern's `def`
+--   lists the names it binds, `value:a,b`), `type:` for `data`, `record` and
+--   `type`, `effect:`, `trait:`, `pattern:`, `macro:`, and
+--   `impl:<Trait> <types>`. A declaration with no name is its keyword and
+--   its text: `use:Std.Maybe`, `mod:Lex`, `infixl:+,-` (its operators),
+--   `call:<macro path>`. Text in an id is the tokens, one space where the
+--   source had any between two and none where it had none, nor after `(`
+--   or `[` or before `)`, `]` or `,`. A key met again is numbered from the
+--   second, `value:f#2`. A `fun` or `def` also has a `role`: `signature`
+--   when it has a type and no body, `definition` otherwise; a signature and
+--   the definition after it share an id.
+-- * Members are given ids under their declaration's, `<id>/<name>`: a
+--   `data` type's constructors (`type:Shape/Circle`), an effect's operations
+--   (`effect:State/get`), and a trait's or an impl's members
+--   (`impl:Show (List a)/show`, with roles as at the top level).
+--
+-- Everything here is a function of the tree's slots and the text, so what
+-- an editor asks of a span -- its node, a type at it -- can be answered
+-- against the same offsets.
+
+use MeadowBoot.Syntax
+use MeadowBoot.Syntax.Surface.*
+use MeadowBoot.Lex (lex, Problem)
+use MeadowBoot.Parse (treeAndProblems)
+use Lingua.Green as G
+use Lingua.Green (Green)
+use Std.Json as J
+use Std.Json (Json)
+use Std.Collections.Vector as V
+use Std.Collections.HashMap as H
+use Std.Collections.HashMap (HashMap)
+use Std.String as S
+use Std.Maybe as M
+use Std.Maybe.Maybe.*
+use Std.Sort (stableSortBy)
+
+-- The format's name and version. A change to what a kind is called, or to
+-- the shape of the output, is a new version.
+@pub def syntaxFormat : String = "meadow-syntax/1"
+
+-- `text`, the file named `file`, as `meadow-syntax/1`.
+@pub fun syntaxJson (file : String) (text : String) : Json =
+  match treeAndProblems text with
+  | (g, parsedWrong) ->
+      let lexWrong = V.map (\(p : Problem) -> (p.from, p.to, p.message)) (lex text).problems in
+      let wrong = V.append lexWrong (V.map (\e -> (fst e, fst e, snd e)) parsedWrong) in
+      J.jObject [
+        ("format", J.jString syntaxFormat),
+        ("file", J.jString file),
+        ("bytes", J.jInt (stringByteLength text)),
+        ("errors", J.jArray (V.map errorJson (stableSortBy byStart wrong))),
+        ("tree", nodeJson text g (declIds g) 0)
+      ]
+
+fun byStart (a : (Int, Int, String)) (b : (Int, Int, String)) =
+  match (a, b) with
+  | ((x, _, _), (y, _, _)) -> compare x y
+
+fun errorJson (e : (Int, Int, String)) : Json =
+  match e with
+  | (from, to, message) -> J.jObject [("span", spanJson from to), ("message", J.jString message)]
+
+fun spanJson (from : Int) (to : Int) : Json = J.jArray [J.jInt from, J.jInt to]
+
+-- --- the tree ----------------------------------------------------------------
+
+type Tree = Green Surface
+
+type Ids = HashMap Int (String, String)
+
+fun nodeJson (text : String) (g : Tree) (ids : Ids) (i : Int) : Json =
+  let named =
+    match H.lookup i ids with
+    | Just (id, role) ->
+        V.append [("id", J.jString id)] (if S.isEmpty role then [] else [("role", J.jString role)])
+    | None -> []
+  in
+  let kids = V.concatMap (\c -> itemsAt text g ids c) (G.childSlots g i) in
+  J.jObject
+    (V.concat [
+       [("kind", J.jString (display (G.kindAt g i))), ("span", spanJson (G.startAt g i) (G.endAt g i))],
+       named,
+       [("children", J.jArray kids)]
+     ])
+
+-- Child `c` as the output has it: a node, a token, or the trivia `syntax!`
+-- keeps as one token between two others, split into what it is made of.
+fun itemsAt (text : String) (g : Tree) (ids : Ids) (c : Int) : [Json] =
+  if not (G.isTokenAt g c) then [nodeJson text g ids c]
+  else if G.kindAt g c == Unknown then triviaFrom text (G.startAt g c) (G.endAt g c) []
+  else [leafJson (display (G.kindAt g c)) False text (G.startAt g c) (G.endAt g c)]
+
+fun leafJson (kind : String) (trivia : Bool) (text : String) (from : Int) (to : Int) : Json =
+  J.jObject
+    (V.concat [
+       [("kind", J.jString kind)],
+       (if trivia then [("trivia", J.jBool True)] else []),
+       [("span", spanJson from to), ("text", J.jString (stringSlice text from to))]
+     ])
+
+-- --- trivia ------------------------------------------------------------------
+--
+-- What the lexer skips (`Lex.Code`): `[ \t\n\r]+`, and `--` to the end of the
+-- line.
+
+fun triviaFrom (text : String) (at : Int) (to : Int) (acc : [Json]) : [Json] =
+  if at >= to then acc
+  else
+    let kind = triviaKind text at to in
+    let stop = triviaEnd text kind (at + 1) to in
+    triviaFrom text stop to (V.pushBack acc (leafJson kind True text at stop))
+
+fun byteOf (text : String) (i : Int) : Int = toInt (stringByteAt text i)
+
+fun isBlank (b : Int) : Bool = b == 32 or b == 9 or b == 10 or b == 13
+
+fun startsComment (text : String) (at : Int) (to : Int) : Bool =
+  at + 1 < to and byteOf text at == 45 and byteOf text (at + 1) == 45
+
+fun triviaKind (text : String) (at : Int) (to : Int) : String =
+  if isBlank (byteOf text at) then "whitespace"
+  else if startsComment text at to then "comment"
+  else "Unknown"
+
+-- Where the trivia of `kind` that started before `at` ends.
+fun triviaEnd (text : String) (kind : String) (at : Int) (to : Int) : Int =
+  if at >= to then to
+  else
+    let b = byteOf text at in
+    let goes =
+      (if kind == "whitespace" then isBlank b
+       else if kind == "comment" then
+         not (b == 10 or (b == 13 and at + 1 < to and byteOf text (at + 1) == 10))
+       else not (isBlank b or startsComment text at to))
+    in if goes then triviaEnd text kind (at + 1) to else at
+
+-- --- ids ---------------------------------------------------------------------
+
+-- Each top-level declaration's id and role (`""` for none), and its
+-- members', by slot.
+fun declIds (g : Tree) : Ids =
+  let decls = V.filter (\c -> G.kindAt g c == NodeDecl) (G.childSlots g 0) in
+  let keyed = V.concatMap (\d -> keyedAs d (M.andThen (itemKey g) (itemOf g d))) decls in
+  let tops = numbered "" keyed in
+  let withTops = V.foldl (\m e -> putId m e) H.empty tops in
+  V.foldl (\m e -> membersOf g m e) withTops tops
+
+fun putId (m : Ids) (e : (Int, String, String)) : Ids =
+  match e with
+  | (slot, id, role) -> H.insert slot (id, role) m
+
+fun keyedAs (slot : Int) (key : Maybe (String, String)) : [(Int, (String, String))] =
+  match key with
+  | Just k -> [(slot, k)]
+  | None -> []
+
+-- Keys as ids, `prefix` before each: `#n` after one met the `n`th time with
+-- the same role, so that a signature and its definition share theirs.
+fun numbered (prefix : String) (keyed : [(Int, (String, String))]) : [(Int, String, String)] =
+  match V.foldl numberOne (H.empty, []) keyed with
+  | (_, out) ->
+      V.map
+        (\e -> (match e with | (slot, id, role) -> (slot, prefix ++ id, role)))
+        out
+
+fun numberOne
+    (acc : (HashMap String Int, [(Int, String, String)]))
+    (e : (Int, (String, String)))
+    : (HashMap String Int, [(Int, String, String)]) =
+  match (acc, e) with
+  | ((seen, out), (slot, (key, role))) ->
+      let n = H.getOr 0 (key ++ "\n" ++ role) seen + 1 in
+      let id = if n == 1 then key else key ++ "#" ++ S.fromInt n in
+      (H.insert (key ++ "\n" ++ role) n seen, V.pushBack out (slot, id, role))
+
+-- What a `Decl` declares: the node after its attributes, inside its `Item`.
+fun itemOf (g : Tree) (d : Int) : Maybe Int =
+  match nodeWhere g (\k -> k != NodeAttr) d with
+  | Just c -> if G.kindAt g c == NodeItem then nodeWhere g (\k -> True) c else Just c
+  | None -> None
+
+fun itemKey (g : Tree) (it : Int) : Maybe (String, String) =
+  let k = G.kindAt g it in
+  if k == NodeFunItem then M.map (\n -> ("value:" ++ n, roleOf g it)) (vidOf g it)
+  else if k == NodeDefItem then M.map (\p -> ("value:" ++ patKey g p, roleOf g it)) (kidOf g NodePat it)
+  else if k == NodeDataDecl or k == NodeRecordDecl or k == NodeTypeDecl then upperNamed "type:" g it
+  else if k == NodeEffectDecl then upperNamed "effect:" g it
+  else if k == NodeTraitDecl then upperNamed "trait:" g it
+  else if k == NodePatternDecl then upperNamed "pattern:" g it
+  else if k == NodeMacroDecl then
+    M.map (\t -> ("macro:" ++ G.textAt g t, "")) (tokenOf g TokenLowerIdent it)
+  else if k == NodeImplDecl then Just ("impl:" ++ implHead g it, "")
+  else if k == NodeUseDecl then Just ("use:" ++ spelled g (V.drop (realTokens g it) 1), "")
+  else if k == NodeModDecl then Just ("mod:" ++ spelled g (V.drop (realTokens g it) 1), "")
+  else if k == NodeFixity then Just (fixityKey g it, "")
+  else if k == NodeMacCall then
+    M.map (\p -> ("call:" ++ spelled g (realTokens g p), "")) (kidOf g NodeMacPath it)
+  else None
+
+fun upperNamed (prefix : String) (g : Tree) (it : Int) : Maybe (String, String) =
+  M.map (\t -> (prefix ++ G.textAt g t, "")) (tokenOf g TokenUpperIdent it)
+
+-- A binding with a type and nothing bound by it is a signature.
+fun roleOf (g : Tree) (it : Int) : String =
+  if M.isSome (kidOf g NodeBody it) or M.isSome (kidOf g NodeClause it) then "definition"
+  else if M.isSome (kidOf g NodeAnnot it) then "signature"
+  else "definition"
+
+fun vidOf (g : Tree) (it : Int) : Maybe String =
+  M.map (\v -> spelled g (realTokens g v)) (kidOf g NodeVid it)
+
+-- The trait and the types an `impl` is of: what is between `impl` and its
+-- `where` or its `{`.
+fun implHead (g : Tree) (it : Int) : String =
+  let parts =
+    V.takeWhile
+      (\c -> G.kindAt g c != TokenLBrace and G.kindAt g c != NodeWhereBounds)
+      (V.drop (realKids g it) 1)
+  in spelled g (V.concatMap (\c -> realTokens g c) parts)
+
+fun fixityKey (g : Tree) (it : Int) : String =
+  let assoc = M.unwrapOr "infix" (M.map (\t -> G.textAt g t) (V.get (realTokens g it) 0)) in
+  let ops =
+    V.map
+      (\f ->
+        S.join
+          ""
+          (V.map
+             (\t -> G.textAt g t)
+             (V.filter
+                (\t -> G.kindAt g t != TokenLParen and G.kindAt g t != TokenRParen)
+                (realTokens g f))))
+      (kidsOf g NodeFixOp it)
+  in assoc ++ ":" ++ S.join "," ops
+
+-- The names a `def`'s pattern binds, in order; its text, where it binds
+-- none. Parentheses in a pattern are read as expressions (`Syntax`), so a
+-- name there is a `VarE`; a view's function binds nothing, its pattern does,
+-- and a record field's name binds only where it has no pattern.
+fun patKey (g : Tree) (p : Int) : String =
+  let names = namesFrom g (p + 1) (G.after g p) [] in
+  if V.isEmpty names then spelled g (realTokens g p) else S.join "," names
+
+fun namesFrom (g : Tree) (j : Int) (stop : Int) (acc : [String]) : [String] =
+  if j >= stop then acc
+  else
+    let k = G.kindAt g j in
+    if G.isTokenAt g j then namesFrom g (j + 1) stop acc
+    else if k == NodeVid or k == NodeVarE then
+      namesFrom g (G.after g j) stop (adding acc (spelled g (realTokens g j)))
+    else if k == NodePField and M.isNone (kidOf g NodePFieldValue j) then
+      namesFrom
+        g
+        (G.after g j)
+        stop
+        (M.unwrapOr acc (M.map (\t -> adding acc (G.textAt g t)) (tokenOf g TokenLowerIdent j)))
+    else if k == NodeElem and M.isSome (kidOf g NodeViewTail j) then
+      onlyIn g (kidOf g NodeViewTail j) j stop acc
+    else if k == NodeBraceItem and M.isSome (kidOf g NodeFieldValue j) then
+      onlyIn g (kidOf g NodeFieldValue j) j stop acc
+    else if k == NodeMacCall or k == NodeQualAtom or k == NodeQualHead or k == NodeFieldTail then
+      namesFrom g (G.after g j) stop acc
+    else namesFrom g (j + 1) stop acc
+
+-- The names in `part` of `j` alone, and then those after `j`: a view's
+-- pattern and not its function, a field's pattern and not its name.
+fun onlyIn (g : Tree) (part : Maybe Int) (j : Int) (stop : Int) (acc : [String]) : [String] =
+  match part with
+  | Just v -> namesFrom g (G.after g j) stop (namesFrom g (v + 1) (G.after g v) acc)
+  | None -> namesFrom g (G.after g j) stop acc
+
+fun adding (acc : [String]) (n : String) : [String] = if V.elem n acc then acc else V.pushBack acc n
+
+-- --- members -----------------------------------------------------------------
+
+fun membersOf (g : Tree) (m : Ids) (e : (Int, String, String)) : Ids =
+  match e with
+  | (d, id, _) ->
+      (match itemOf g d with
+       | Just it -> V.foldl (\acc x -> putId acc x) m (numbered (id ++ "/") (memberKeys g it))
+       | None -> m)
+
+fun memberKeys (g : Tree) (it : Int) : [(Int, (String, String))] =
+  let k = G.kindAt g it in
+  if k == NodeDataDecl then
+    V.concatMap
+      (\v -> keyedAs v (M.map (\t -> (G.textAt g t, "")) (tokenOf g TokenUpperIdent v)))
+      (kidsOf g NodeVariant it)
+  else if k == NodeTraitDecl or k == NodeImplDecl then
+    V.concatMap (\m -> keyedAs m (memberKey g m)) (kidsOf g NodeMember it)
+  else if k == NodeEffectDecl then
+    V.concatMap
+      (\f -> keyedAs f (M.map (\t -> (G.textAt g t, "")) (tokenOf g TokenLowerIdent f)))
+      (effectOps g it)
+  else []
+
+fun effectOps (g : Tree) (it : Int) : [Int] =
+  match M.andThen (kidOf g NodeRecTy) (kidOf g NodeEffectBody it) with
+  | Just r -> kidsOf g NodeFieldTy r
+  | None -> []
+
+fun memberKey (g : Tree) (m : Int) : Maybe (String, String) =
+  match nodeWhere g (\k -> True) m with
+  | None -> None
+  | Just c ->
+      let k = G.kindAt g c in
+      if k == NodeFunItem then M.map (\n -> (n, roleOf g c)) (vidOf g c)
+      else if k == NodeDefItem then M.map (\p -> (patKey g p, roleOf g c)) (kidOf g NodePat c)
+      else if k == NodeAssocDecl or k == NodeAssocEff then
+        M.map (\t -> (G.textAt g t, "")) (tokenOf g TokenUpperIdent c)
+      else None
+
+-- --- slots -------------------------------------------------------------------
+
+-- `i`'s first child that is a node of a kind `p` holds of.
+fun nodeWhere (g : Tree) (p : Surface -> Bool) (i : Int) : Maybe Int =
+  V.find (\c -> not (G.isTokenAt g c) and p (G.kindAt g c)) (G.childSlots g i)
+
+fun kidOf (g : Tree) (k : Surface) (i : Int) : Maybe Int =
+  V.find (\c -> G.kindAt g c == k) (G.childSlots g i)
+
+fun kidsOf (g : Tree) (k : Surface) (i : Int) : [Int] =
+  V.filter (\c -> G.kindAt g c == k) (G.childSlots g i)
+
+fun tokenOf (g : Tree) (k : Surface) (i : Int) : Maybe Int =
+  V.find (\c -> G.isTokenAt g c and G.kindAt g c == k) (G.childSlots g i)
+
+-- `i`'s children but the trivia.
+fun realKids (g : Tree) (i : Int) : [Int] = V.filter (\c -> G.kindAt g c != Unknown) (G.childSlots g i)
+
+-- The tokens at and under `i`, but the trivia.
+fun realTokens (g : Tree) (i : Int) : [Int] =
+  V.filter (\j -> G.isTokenAt g j and G.kindAt g j != Unknown) (V.range i (G.after g i))
+
+-- Tokens as an id spells them: one space where the source had any between
+-- two, none where it had none, nor after an opening bracket or before a
+-- closing one or a comma.
+fun spelled (g : Tree) (toks : [Int]) : String =
+  S.concatAll (V.map (\n -> spacedAt g toks n) (V.range 0 (V.len toks)))
+
+fun spacedAt (g : Tree) (toks : [Int]) (n : Int) : String =
+  let t = V.getOr 0 toks n in
+  let gap =
+    (if n == 0 then ""
+     else
+       (let a = V.getOr 0 toks (n - 1) in
+        if G.endAt g a == G.startAt g t then ""
+        else if G.kindAt g a == TokenLParen or G.kindAt g a == TokenLBrack then ""
+        else if
+          G.kindAt g t == TokenRParen or G.kindAt g t == TokenRBrack or G.kindAt g t == TokenComma
+        then ""
+        else " "))
+  in gap ++ G.textAt g t

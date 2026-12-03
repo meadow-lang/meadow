@@ -51,6 +51,7 @@ use Lingua.Lang (metaStart, metaEnd)
 use Lingua.Lsp (byteIn)
 use MeadowBoot.Types.Type.*
 use MeadowBoot.Tests (testsIn)
+use MeadowBoot.Outline (syntaxJson)
 use MeadowBoot.Lex (lex, Lexed, Token, Problem)
 use Std.Result as Res
 use Std.Json as J
@@ -712,7 +713,8 @@ def editorRequests =
     ("textDocument/rename", \ed (a : Asked) -> renameOf ed a),
     ("textDocument/semanticTokens/full", \ed (a : Asked) -> tokensOf ed a),
     ("meadow/ir", \ed (a : Asked) -> irOf ed a),
-    ("meadowboot/view", \ed (a : Asked) -> viewDump ed a)
+    ("meadowboot/view", \ed (a : Asked) -> viewDump ed a),
+    ("meadowboot/syntax", \ed (a : Asked) -> syntaxOf a)
   ]
 
 -- What the server says it can do, over what Lingua says of the requests
@@ -1913,6 +1915,12 @@ fun plainPath (p : String) : String =
   if S.startsWith "\\\\?\\UNC\\" p then "\\\\" ++ S.drop p 8
   else if S.startsWith "\\\\?\\" p then S.drop p 4
   else p
+
+-- `meadowboot/syntax`: the document's lossless syntax tree as it stands in
+-- the editor, as `meadowboot syntax` writes a file's (`Outline`); `null` for
+-- a document the server does not have.
+fun syntaxOf (a : Asked) =
+  if a.file < 0 then J.jNull () else syntaxJson (pathOf (uriOf a.docs a.file)) a.text
 
 -- --- not yet answered as the Rust server answers ------------------------------
 
