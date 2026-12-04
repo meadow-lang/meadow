@@ -97,6 +97,16 @@ pub fn link_file(lang: Lang) -> Option<String> {
         .map(|_| format!("{}.meadow", lang.name()))
 }
 
+/// Name `name` `lang`'s default in its default file.
+fn write_default(home: &Path, lang: Lang, name: &str) -> Result<(), String> {
+    let file = default_file(home, lang);
+    std::fs::write(
+        &file,
+        format!("{name}\n# Written by meadowup: the toolchain in bin.\n"),
+    )
+    .map_err(|e| format!("could not write {}: {e}", file.display()))
+}
+
 /// The channel `lang` follows: `stable` until `meadowup default` says
 /// otherwise.
 pub fn channel(home: &Path, lang: Lang) -> Channel {
@@ -1338,12 +1348,7 @@ impl<'a> Manager<'a> {
             self.adopt(&old)?;
         }
         to_bin(lang, &dir, &self.bin())?;
-        let file = default_file(&self.home, lang);
-        std::fs::write(
-            &file,
-            format!("{name}\n# Written by meadowup: the toolchain in bin.\n"),
-        )
-        .map_err(|e| format!("could not write {}: {e}", file.display()))?;
+        write_default(&self.home, lang, name)?;
         if lang == Lang::Meadow {
             std::fs::copy(dir.join(crate::RECORD), crate::provenance_file(&self.home))
                 .map_err(|e| format!("could not record what was installed: {e}"))?;
@@ -1538,7 +1543,9 @@ impl<'a> Manager<'a> {
         let Some(b) = builds.iter().find(|b| b.name == which).cloned() else {
             return Err(self.not_installed(lang, which, &builds));
         };
-        if !b.default {
+        // The default named, whose copy is not the one in `bin`: a remove
+        // that stopped part way left it so.
+        if !b.default || !in_bin(&self.home, &b) {
             self.make_default(lang, &b.name, true)?;
         }
         if let Some(ch) = b.channel() {
@@ -1563,8 +1570,9 @@ impl<'a> Manager<'a> {
 
     /// Take `lang`'s toolchain `name` away. Not the default meadow, which is
     /// what `meadow` on the `PATH` is; and not a meadow an Idyll needs,
-    /// unless `force`. Taking away the default of another language takes it
-    /// out of `bin` too.
+    /// unless `force`. Taking away the default of another language makes
+    /// another of its toolchains the default ([`successor`]), or, where it
+    /// was the last, takes it out of `bin`.
     pub fn remove(&mut self, lang: Lang, name: &str, force: bool) -> Result<(), String> {
         self.tidy();
         let builds = installed(&self.home, lang);
@@ -1586,29 +1594,112 @@ impl<'a> Manager<'a> {
                 users.join(" and ")
             ));
         }
-        if b.default {
+        // The default of another language is what is on the `PATH` under its
+        // name: while any other toolchain of it is installed, one of those
+        // takes its place, and only with the last one gone does it leave
+        // `bin`.
+        let follows = channel(&self.home, lang);
+        let next = if b.default {
+            successor(&builds, &b, follows)
+        } else {
+            None
+        };
+        // The one to take its place is named the default first: should what
+        // follows stop part way -- `bin` cannot be written, or the run is
+        // ended -- the toolchain removed is not then taken for one only in
+        // `bin`, and `meadowup default` puts the one named there (see
+        // `set_default`). Its directory is moved aside next: where that
+        // cannot be done -- a program of it is running, on Windows -- the
+        // name goes back, and nothing has changed. The default in `bin` is a
+        // copy, which runs still meanwhile.
+        if let Some(next) = &next {
+            write_default(&self.home, lang, &next.name)?;
+        }
+        let mut left = None;
+        if let Some(dir) = &b.dir {
+            left = match toolchain::remove_dir(dir) {
+                Ok(left) => left,
+                Err(e) => {
+                    if next.is_some() {
+                        write_default(&self.home, lang, &b.name)?;
+                    }
+                    return Err(format!(
+                        "{e}; if a program from it is running, close it and remove again"
+                    ));
+                }
+            };
+        }
+        match &left {
+            None => self.info(format!("removed {} {name}", lang.name())),
+            Some(left) => self.warn(busy(lang, name, left)),
+        }
+        if let Some(next) = &next {
+            let followed = match next.channel() {
+                Some(ch) => set_channel(&self.home, lang, ch).map(|()| Some(ch)),
+                None => Ok(None),
+            };
+            let placed =
+                followed.and_then(|ch| self.make_default(lang, &next.name, false).map(|()| ch));
+            let ch = placed.map_err(|e| {
+                format!(
+                    "{} {name} is removed, but {} could not be put in its place ({e}): \
+                     once that is put right, run `meadowup default {} {}`",
+                    lang.name(),
+                    next.name,
+                    lang.name(),
+                    next.name
+                )
+            })?;
+            self.info(format!("the default {} is {} now", lang.name(), next.name));
+            if let Some(ch) = ch
+                && ch != follows
+            {
+                self.info(format!(
+                    "following the {} channel now",
+                    crate::ui::bold(ch.name())
+                ));
+            }
+        } else if b.default {
             let bin = self.bin();
             for stem in lang.info().binaries {
-                toolchain::remove(&bin.join(exe(stem)));
+                if let Err(e) = toolchain::remove(&bin.join(exe(stem))) {
+                    self.warn(format!(
+                        "{e}: it is still on your PATH, though no {lang} is installed. \
+                         Close the {lang} that is running, then run \
+                         `meadowup remove {lang} legacy`",
+                        lang = lang.name()
+                    ));
+                }
             }
             if let Some(file) = link_file(lang) {
                 let _ = std::fs::remove_file(bin.join(file));
             }
             let _ = std::fs::remove_file(default_file(&self.home, lang));
         }
-        let mut left = None;
-        if let Some(dir) = &b.dir {
-            left = toolchain::remove_dir(dir).map_err(|e| {
-                format!("{e}; if a program from it is running, close it and remove again")
-            })?;
-        }
-        match left {
-            None => self.info(format!("removed {} {name}", lang.name())),
-            Some(left) => self.warn(busy(lang, name, &left)),
-        }
         self.relink();
         Ok(())
     }
+}
+
+/// What becomes `b`'s language's default when `b`, the default, is taken
+/// away: the newest other toolchain of the channel followed, or of any, if
+/// none is of that one. Never for meadow, whose default is not removed.
+fn successor(builds: &[Build], b: &Build, follows: Channel) -> Option<Build> {
+    if b.lang == Lang::Meadow {
+        return None;
+    }
+    let others: Vec<&Build> = builds
+        .iter()
+        .filter(|o| o.name != b.name && !o.legacy())
+        .collect();
+    newest(
+        others
+            .iter()
+            .copied()
+            .filter(|o| o.channel() == Some(follows)),
+    )
+    .or_else(|| newest(others.iter().copied()))
+    .cloned()
 }
 
 /// What is said of a toolchain taken away whose files could not all be
@@ -1657,6 +1748,32 @@ fn lay_out(lang: Lang, unpacked: &Path, dest: &Path) -> Result<Vec<Placed>, Stri
             .map_err(|e| format!("could not write {}: {e}", dest.join(req).display()))?;
     }
     Ok(placed)
+}
+
+/// Whether what is in `bin` is `b`'s: for another language than meadow,
+/// whether each of its executables there is the same, byte for byte, as in
+/// its directory. A meadow, whose default is known by its record, and one
+/// only in `bin`, are taken to be.
+fn in_bin(home: &Path, b: &Build) -> bool {
+    let Some(dir) = &b.dir else {
+        return true;
+    };
+    if b.lang == Lang::Meadow {
+        return true;
+    }
+    let bin = crate::bin_dir(home);
+    b.lang.info().binaries.iter().all(|stem| {
+        let (theirs, ours) = (dir.join(exe(stem)), bin.join(exe(stem)));
+        let same_len = match (std::fs::metadata(&theirs), std::fs::metadata(&ours)) {
+            (Ok(a), Ok(b)) => a.len() == b.len(),
+            _ => false,
+        };
+        same_len
+            && matches!(
+                (std::fs::read(&theirs), std::fs::read(&ours)),
+                (Ok(a), Ok(b)) if a == b
+            )
+    })
 }
 
 /// Copy `lang`'s toolchain in `dir` into `bin`.

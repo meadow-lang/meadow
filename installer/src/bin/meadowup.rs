@@ -35,7 +35,7 @@ use meadowup::release::{Download, GitHub};
 use meadowup::toolchains::{self, Build, Manager, Note, Request, number};
 use meadowup::ui::{self, bold};
 use meadowup::{
-    Provenance, bin_dir, closing_hint, exe_name, home, path, uninstall, up_name, version_of,
+    OnPath, Provenance, bin_dir, closing_hint, exe_name, home, path, uninstall, up_name, version_of,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -361,6 +361,8 @@ fn install(
     let exe = bin.join(lang.exe());
     let before = version_of(&exe);
     let first = !bin.join(exe_name()).exists();
+    // Whether this puts the language in `bin` for the first time.
+    let new_here = std::fs::symlink_metadata(&exe).is_err();
     // `--from` fetches nothing, so it needs no published build for here.
     let target = match &opts.from {
         Some(_) => meadowup::target_triple().unwrap_or("unknown"),
@@ -380,6 +382,7 @@ fn install(
     drop(m);
 
     if !out.changed {
+        let hint = unchanged_path(lang, updating, opts, &mut path::add, &mut sayer());
         let have = before.clone().unwrap_or_else(|| out.build.describe());
         println!();
         println!("  {} unchanged - {have}", bold(lang.name()));
@@ -388,6 +391,9 @@ fn install(
             ui::info(n);
         }
         println!();
+        if let Some(hint) = hint {
+            println!("{hint}");
+        }
         return Ok(());
     }
 
@@ -401,18 +407,8 @@ fn install(
     }
     // Whether `bin` was put on the PATH, or was there already: if not,
     // what is said at the end says to put it there, and not to source an
-    // `env` that may not be meadowup's.
-    let added = if opts.modify_path {
-        path::add(&bin)
-    } else {
-        Ok(false)
-    };
-    match &added {
-        Ok(true) if opts.modify_path => ui::info(format!("added {} to your PATH", bin.display())),
-        Err(e) => ui::warn(format!("could not update PATH: {e}")),
-        _ => {}
-    }
-    let on_path = on_path(opts.modify_path, &added);
+    // `env` that may not be meadowup's. `None` where the PATH was left alone.
+    let on_path = changed_path(updating, new_here, opts, &mut path::add, &mut sayer());
     for name in &out.removed {
         ui::info(format!(
             "removed {} {name}, which this replaces",
@@ -457,7 +453,9 @@ fn install(
         println!("  meadowup update          bring the toolchain up to date");
         println!();
     }
-    if before.is_none() {
+    if before.is_none()
+        && let Some(on_path) = on_path
+    {
         println!(
             "{}",
             closing_hint(
@@ -470,6 +468,55 @@ fn install(
         );
     }
     Ok(())
+}
+
+/// After an install that put something in place: `bin` on the PATH --
+/// through `add`, which is [`path::add`] but in a test -- unless this is an
+/// update of a language already in `bin` (`new_here` says it was not), which
+/// leaves the PATH as the person left it ([`meadowup::changes_path`]).
+/// Answers whether `bin` is on the PATH, or `None` where it was left alone.
+fn changed_path(
+    updating: bool,
+    new_here: bool,
+    opts: &Options,
+    add: &mut dyn FnMut(&Path) -> Result<OnPath, String>,
+    say: &mut dyn FnMut(Note),
+) -> Option<bool> {
+    if !meadowup::changes_path(updating, new_here) {
+        return None;
+    }
+    let bin = bin_dir(&opts.home);
+    Some(meadowup::put_on_path_with(&bin, opts.modify_path, add, say).is_on())
+}
+
+/// After an install that found everything in place: nothing to put there,
+/// but `bin` still goes on the PATH where it is not -- through `add`, which
+/// is [`path::add`] but in a test -- as an install leaves the language on it,
+/// whatever an earlier one did. Not on an update, which leaves the PATH as
+/// the person left it ([`meadowup::changes_path`]: what is unchanged was in
+/// `bin` already). Answers what is said last, where `bin` was put on the
+/// PATH just now.
+fn unchanged_path(
+    lang: Lang,
+    updating: bool,
+    opts: &Options,
+    add: &mut dyn FnMut(&Path) -> Result<OnPath, String>,
+    say: &mut dyn FnMut(Note),
+) -> Option<String> {
+    if !meadowup::changes_path(updating, false) {
+        return None;
+    }
+    let bin = bin_dir(&opts.home);
+    match meadowup::put_on_path_with(&bin, opts.modify_path, add, say) {
+        OnPath::Added => Some(closing_hint(
+            true,
+            cfg!(windows),
+            lang.name(),
+            &meadowup::env_file(&opts.home),
+            &bin,
+        )),
+        _ => None,
+    }
 }
 
 /// Put the running program in `bin` ([`meadowup::install_self`]), saying so.
@@ -750,12 +797,6 @@ fn should_pause(clicked: bool, no_args: bool, at_console: bool) -> bool {
     clicked && no_args && at_console
 }
 
-/// Whether `bin` is on the PATH after an install that was to put it there
-/// (`modify_path`), as adding it went (`added`).
-fn on_path(modify_path: bool, added: &Result<bool, String>) -> bool {
-    modify_path && added.is_ok()
-}
-
 fn help() {
     println!(
         "meadowup {} — installs and updates Meadow, and Idyll",
@@ -988,6 +1029,23 @@ mod tests {
         assert!(!home.exists());
     }
 
+    #[test]
+    fn uninstall_takes_idyll_away_with_the_rest() {
+        let home = meadowup::scratch_dir("meadowup-uninstall-idyll").unwrap();
+        let bin = bin_dir(&home);
+        let idyll = Lang::Idyll.exe();
+        let kept = toolchains::toolchain_dir(&home, Lang::Idyll, "nightly-2026-12-03-e680379");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(bin.join(&idyll), "idyll").unwrap();
+        std::fs::write(bin.join("idyll.meadow"), "/x/meadow\n").unwrap();
+        std::fs::write(bin.join(up_name()), "meadowup").unwrap();
+        std::fs::write(kept.join(&idyll), "idyll").unwrap();
+        uninstall::mark(&home).unwrap();
+        uninstall(&options(&home)).unwrap();
+        assert!(!home.exists(), "the home was left");
+    }
+
     fn options(home: &Path) -> Options {
         Options {
             version: None,
@@ -1057,20 +1115,115 @@ mod tests {
     fn what_is_said_at_the_end_follows_whether_bin_went_on_the_path() {
         let env = Path::new("/h/env");
         let bin = Path::new("/h/bin");
-        // Asked to, and it did: Windows' registry, or a profile.
-        assert!(on_path(true, &Ok(true)));
-        assert!(on_path(true, &Ok(false)));
-        // Asked to, and it could not; or not asked.
-        assert!(!on_path(true, &Err("no".into())));
-        assert!(!on_path(false, &Ok(true)));
+        // Put there just now, or there already: Windows' registry, or a
+        // profile. Not asked to, or it could not be.
+        assert!(OnPath::Added.is_on());
+        assert!(OnPath::Already.is_on());
+        assert!(!OnPath::Not.is_on());
         let said = closing_hint(true, true, "meadow", env, bin);
         assert!(said.contains("Open a new terminal"), "{said}");
         let said = closing_hint(true, false, "meadow", env, bin);
-        assert!(said.contains(". \"/h/env\""), "{said}");
+        assert!(said.contains(". '/h/env'"), "{said}");
         for windows in [true, false] {
             let said = closing_hint(false, windows, "meadow", env, bin);
             assert!(said.contains("Add this to your PATH"), "{said}");
             assert!(!said.contains("env"), "{said}");
         }
+        // A home's path is one word to the shell, whatever is in it.
+        let odd = Path::new("/h/it's $(x)/env");
+        let said = closing_hint(true, false, "meadow", odd, bin);
+        assert!(said.ends_with(r"'/h/it'\''s $(x)/env'"), "{said}");
+    }
+
+    #[test]
+    fn an_install_that_changes_nothing_still_puts_bin_on_the_path() {
+        let home = meadowup::scratch_dir("meadowup-unchanged-path").unwrap();
+        let bin = bin_dir(&home);
+        let on = |opts: &Options, updating: bool, answer: Result<OnPath, String>| {
+            let mut asked = Vec::new();
+            let mut said = Vec::new();
+            let hint = unchanged_path(
+                Lang::Idyll,
+                updating,
+                opts,
+                &mut |dir: &Path| {
+                    asked.push(dir.to_path_buf());
+                    answer.clone()
+                },
+                &mut |n| said.push(n),
+            );
+            (hint, asked, said)
+        };
+        let opts = Options {
+            modify_path: true,
+            ..options(&home)
+        };
+
+        // Not on the PATH: put there, and how to start said.
+        let (hint, asked, said) = on(&opts, false, Ok(OnPath::Added));
+        assert_eq!(asked, std::slice::from_ref(&bin));
+        let hint = hint.expect("no closing hint");
+        assert_eq!(
+            hint,
+            closing_hint(
+                true,
+                cfg!(windows),
+                "idyll",
+                &meadowup::env_file(&home),
+                &bin
+            )
+        );
+        assert!(format!("{said:?}").contains("to your PATH"), "{said:?}");
+
+        // There already: nothing more said.
+        let (hint, asked, _) = on(&opts, false, Ok(OnPath::Already));
+        assert_eq!(asked, std::slice::from_ref(&bin));
+        assert_eq!(hint, None);
+
+        // An update, or `--no-modify-path`, leaves the PATH alone.
+        let (hint, asked, _) = on(&opts, true, Ok(OnPath::Added));
+        assert!(asked.is_empty(), "an update changed the PATH");
+        assert_eq!(hint, None);
+        let (hint, asked, _) = on(&options(&home), false, Ok(OnPath::Added));
+        assert!(asked.is_empty());
+        assert_eq!(hint, None);
+
+        // Where it cannot be put there, that is said.
+        let (hint, _, said) = on(&opts, false, Err("no".into()));
+        assert_eq!(hint, None);
+        assert!(
+            format!("{said:?}").contains("could not update PATH"),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn an_update_leaves_the_path_alone_unless_it_is_the_first_install() {
+        let home = meadowup::scratch_dir("meadowup-changed-path").unwrap();
+        let opts = Options {
+            modify_path: true,
+            ..options(&home)
+        };
+        let on = |updating: bool, new_here: bool| {
+            let mut asked = 0;
+            let on_path = changed_path(
+                updating,
+                new_here,
+                &opts,
+                &mut |_: &Path| {
+                    asked += 1;
+                    Ok(OnPath::Added)
+                },
+                &mut |_| {},
+            );
+            (on_path, asked)
+        };
+        // An install, first or not, puts `bin` on the PATH.
+        assert_eq!(on(false, true), (Some(true), 1));
+        assert_eq!(on(false, false), (Some(true), 1));
+        // An update of what was in bin already leaves it alone.
+        assert_eq!(on(true, false), (None, 0));
+        // `meadowup update` in an empty home installs: that does.
+        assert_eq!(on(true, true), (Some(true), 1));
     }
 }

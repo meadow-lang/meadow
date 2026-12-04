@@ -187,9 +187,10 @@ pub fn install(archive: &Archive, bin: &Path) -> Result<Vec<Placed>, String> {
                 "meadow".to_string(),
                 place(&parts.meadow, &bin.join(meadow_name()))?,
             ));
-            // A toolchain's, from an install before this one.
-            remove(&bin.join(rust_name()));
-            remove(&bin.join(host_name()));
+            // A toolchain's, from an install before this one: unused by this
+            // meadow, so one that cannot be taken away does no harm.
+            let _ = remove(&bin.join(rust_name()));
+            let _ = remove(&bin.join(host_name()));
             remove_dir(&bin.join(LIB))?;
         }
         Some((host, lib)) => {
@@ -205,7 +206,11 @@ pub fn install(archive: &Archive, bin: &Path) -> Result<Vec<Placed>, String> {
                     "meadow-rust".to_string(),
                     place(rust, &bin.join(rust_name()))?,
                 )),
-                None => remove(&bin.join(rust_name())),
+                // A Rust front end an earlier release left is unused by this
+                // one, and one that cannot be taken away does no harm.
+                None => {
+                    let _ = remove(&bin.join(rust_name()));
+                }
             }
             placed.push((
                 "meadow".to_string(),
@@ -232,10 +237,23 @@ pub fn place(from: &Path, dest: &Path) -> Result<u64, String> {
 }
 
 /// Take `file` away, or move it aside where it is in use.
-pub fn remove(file: &Path) {
-    if let Some(backup) = crate::displace(file) {
-        let _ = std::fs::remove_file(backup);
+///
+/// Moving it aside fails where what was moved aside before is still there
+/// and cannot be replaced -- on Windows, the image of a program still
+/// running from it. Then `file` itself is not that program, and is deleted
+/// where it is. What cannot be taken away either way is the error.
+pub fn remove(file: &Path) -> Result<(), String> {
+    match crate::displace(file) {
+        Some(backup) => {
+            let _ = std::fs::remove_file(backup);
+        }
+        None if std::fs::symlink_metadata(file).is_ok() => {
+            std::fs::remove_file(file)
+                .map_err(|e| format!("could not remove {}: {e}", file.display()))?;
+        }
+        None => {}
     }
+    Ok(())
 }
 
 /// What the name of a directory moved aside to be removed has in it, after

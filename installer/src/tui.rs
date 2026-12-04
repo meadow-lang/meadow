@@ -27,6 +27,7 @@
 //! comes out, and what it draws is drawn on any ratatui backend -- which is
 //! how it is tested.
 
+use crate::OnPath;
 use crate::lang::Lang;
 use crate::release::{Download, GitHub, Releases};
 use crate::toolchains::{self, Build, Manager, Note, Request};
@@ -158,26 +159,33 @@ fn installed(
     for n in &out.notes {
         note(Note::Info(n.clone()));
     }
-    if !out.changed {
-        return Ok(format!("{name} unchanged - {}", out.build.describe()));
-    }
     let bin = crate::bin_dir(home);
+    if !out.changed {
+        // Nothing to put in place, but `bin` still goes on the PATH where it
+        // is not, as the command line's install does -- not an update's,
+        // which leaves the PATH as the person left it (`changes_path`).
+        let mut said = format!("{name} unchanged - {}", out.build.describe());
+        if crate::changes_path(updating, false)
+            && crate::put_on_path(&bin, finish.modify_path, note) == OnPath::Added
+        {
+            said.push('\n');
+            said.push_str(&crate::closing_hint(
+                true,
+                cfg!(windows),
+                name,
+                &crate::env_file(home),
+                &bin,
+            ));
+        }
+        return Ok(said);
+    }
     if finish.place_self && !out.meadowup && crate::install_self(&bin)? {
         note(Note::Info("installing component 'meadowup'".to_string()));
     }
-    let on_path = finish.modify_path
-        && match crate::path::add(&bin) {
-            Ok(added) => {
-                if added {
-                    note(Note::Info(format!("added {} to your PATH", bin.display())));
-                }
-                true
-            }
-            Err(e) => {
-                note(Note::Warn(format!("could not update PATH: {e}")));
-                false
-            }
-        };
+    // An update of a language already in `bin` leaves the PATH alone, and
+    // says nothing of it.
+    let on_path = crate::changes_path(updating, first)
+        && crate::put_on_path(&bin, finish.modify_path, note).is_on();
     for gone in &out.removed {
         note(Note::Info(format!(
             "removed {name} {gone}, which this replaces"
