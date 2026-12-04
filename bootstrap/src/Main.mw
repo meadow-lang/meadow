@@ -26,6 +26,7 @@ mod Cek
 mod Syntax
 mod Parse
 mod Outline
+mod TypeMap
 mod Fixity
 mod Unit
 mod Compiler
@@ -44,7 +45,7 @@ mod Channel
 use Lingua (cli!)
 use MeadowBoot.Lex (lex, dump)
 use MeadowBoot.Repl (runPrompt)
-use MeadowBoot.Lsp (serveServer, checkPaths)
+use MeadowBoot.Lsp (serveServer, checkPaths, typesOfFile)
 use MeadowBoot.Dap (debugAdapter)
 use MeadowBoot.Core (program, erase, linkedUnits, CoreProgram, coreFilePackage)
 use MeadowBoot.Expand (Call, readRound, writeAnswers, callText, seenAfter)
@@ -444,6 +445,20 @@ cli! {
             value
             "BYTES"
       }
+    | types
+      "Write a file's declarations, names and expressions with their types as JSON, `meadow-types/1` (`src/TypeMap.mw`): each declaration's type by its `meadow-syntax/1` id, each name by the declaration it means, each call and its arguments, each expression's type, and what is wrong in it. The file is studied with its package, as the language server studies it"
+      {
+        file
+          : String
+            "the file; with `--stdin`, the name the output gives it, and where it is studied as being"
+        json : Flag "Write JSON: the one format there is, and what is written without it"
+        stdin
+          : Option
+            Int
+            "Read the source from standard input, exactly BYTES bytes of UTF-8: an editor's buffer, saved or not"
+            value
+            "BYTES"
+      }
     | fixity
       "Group each file's operators by every fixity its unit knows, and write how each chain grouped"
       {
@@ -580,6 +595,7 @@ fun run (every : CliOptions) (cli : Cli) =
   | Cli.Eval r -> finish (V.foldl (\ok p -> evalFile p and ok) True r.files)
   | Cli.Parse r -> finish (V.foldl (\ok p -> parseFile p and ok) True r.files)
   | Cli.Syntax r -> syntaxFile r.file r.stdin
+  | Cli.Types r -> typesFile r.file r.stdin
   | Cli.Fixity r -> finish (fixityFiles r.files)
   | Cli.Rename r -> finish (renameFiles r.files)
   | Cli.Infer r -> finish (inferFiles r.files)
@@ -1597,11 +1613,23 @@ fun parseFile (path : String) : Bool ! { Fs, Console | e } =
        | Err _ -> (let u = writeOutput "== ${path}\nparse failed\n" in True))
 
 -- `path`'s syntax tree as JSON (`Outline`), on one line: of the file, or
--- of `bytes` bytes of standard input named `path`. Whatever is wrong in the
--- source is in what is written; a source that cannot be read, or is not
--- UTF-8, fails with status 1, and a count that is negative, or more than
--- `mostRead`, is a mistake on the command line, status 2.
+-- of `bytes` bytes of standard input named `path`.
 fun syntaxFile (path : String) (bytes : Maybe Int) =
+  sourceWritten path bytes (\text -> Ok (syntaxText path text))
+
+-- `path`'s declarations, names and expressions, typed, as JSON (`TypeMap`),
+-- on one line: of the file, or of `bytes` bytes of standard input, studied
+-- as the file at `path` in its package.
+fun typesFile (path : String) (bytes : Maybe Int) =
+  sourceWritten path bytes (\text -> typesOfFile path text)
+
+-- What `write` makes of the source at `path`, or of `bytes` bytes of
+-- standard input, written on a line of its own. Whatever is wrong in the
+-- source is in what is written; a source that cannot be read, or is not
+-- UTF-8, or that `write` can make nothing of, fails with status 1, and a
+-- count that is negative, or more than `mostRead`, is a mistake on the
+-- command line, status 2.
+fun sourceWritten (path : String) (bytes : Maybe Int) write =
   match bytes with
   | Just n if n < 0 or not (countAsWritten n) ->
       (let u =
@@ -1623,7 +1651,10 @@ fun syntaxFile (path : String) (bytes : Maybe Int) =
       in
       (match source with
        | Err why -> (let u = writeError "meadowboot: cannot read ${path}: ${why}\n" in exit 1)
-       | Ok text -> writeOutput (syntaxText path text ++ "\n"))
+       | Ok text ->
+           (match write text with
+            | Ok written -> writeOutput (written ++ "\n")
+            | Err why -> (let u = writeError "meadowboot: ${why}\n" in exit 1)))
 
 -- What `--stdin` was given, as it was written: the argument after it, or
 -- what follows its `=`. The command line is read as `cli!` reads it: a `--`
