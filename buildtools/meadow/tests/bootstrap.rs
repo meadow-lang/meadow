@@ -6805,7 +6805,7 @@ pattern Zero = 0
 /// a file's declarations, names, calls and expressions with their types, by
 /// the spans and ids `meadow-syntax/1` gives them.
 mod types_json {
-    use super::{meadow, meadowboot_exe, repo};
+    use super::{meadow, meadowboot_exe, plain_command, repo};
     use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::ffi::OsStr;
@@ -6852,7 +6852,7 @@ fun main () =
     /// sources and `meadow` where the other bootstrap tests have them, and
     /// its scratch files -- a package made for a file of none -- in `dir`.
     fn command(sub: &str, dir: &Path) -> Command {
-        let mut c = Command::new(meadowboot_exe());
+        let mut c = plain_command(meadowboot_exe());
         c.arg(sub)
             .current_dir(dir)
             .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
