@@ -1676,7 +1676,9 @@ const IDYLL_NIGHTLY: &str = "nightly-2026-12-01-5678def";
 /// A program running from `file`, as an `idyll` someone is using is: on
 /// Windows its image can be renamed but neither deleted nor replaced while
 /// it runs. `file` is made a copy of Windows' `PING.EXE`, which is kept
-/// waiting; it is stopped -- by its own handle -- when this is dropped.
+/// waiting; it is stopped -- by its own handle -- when this is dropped, and
+/// stops by itself within 20 seconds in any case: a child another test
+/// starts at the same time may inherit one of its handles and wait on it.
 #[cfg(windows)]
 struct Running(std::process::Child);
 
@@ -1693,7 +1695,7 @@ impl Running {
         let ping = Path::new(&root).join("System32").join("PING.EXE");
         std::fs::copy(&ping, file).unwrap();
         let child = std::process::Command::new(file)
-            .args(["-n", "120", "127.0.0.1"])
+            .args(["-n", "20", "127.0.0.1"])
             .current_dir(cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1766,6 +1768,11 @@ fn an_idyll_that_cannot_leave_bin_is_said() {
     h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_STABLE, false))
         .unwrap();
     assert!(h.said().contains("still on your PATH"), "{}", h.said());
+    assert!(
+        h.said().contains("`meadowup remove idyll legacy`"),
+        "{}",
+        h.said()
+    );
     drop(held);
 }
 
@@ -1786,6 +1793,11 @@ fn an_idyll_that_cannot_leave_bin_is_said() {
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     done.unwrap();
     assert!(h.said().contains("still on your PATH"), "{}", h.said());
+    assert!(
+        h.said().contains("`meadowup remove idyll legacy`"),
+        "{}",
+        h.said()
+    );
 }
 
 /// A failed remove changes nothing: the default, what is in bin, and the
@@ -1828,4 +1840,66 @@ fn a_remove_that_cannot_move_the_toolchain_aside_changes_nothing() {
     let done = h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_NIGHTLY, false));
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_unchanged_after_a_failed_remove(&h, done);
+}
+
+/// What is left after a remove whose promotion failed, and how `meadowup
+/// default` puts it right: the one to take the removed one's place is the
+/// default named -- never the removed one, taken for one only in `bin` --
+/// and once `bin` can be written, `default` puts it there.
+fn assert_promotion_put_right(fake: &Fake, h: &mut Home, done: Result<(), String>) {
+    let err = done.unwrap_err();
+    assert!(
+        err.contains(&format!("`meadowup default idyll {IDYLL_STABLE}`")),
+        "{err}"
+    );
+    assert_eq!(h.names(Lang::Idyll), [IDYLL_STABLE]);
+    assert_eq!(h.default_name(Lang::Idyll).as_deref(), Some(IDYLL_STABLE));
+    h.run(fake, |m| m.set_default(Lang::Idyll, IDYLL_STABLE))
+        .unwrap();
+    assert_eq!(
+        read(&h.bin().join(exe("idyll"))),
+        "idyll stable 0.1.0-alpha 2026-11-30 1234abc"
+    );
+    assert!(!toolchain_dir(&h.home, Lang::Idyll, "legacy").exists());
+    assert_eq!(h.names(Lang::Idyll), [IDYLL_STABLE]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_remove_whose_promotion_fails_names_the_next_default_and_default_puts_it_in_bin() {
+    use std::os::unix::fs::PermissionsExt;
+    let (fake, mut h) = two_idylls("idyll-promotion-fails");
+    let bin = h.bin();
+    let set = |mode| {
+        std::fs::set_permissions(
+            bin.join(exe("idyll")),
+            std::fs::Permissions::from_mode(mode),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(mode | 0o111)).unwrap();
+    };
+    set(0o444);
+    if std::fs::write(bin.join("probe"), "").is_ok() {
+        set(0o644);
+        return; // run as root
+    }
+    let done = h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_NIGHTLY, false));
+    set(0o644);
+    assert_promotion_put_right(&fake, &mut h, done);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_remove_whose_promotion_fails_names_the_next_default_and_default_puts_it_in_bin() {
+    let (fake, mut h) = two_idylls("idyll-promotion-fails");
+    let in_bin = h.bin().join(exe("idyll"));
+    // The idyll in bin, and one moved aside before it, both running: the
+    // one cannot be moved aside nor replaced.
+    let held = (
+        Running::from(&in_bin),
+        Running::from(&crate::backup_path(&in_bin)),
+    );
+    let done = h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_NIGHTLY, false));
+    drop(held);
+    assert_promotion_put_right(&fake, &mut h, done);
 }

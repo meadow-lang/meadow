@@ -733,3 +733,40 @@ fn an_update_that_changes_nothing_leaves_the_path_as_it_is() {
     assert!(!crate::path::fake::finds(&bin), "an update put bin back");
     assert!(!elsewhere.join(".profile").exists());
 }
+
+#[test]
+fn an_update_that_brings_a_newer_build_leaves_the_path_as_it_is() {
+    let fake = Fake::new();
+    fake.idyll(
+        "v0.1.0-alpha",
+        "stable 0.1.0-alpha 2026-11-30 1234abc",
+        None,
+    );
+    let user = scratch_dir("meadowup-tui-update-newer").unwrap();
+    let home = user.join(".meadow");
+    let bin = crate::bin_dir(&home);
+    crate::path::fake::set_up("", &user, Some("/bin/sh"));
+    run_on_path(&home, &fake, install_idyll(None)).unwrap();
+    // Taken off the PATH since; then a newer build is published.
+    let elsewhere = scratch_dir("meadowup-tui-update-newer2").unwrap();
+    crate::path::fake::set_up("", &elsewhere, Some("/bin/sh"));
+    fake.idyll(
+        "v0.1.0-alpha",
+        "stable 0.1.0-alpha 2026-12-02 5678def",
+        None,
+    );
+    let done = run_on_path(&home, &fake, Op::Update { lang: Lang::Idyll }).unwrap();
+    assert_eq!(
+        done,
+        "idyll updated - stable 0.1.0-alpha 2026-12-02 5678def"
+    );
+    assert!(!crate::path::fake::finds(&bin), "an update put bin back");
+    assert!(!elsewhere.join(".profile").exists());
+
+    // An update into a home with nothing in it installs, and that does.
+    let fresh = scratch_dir("meadowup-tui-update-fresh").unwrap();
+    let home = fresh.join(".meadow");
+    crate::path::fake::set_up("", &fresh, Some("/bin/sh"));
+    run_on_path(&home, &fake, Op::Update { lang: Lang::Idyll }).unwrap();
+    assert!(crate::path::fake::finds(&crate::bin_dir(&home)));
+}

@@ -361,6 +361,8 @@ fn install(
     let exe = bin.join(lang.exe());
     let before = version_of(&exe);
     let first = !bin.join(exe_name()).exists();
+    // Whether this puts the language in `bin` for the first time.
+    let new_here = std::fs::symlink_metadata(&exe).is_err();
     // `--from` fetches nothing, so it needs no published build for here.
     let target = match &opts.from {
         Some(_) => meadowup::target_triple().unwrap_or("unknown"),
@@ -405,8 +407,8 @@ fn install(
     }
     // Whether `bin` was put on the PATH, or was there already: if not,
     // what is said at the end says to put it there, and not to source an
-    // `env` that may not be meadowup's.
-    let on_path = meadowup::put_on_path(&bin, opts.modify_path, &mut sayer()).is_on();
+    // `env` that may not be meadowup's. `None` where the PATH was left alone.
+    let on_path = changed_path(updating, new_here, opts, &mut path::add, &mut sayer());
     for name in &out.removed {
         ui::info(format!(
             "removed {} {name}, which this replaces",
@@ -451,7 +453,9 @@ fn install(
         println!("  meadowup update          bring the toolchain up to date");
         println!();
     }
-    if before.is_none() {
+    if before.is_none()
+        && let Some(on_path) = on_path
+    {
         println!(
             "{}",
             closing_hint(
@@ -466,11 +470,31 @@ fn install(
     Ok(())
 }
 
+/// After an install that put something in place: `bin` on the PATH --
+/// through `add`, which is [`path::add`] but in a test -- unless this is an
+/// update of a language already in `bin` (`new_here` says it was not), which
+/// leaves the PATH as the person left it ([`meadowup::changes_path`]).
+/// Answers whether `bin` is on the PATH, or `None` where it was left alone.
+fn changed_path(
+    updating: bool,
+    new_here: bool,
+    opts: &Options,
+    add: &mut dyn FnMut(&Path) -> Result<OnPath, String>,
+    say: &mut dyn FnMut(Note),
+) -> Option<bool> {
+    if !meadowup::changes_path(updating, new_here) {
+        return None;
+    }
+    let bin = bin_dir(&opts.home);
+    Some(meadowup::put_on_path_with(&bin, opts.modify_path, add, say).is_on())
+}
+
 /// After an install that found everything in place: nothing to put there,
 /// but `bin` still goes on the PATH where it is not -- through `add`, which
 /// is [`path::add`] but in a test -- as an install leaves the language on it,
 /// whatever an earlier one did. Not on an update, which leaves the PATH as
-/// the person left it. Answers what is said last, where `bin` was put on the
+/// the person left it ([`meadowup::changes_path`]: what is unchanged was in
+/// `bin` already). Answers what is said last, where `bin` was put on the
 /// PATH just now.
 fn unchanged_path(
     lang: Lang,
@@ -479,7 +503,7 @@ fn unchanged_path(
     add: &mut dyn FnMut(&Path) -> Result<OnPath, String>,
     say: &mut dyn FnMut(Note),
 ) -> Option<String> {
-    if updating {
+    if !meadowup::changes_path(updating, false) {
         return None;
     }
     let bin = bin_dir(&opts.home);
@@ -1171,5 +1195,35 @@ mod tests {
             format!("{said:?}").contains("could not update PATH"),
             "{said:?}"
         );
+    }
+
+    #[test]
+    fn an_update_leaves_the_path_alone_unless_it_is_the_first_install() {
+        let home = meadowup::scratch_dir("meadowup-changed-path").unwrap();
+        let opts = Options {
+            modify_path: true,
+            ..options(&home)
+        };
+        let on = |updating: bool, new_here: bool| {
+            let mut asked = 0;
+            let on_path = changed_path(
+                updating,
+                new_here,
+                &opts,
+                &mut |_: &Path| {
+                    asked += 1;
+                    Ok(OnPath::Added)
+                },
+                &mut |_| {},
+            );
+            (on_path, asked)
+        };
+        // An install, first or not, puts `bin` on the PATH.
+        assert_eq!(on(false, true), (Some(true), 1));
+        assert_eq!(on(false, false), (Some(true), 1));
+        // An update of what was in bin already leaves it alone.
+        assert_eq!(on(true, false), (None, 0));
+        // `meadowup update` in an empty home installs: that does.
+        assert_eq!(on(true, true), (Some(true), 1));
     }
 }

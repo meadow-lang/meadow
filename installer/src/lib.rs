@@ -821,7 +821,16 @@ pub mod path {
         /// holding entries like `%JAVA_HOME%\bin`, and reading it through an API that
         /// expands those would bake the expansion in permanently.
         pub fn add(dir: &Path) -> Result<crate::OnPath, String> {
-            let dir = dir.to_string_lossy().to_string();
+            let dir = dir
+                .to_str()
+                .ok_or_else(|| {
+                    format!(
+                        "{} is not a name the PATH can hold as it is: set MEADOW_HOME to a \
+                         directory whose name is",
+                        dir.display()
+                    )
+                })?
+                .to_string();
             fits(&dir)?;
             let (value, kind) = read()?;
             if entries(&value).any(|e| eq_path(e, &dir)) {
@@ -835,17 +844,27 @@ pub mod path {
         }
 
         /// Refuse a directory the user `PATH` cannot hold as it is: one with
-        /// a `;` in it would be read as two entries, and one with a `%` --
-        /// in a value that is, or would become, `REG_EXPAND_SZ` -- as a
-        /// variable to expand.
+        /// a `;` in it would be read as two entries, and one with a
+        /// `%name%` in it -- in a value that is, or would become,
+        /// `REG_EXPAND_SZ` -- as a variable to expand. A lone `%`, or `%%`,
+        /// is read as it is.
         pub(crate) fn fits(dir: &str) -> Result<(), String> {
-            match dir.chars().find(|c| matches!(c, ';' | '%')) {
-                Some(c) => Err(format!(
-                    "{dir} has a `{c}` in it, which the PATH would not read as part of a \
+            let refuse = |what: &str| {
+                Err(format!(
+                    "{dir} has {what} in it, which the PATH would not read as part of a \
                      directory: set MEADOW_HOME to a directory without one"
-                )),
-                None => Ok(()),
+                ))
+            };
+            if dir.contains(';') {
+                return refuse("a `;`");
             }
+            // Between two `%`s, a name: any part but the first and last of
+            // what `%` splits it into that is not empty.
+            let parts: Vec<&str> = dir.split('%').collect();
+            if parts.len() > 2 && parts[1..parts.len() - 1].iter().any(|p| !p.is_empty()) {
+                return refuse("a `%name%`");
+            }
+            Ok(())
         }
 
         /// Remove `dir` from the user `PATH`. `Ok(false)` if it was not there — in
@@ -1056,11 +1075,15 @@ pub mod path {
             )
         }
 
-        /// Whether `text` names `env`: as a line meadowup writes now does,
-        /// quoted for the shell, or as one it wrote before did.
-        fn names_env(text: &str, env: &Path) -> bool {
+        /// Whether `line` is one that sources `env`, and that one only: as
+        /// meadowup writes it now, quoted for the shell, or as it wrote it
+        /// before, in double quotes. The whole line, and not a part of it:
+        /// the `env` of a home whose path ends with this one's path is
+        /// another file.
+        pub(crate) fn sources_env(line: &str, env: &Path) -> bool {
             let raw = env.display().to_string();
-            text.contains(&raw) || text.contains(&crate::sh_quote(&raw))
+            let line = line.trim();
+            line == format!(". {}", crate::sh_quote(&raw)) || line == format!(". \"{raw}\"")
         }
 
         const MARK: &str = "# added by the meadow installer";
@@ -1073,13 +1096,24 @@ pub mod path {
             let file = env_file(home);
             let bin = bin_dir(home);
             // `PATH` separates its directories with `:`, so one with a `:`
-            // in it cannot be on it.
-            if bin.to_string_lossy().contains(':') {
-                return Err(format!(
-                    "{} has a `:` in it, which the PATH would read as two directories: set \
-                     MEADOW_HOME to a directory without one",
+            // in it cannot be on it; a line break would end the line a
+            // profile sources `env` with part way; and a name that is not
+            // UTF-8 would be written as what it is not.
+            let refuse = |what: &str| {
+                Err(format!(
+                    "{} has {what} in it, which the PATH or a shell profile cannot hold as \
+                     it is: set MEADOW_HOME to a directory without one",
                     bin.display()
-                ));
+                ))
+            };
+            let Some(name) = bin.to_str() else {
+                return refuse("what is not UTF-8");
+            };
+            if name.contains(':') {
+                return refuse("a `:`");
+            }
+            if name.contains(['\n', '\r']) {
+                return refuse("a line break");
             }
             // Written through, a link would make or replace a file
             // elsewhere: in the user's dotfiles, or another home's `env`.
@@ -1140,10 +1174,7 @@ pub mod path {
         pub(crate) fn sourced_in(dir: &Path, profiles: &[std::path::PathBuf]) -> bool {
             let env = env_file(dir.parent().unwrap_or(dir));
             profiles.iter().any(|p| {
-                std::fs::read_to_string(p).is_ok_and(|t| {
-                    t.lines()
-                        .any(|l| !l.trim_start().starts_with('#') && names_env(l, &env))
-                })
+                std::fs::read_to_string(p).is_ok_and(|t| t.lines().any(|l| sources_env(l, &env)))
             })
         }
 
@@ -1188,7 +1219,7 @@ pub mod path {
                     continue;
                 }
                 let had = std::fs::read_to_string(profile).unwrap_or_default();
-                if names_env(&had, &env) {
+                if had.lines().any(|l| sources_env(l, &env)) {
                     continue;
                 }
                 let mut f = std::fs::OpenOptions::new()
@@ -1256,7 +1287,7 @@ pub mod path {
                 let mut i = 0;
                 while i < lines.len() {
                     let ours = lines[i].trim() == MARK
-                        && lines.get(i + 1).is_some_and(|l| names_env(l, &env));
+                        && lines.get(i + 1).is_some_and(|l| sources_env(l, &env));
                     if ours {
                         // And the blank line put ahead of the comment.
                         if kept.last().is_some_and(|l| l.trim().is_empty()) {
@@ -1275,8 +1306,11 @@ pub mod path {
                 // A profile meadowup made -- its first line is meadowup's
                 // comment, where one it added to has what was there before
                 // it, or at least the blank line put ahead of the comment --
-                // and that holds nothing else, goes.
-                let made = lines.first().is_some_and(|l| l.trim() == MARK);
+                // and that holds nothing else, goes. Not a link, which
+                // meadowup never makes: a profile kept in the person's
+                // dotfiles is written through, as one meadowup added to.
+                let made = lines.first().is_some_and(|l| l.trim() == MARK)
+                    && std::fs::symlink_metadata(profile).is_ok_and(|m| m.is_file());
                 if made && kept.iter().all(|l| l.trim().is_empty()) {
                     match std::fs::remove_file(profile) {
                         Ok(()) => touched = true,
@@ -1398,6 +1432,15 @@ impl OnPath {
     pub fn is_on(self) -> bool {
         self != OnPath::Not
     }
+}
+
+/// Whether what is done after putting a toolchain in place changes the
+/// `PATH`: an install's does, and an update's only where it put the language
+/// in `bin` for the first time (`first`) -- `meadowup update` in a home with
+/// nothing in it installs meadow. Otherwise an update leaves the `PATH` as
+/// the person left it.
+pub fn changes_path(updating: bool, first: bool) -> bool {
+    !updating || first
 }
 
 /// Put `bin` on the `PATH` after an install, where `modify_path` says to,
@@ -1790,7 +1833,7 @@ mod put_on_path_tests {
 
 #[cfg(all(test, not(windows)))]
 mod unix_path_tests {
-    use super::path::imp::{add_for, made_in, profiles_in, remove_for};
+    use super::path::imp::{add_for, made_in, profiles_in, remove_for, sources_env};
     use super::{Scratch, bin_dir, env_file, scratch_dir};
 
     /// A pretend home directory, with the profiles that exist in it named.
@@ -2032,6 +2075,101 @@ mod unix_path_tests {
         assert_eq!(
             std::fs::read_to_string(shell_home.join(".profile")).unwrap(),
             "# something that was already here\n"
+        );
+    }
+
+    #[test]
+    fn a_home_whose_path_has_a_line_break_or_is_not_utf8_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let shell_home = home("unholdable", &[".profile"]);
+        let odd = std::ffi::OsStr::from_bytes(b"caf\xe9");
+        for (home, said) in [
+            (shell_home.join("a\nb"), "line break"),
+            (shell_home.join("a\rb"), "line break"),
+            (shell_home.join(odd), "UTF-8"),
+        ] {
+            let bin = bin_dir(&home);
+            let err =
+                add_for(&bin, &profiles_in(&shell_home), &made_in(&shell_home, None)).unwrap_err();
+            assert!(err.contains(said), "{err}");
+            assert!(!env_file(&home).exists());
+        }
+        assert_eq!(
+            std::fs::read_to_string(shell_home.join(".profile")).unwrap(),
+            "# something that was already here\n"
+        );
+    }
+
+    #[test]
+    fn only_a_line_that_sources_this_env_is_this_homes() {
+        let env = std::path::Path::new("/s/q/env");
+        assert!(sources_env(". '/s/q/env'", env));
+        assert!(
+            sources_env("  . \"/s/q/env\"  ", env),
+            "as meadowup wrote it before"
+        );
+        // Another home's, whose path ends with this one's.
+        assert!(!sources_env(". '/s/p/s/q/env'", env));
+        assert!(!sources_env(". \"/s/p/s/q/env\"", env));
+        assert!(!sources_env("# . '/s/q/env'", env));
+        assert!(!sources_env(". '/s/q/env' && rm -rf ~", env));
+    }
+
+    #[test]
+    fn a_home_inside_another_homes_path_is_told_apart_from_it() {
+        // B's path ends with A's: B = <S>/p<S>/q, A = <S>/q.
+        let shell_home = home("nested", &[".profile"]);
+        let s = shell_home.display().to_string();
+        let a = shell_home.join("q");
+        let b = std::path::PathBuf::from(format!("{s}/p{s}/q"));
+        let profiles = profiles_in(&shell_home);
+        assert!(add_for(&bin_dir(&b), &profiles, &[]).unwrap());
+        // A is added, not taken to be there already.
+        assert!(
+            add_for(&bin_dir(&a), &profiles, &[]).unwrap(),
+            "A was taken to be on the PATH"
+        );
+        let text = std::fs::read_to_string(shell_home.join(".profile")).unwrap();
+        for home in [&a, &b] {
+            let line = format!(". '{}'", env_file(home).display());
+            assert_eq!(text.lines().filter(|l| *l == line).count(), 1, "{text}");
+        }
+        // Taking A away leaves B's line.
+        assert!(remove_for(&bin_dir(&a), &profiles).unwrap());
+        let text = std::fs::read_to_string(shell_home.join(".profile")).unwrap();
+        assert!(
+            text.contains(&format!(". '{}'", env_file(&b).display())),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&format!(". '{}'\n", env_file(&a).display())),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_made_profile_kept_as_a_link_is_written_through_not_deleted() {
+        // A profile made by meadowup, then moved into the person's dotfiles
+        // and linked back, as stow does.
+        let shell_home = home("stowed", &[]);
+        let meadow_home = shell_home.join(".meadow");
+        let bin = bin_dir(&meadow_home);
+        let profiles = profiles_in(&shell_home);
+        add_for(&bin, &profiles, &made_in(&shell_home, None)).unwrap();
+        let dotfiles = shell_home.join("dotfiles");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let target = dotfiles.join("profile");
+        std::fs::rename(shell_home.join(".profile"), &target).unwrap();
+        std::os::unix::fs::symlink(&target, shell_home.join(".profile")).unwrap();
+        assert!(remove_for(&bin, &profiles).unwrap());
+        assert!(
+            std::fs::symlink_metadata(shell_home.join(".profile")).is_ok(),
+            "the link was deleted"
+        );
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(
+            !text.contains(&env_file(&meadow_home).display().to_string()),
+            "{text}"
         );
     }
 
@@ -2358,5 +2496,20 @@ mod windows_path_tests {
             add(std::path::Path::new(r"D:\fine\.meadow\bin")).unwrap(),
             super::OnPath::Added
         );
+    }
+
+    #[test]
+    fn only_a_percent_pair_with_a_name_between_is_refused() {
+        use super::path::imp::fits;
+        for fine in [
+            r"D:\100%\.meadow\bin",
+            r"D:\a%%b\.meadow\bin",
+            r"D:\a%b\.meadow\bin",
+        ] {
+            assert_eq!(fits(fine), Ok(()), "{fine}");
+        }
+        for bad in [r"D:\a%PATH%b\.meadow\bin", r"D:\%x%\bin", r"D:\a;b\bin"] {
+            assert!(fits(bad).is_err(), "{bad}");
+        }
     }
 }
