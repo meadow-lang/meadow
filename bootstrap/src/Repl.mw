@@ -46,7 +46,8 @@ use Lingua.Green (Green)
 use Lingua.Make (Given, unitImports, unitOut)
 use Lingua.Lang (Meta)
 use Lingua.Lang.Meta.*
-use Lingua.Diagnostic (errorAt, renderAll)
+use Lingua.Diagnostic (errorAt)
+use MeadowBoot.Paint (paint, promptColour, drawn, signature)
 use MeadowBoot.Syntax (Surface, parseSurface)
 use MeadowBoot.Parse (checkedTree)
 use MeadowBoot.Compiler (
@@ -158,7 +159,10 @@ record Library = {
   tour : Ref (Maybe Int),
   tried : Ref Int,
   last : Ref (Maybe (String, Int)),
-  line : Ref Int
+  line : Ref Int,
+  -- Whether what the prompt writes is coloured (`Paint.promptColour`),
+  -- decided once, as the Rust prompt decides it.
+  colour : Bool
 }
 
 -- A session: the standard library built where the prompt's entries are
@@ -185,7 +189,8 @@ record Library = {
        tour = newRef None,
        tried = newRef 0,
        last = newRef None,
-       line = newRef 1
+       line = newRef 1,
+       colour = promptColour ()
      }
 
 -- Where the prompt's units are made: a package of its own in the scratch
@@ -537,7 +542,8 @@ fun handled (s : Session) (input : String) (mode : Mode) (timed : Bool) say =
   | Parsed.Wrong errs ->
       say
         (wrongPart
-           (renderAll
+           (drawn
+              s.colour
               "repl"
               input
               (V.map (\e -> errorAt (Meta (fst e) (fst e + 1)) (snd e)) (V.take errs 1))))
@@ -565,7 +571,7 @@ fun handled (s : Session) (input : String) (mode : Mode) (timed : Bool) say =
             V.map (\w -> placedIn input (V.len uses) (stringByteLength ahead) shift w) done.wrong
           in
           let wrongly =
-            if V.isEmpty wrong then [] else [wrongPart (renderAll "repl" input wrong)]
+            if V.isEmpty wrong then [] else [wrongPart (drawn s.colour "repl" input wrong)]
           in
           let values = V.filter (\e -> isBinding e and seen done.interface e) done.exports in
           let label = if isExpr then Just (labelOf input) else None in
@@ -577,7 +583,12 @@ fun handled (s : Session) (input : String) (mode : Mode) (timed : Bool) say =
             V.map
               (\(e : Export) ->
                 Spoken.ToOut
-                  "${match label with | Just l -> l | None -> e.name} : ${match (named, label) with | (Just sc, _) -> sc | _ -> schemeOf e}")
+                  (signature
+                     s.colour
+                     (match label with | Just l -> l | None -> e.name)
+                     (match (named, label) with
+                      | (Just sc, _) -> sc
+                      | _ -> schemeOf e)))
               values
           in
           let hadError = not (V.isEmpty wrong) in
@@ -832,7 +843,10 @@ fun runOn (s : Session) (h : Host) (program : String) (t0 : Int) (checked : Int)
        [
          said,
          Spoken.ToOut
-           "time: ${duration (checked + compiled + run)} (check ${duration checked}, compile ${duration compiled}, run ${duration run})"
+           (timing
+              s.colour
+              (duration (checked + compiled + run))
+              "check ${duration checked}, compile ${duration compiled}, run ${duration run}")
        ]
 
 -- The back end, loaded the first time it is wanted: `meadow-host`'s
@@ -980,8 +994,17 @@ fun onCek (s : Session) (k : Kept) (e : Export) (checked : Int) (timed : Bool) =
            [
              said,
              Spoken.ToOut
-               "time: ${duration (checked + t2 - t0)} (check ${duration checked}${if getRef s.engine == "cek" then "" else ", compile ${duration (t1 - t0)}"}, run ${duration (t2 - t1)})"
+               (timing
+                  s.colour
+                  (duration (checked + t2 - t0))
+                  "check ${duration checked}${if getRef s.engine == "cek" then "" else ", compile ${duration (t1 - t0)}"}, run ${duration (t2 - t1)}")
            ]
+
+-- `time: 12.3ms (check 1.20ms, compile 3.45ms, run 7.65ms)`: the whole
+-- entry, then its parts -- coloured where `on` as the Rust prompt's
+-- `timing_line` is, the total bold and the parts dim.
+fun timing (on : Bool) (total : String) (parts : String) : String =
+  "${paint on "1" "time: ${total}"} ${paint on "2" "(${parts})"}"
 
 -- A time in nanoseconds as the Rust prompt writes one: three figures and
 -- its unit, `3.36ms`, `268µs` (`runtime::format_duration`).
@@ -1011,16 +1034,24 @@ def logo : String =
 
 -- What the prompt says when it starts: short, so that the name is still on
 -- the screen when the prompt is. Everything else is `:help`'s. The prompt
--- writes a line's end after it, which makes the blank line under it.
-def banner : String =
+-- writes a line's end after it, which makes the blank line under it. In
+-- the Rust prompt's colours where `on`: the logo bold green, the welcome
+-- bold, and the commands and keys bold cyan.
+fun bannerIn (on : Bool) : String =
+  let key = paint on "1;36" in
   S.join "\n" [
-    "", logo, "", "  Welcome to the Meadow interactive environment!", "",
-    "  :help commands and keys   :tour a tour   :q quit",
-    "  Tab completes   Ctrl+F finds a declaration   Ctrl+J starts a new line", ""
+    "",
+    paint on "1;32" logo,
+    "",
+    "  ${paint on "1" "Welcome to the Meadow interactive environment!"}",
+    "",
+    "  ${key ":help"} commands and keys   ${key ":tour"} a tour   ${key ":q"} quit",
+    "  ${key "Tab"} completes   ${key "Ctrl+F"} finds a declaration   ${key "Ctrl+J"} starts a new line",
+    ""
   ]
 
 -- What the prompt says when it begins: the banner.
-fun started (s : Session) (arg : String) : String = banner
+fun started (s : Session) (arg : String) : String = bannerIn s.colour
 
 -- The `:` commands, each as it is written and what it does.
 def commandList : [(String, String)] =
@@ -1044,24 +1075,28 @@ def commandList : [(String, String)] =
 
 fun padded (s : String) (width : Int) : String = s ++ S.repeat " " (max 0 (width - S.charLength s))
 
--- `:help`: every command, and the keys, at the length the banner is not.
-def helpText : String =
+-- `:help`: every command, and the keys, at the length the banner is not --
+-- coloured where `on` as the Rust prompt's is: each command bold cyan,
+-- padded first, and the keys cyan.
+fun helpIn (on : Bool) : String =
+  let command = paint on "1;36" in
+  let key = paint on "36" in
   S.join
     "\n"
     (V.concat [
-       ["", "  ${padded ":help" 17}  this"],
-       V.map (\c -> "  ${padded (fst c) 17}  ${snd c}") commandList,
+       ["", "  ${command (padded ":help" 17)}  this"],
+       V.map (\c -> "  ${command (padded (fst c) 17)}  ${snd c}") commandList,
        [
-         "", "  Tab completes names — values, types, constructors and `use` paths,",
+         "", "  ${command "Tab"} completes names — values, types, constructors and `use` paths,",
          "  each in the namespace the cursor is actually in.",
-         "  Ctrl+F finds a declaration — by name, or by a type like [a] -> Int.",
-         "  Multi-line: Alt+Enter / Ctrl+J insert a newline; an unfinished line (open bracket,",
+         "  ${command "Ctrl+F"} finds a declaration — by name, or by a type like ${key "[a] -> Int"}.",
+         "  ${paint on "1" "Multi-line"}: ${key "Alt+Enter"} / ${key "Ctrl+J"} insert a newline; an unfinished line (open bracket,",
          "  dangling operator, trailing `\\`, a signature, `| ...` arms) keeps reading.",
          "  End a multi-line entry with a blank line."
        ],
        (if hostOs == "macos" then
           [
-            "  On macOS: Ctrl+J always works. Option+Return (Alt+Enter) does once the terminal",
+            "  On macOS: ${key "Ctrl+J"} always works. ${key "Option+Return"} (${key "Alt+Enter"}) does once the terminal",
             "  sends Option as Meta: Terminal > Settings > Profiles > Keyboard >",
             "  \"Use Option as Meta key\"; in iTerm2, Profiles > Keys > Left Option: Esc+;",
             "  in VS Code's terminal, the setting `terminal.integrated.macOptionIsMeta`.",
@@ -1077,9 +1112,9 @@ def helpText : String =
 -- prompt's own.
 def sessionCommands =
   [
-    ("help", "", "this", \s rest -> Reply.Said helpText),
-    ("h", "", "this", \s rest -> Reply.Said helpText),
-    ("?", "", "this", \s rest -> Reply.Said helpText),
+    ("help", "", "this", \(s : Session) rest -> Reply.Said (helpIn s.colour)),
+    ("h", "", "this", \(s : Session) rest -> Reply.Said (helpIn s.colour)),
+    ("?", "", "this", \(s : Session) rest -> Reply.Said (helpIn s.colour)),
     ("q", "", "quit", \s rest -> Reply.Leave ""),
     ("t", "<expr>", "type-check without evaluating", \s rest -> Reply.Entry ":t ${rest}"),
     (
@@ -1158,7 +1193,8 @@ fun listed (s : Session) =
            (\x ->
              match x with
              | (name, scheme, sh) ->
-                 if sh then "${name} : ${scheme}  (shadowed)" else "${name} : ${scheme}")
+                 if sh then paint s.colour "2" "${name} : ${scheme}  (shadowed)"
+                 else "${name} : ${scheme}")
            marked
        in S.join
             "\n"
@@ -1186,8 +1222,9 @@ fun sectionFirst (section : Int) : Maybe Int =
 fun heading (at : Int) : String =
   "Step ${show (at + 1)} of ${show (V.len steps)} — ${M.unwrapOr "" (M.map (\(st : Step) -> st.title) (V.get steps at))}"
 
--- What the tour has to offer: its sections, and where each begins.
-fun tourContents () : String =
+-- What the tour has to offer: its sections, and where each begins --
+-- coloured where `on` as the Rust prompt's is.
+fun tourContents (on : Bool) : String =
   let parts =
     V.concatMap
       (\section ->
@@ -1199,7 +1236,7 @@ fun tourContents () : String =
            | None -> []
            | Just first ->
                V.concat [
-                 ["  ${padded (sectionTitle section) 14} ${show (V.len these)} steps, from :tour ${show (first + 1)}"],
+                 ["  ${paint on "1;36" (padded (sectionTitle section) 14)} ${show (V.len these)} steps, from ${paint on "36" ":tour ${show (first + 1)}"}"],
                  V.map
                    (\i ->
                      "    ${padLeft (show (i + 1)) 3}. ${M.unwrapOr "" (M.map (\(st : Step) -> st.title) (V.get steps i))}")
@@ -1210,9 +1247,12 @@ fun tourContents () : String =
   in S.join
        "\n"
        (V.concat [
-          ["", "  A tour of the language", ""],
+          ["", "  ${paint on "1;32" "A tour of the language"}", ""],
           parts,
-          ["  :next starts at the beginning; :tour advanced goes straight to the second part.", ""]
+          [
+            "  ${paint on "36" ":next"} starts at the beginning; ${paint on "36" ":tour advanced"} goes straight to the second part.",
+            ""
+          ]
         ])
 
 fun padLeft (s : String) (width : Int) : String = S.repeat " " (max 0 (width - S.charLength s)) ++ s
@@ -1227,20 +1267,28 @@ fun showTour (s : Session) (at : Int) =
       S.join
         "\n"
         (V.concat [
-           ["", "  ${heading at}  (${sectionTitle step.section})", ""],
+           [
+             "",
+             "  ${paint s.colour "1;32" (heading at)}  ${paint s.colour "2" "(${sectionTitle step.section})"}",
+             ""
+           ],
            V.map (\l -> if S.isEmpty l then "" else "  ${l}") step.text,
            [""],
            V.map
-             (\i -> "  ${show (i + 1)}. ${V.getOr "" step.code i}")
+             (\i -> "  ${paint s.colour "1;36" "${show (i + 1)}."} ${V.getOr "" step.code i}")
              (V.range 0 (V.len step.code)),
-           ["", "  :try puts the next of those on the prompt, :next moves on, :back goes back.", ""]
+           [
+             "",
+             "  ${paint s.colour "36" ":try"} puts the next of those on the prompt, ${paint s.colour "36" ":next"} moves on, ${paint s.colour "36" ":back"} goes back.",
+             ""
+           ]
          ])
 
 fun tourCommand (s : Session) (rest : String) =
   if S.isEmpty rest then
     (match getRef s.tour with
      | Just at -> showTour s at
-     | None -> tourContents ())
+     | None -> tourContents s.colour)
   else if rest == "off" or rest == "end" then
     (let u = setRef s.tour None in "(the tour is over; everything you defined is still here)")
   else
@@ -1249,8 +1297,9 @@ fun tourCommand (s : Session) (rest : String) =
         (match sectionFirst section with
          | Just at -> showTour s at
          | None -> "(that section has no steps)")
-    | (_, Just n) -> if n >= 1 and n <= V.len steps then showTour s (n - 1) else tourContents ()
-    | _ -> tourContents ()
+    | (_, Just n) ->
+        if n >= 1 and n <= V.len steps then showTour s (n - 1) else tourContents s.colour
+    | _ -> tourContents s.colour
 
 fun sectionOf (at : Int) : Int = M.unwrapOr 0 (M.map (\(st : Step) -> st.section) (V.get steps at))
 
