@@ -6524,42 +6524,125 @@ fun main () =
         deep_json(&out.stdout).expect("the syntax tree")
     }
 
-    /// The spans of a syntax tree's nodes and tokens, trivia left out: each
-    /// whole, and where each starts and ends.
+    /// What a syntax tree allows a span of `exprs` or `calls` to be: the
+    /// span of one of its nodes or tokens, trivia left out; or a run of the
+    /// operands of one chain of operators or pipeline -- the `Ops`, `AndE`,
+    /// `OrE`, `PipeL` or `Expr` it is a node of -- from the start of one
+    /// operand to the end of another; or, inside a macro call, whose
+    /// arguments the tree has only as tokens, a run of those tokens. And
+    /// where its brackets are, which a span must hold matched: bracket
+    /// tokens, so never one in a string, a character or a comment.
     struct Nodes {
         spans: HashSet<(usize, usize)>,
-        starts: HashSet<usize>,
-        ends: HashSet<usize>,
+        runs: HashSet<(usize, usize)>,
+        brackets: Vec<(usize, i32)>,
+        macros: Vec<(usize, usize)>,
+        token_starts: HashSet<usize>,
+        token_ends: HashSet<usize>,
     }
+
+    /// The kinds of node a chain of operators or a pipeline is: each child
+    /// but the first an operator and its operand.
+    const CHAINS: &[&str] = &["Ops", "AndE", "OrE", "PipeL", "Expr"];
 
     impl Nodes {
         fn of(tree: &Value) -> Nodes {
+            let real = |v: &Value| -> Vec<Value> {
+                v["children"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c.get("trivia") != Some(&Value::Bool(true)))
+                    .cloned()
+                    .collect()
+            };
             let mut n = Nodes {
                 spans: HashSet::new(),
-                starts: HashSet::new(),
-                ends: HashSet::new(),
+                runs: HashSet::new(),
+                brackets: Vec::new(),
+                macros: Vec::new(),
+                token_starts: HashSet::new(),
+                token_ends: HashSet::new(),
             };
             let mut todo = vec![tree];
             while let Some(v) = todo.pop() {
                 if v.get("trivia") == Some(&Value::Bool(true)) {
                     continue;
                 }
-                if let Some((a, b)) = span_of(&v["span"]) {
-                    n.spans.insert((a, b));
-                    n.starts.insert(a);
-                    n.ends.insert(b);
+                let Some((a, b)) = span_of(&v["span"]) else {
+                    continue;
+                };
+                n.spans.insert((a, b));
+                let kind = v["kind"].as_str().unwrap_or("");
+                if kind == "MacCall" || kind == "MacAtom" {
+                    n.macros.push((a, b));
+                }
+                if v.get("text").is_some() {
+                    n.token_starts.insert(a);
+                    n.token_ends.insert(b);
+                    match kind {
+                        "LParen" | "LBrack" | "LBrace" => n.brackets.push((a, 1)),
+                        "RParen" | "RBrack" | "RBrace" => n.brackets.push((a, -1)),
+                        _ => {}
+                    }
+                }
+                let kids = real(v);
+                if CHAINS.contains(&kind) && kids.len() > 1 {
+                    // Each part's operand: the first part is one; every
+                    // other is an operator and its operand, last.
+                    let starts: Vec<usize> = kids
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, k)| {
+                            if i == 0 {
+                                span_of(&k["span"]).map(|s| s.0)
+                            } else {
+                                real(k)
+                                    .last()
+                                    .and_then(|o| span_of(&o["span"]))
+                                    .map(|s| s.0)
+                            }
+                        })
+                        .collect();
+                    let ends: Vec<usize> = kids
+                        .iter()
+                        .filter_map(|k| span_of(&k["span"]).map(|s| s.1))
+                        .collect();
+                    for (i, s) in starts.iter().enumerate() {
+                        for e in ends.iter().skip(i) {
+                            n.runs.insert((*s, *e));
+                        }
+                    }
                 }
                 todo.extend(v["children"].as_array().into_iter().flatten());
             }
+            n.brackets.sort();
             n
         }
 
-        /// Whether `span` is a node's -- or, as the format allows of a run
-        /// of a chain of operators, starts where one starts and ends where
-        /// one ends.
+        /// Whether every bracket in `span` is matched in it.
+        fn balanced(&self, span: (usize, usize)) -> bool {
+            let from = self.brackets.partition_point(|b| b.0 < span.0);
+            let mut depth = 0;
+            for &(at, side) in &self.brackets[from..] {
+                if at >= span.1 {
+                    break;
+                }
+                depth += side;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            depth == 0
+        }
+
+        /// Whether the format allows `span`.
         fn allow(&self, span: (usize, usize)) -> bool {
-            self.spans.contains(&span)
-                || (self.starts.contains(&span.0) && self.ends.contains(&span.1))
+            let in_macro = self.macros.iter().any(|m| m.0 <= span.0 && span.1 <= m.1)
+                && self.token_starts.contains(&span.0)
+                && self.token_ends.contains(&span.1);
+            (self.spans.contains(&span) || self.runs.contains(&span) || in_macro)
+                && self.balanced(span)
         }
     }
 
@@ -7351,7 +7434,13 @@ fun usesBroken = broken 1
 
     impl Server {
         fn start(dir: &Path) -> Server {
+            Server::start_with(dir, &repo().join("lib").join("Std"))
+        }
+
+        /// A server given the standard library's sources at `std`.
+        fn start_with(dir: &Path, std: &Path) -> Server {
             let mut child = command("lsp", dir)
+                .env("MEADOWBOOT_STD", std)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -7527,6 +7616,135 @@ fun usesBroken = broken 1
         assert_eq!(decl(v, "value:double")["type"], "f -> f");
         assert!(decl(v, "value:oops")["type"].is_null());
         assert_eq!(decl(v, "value:area")["type"], "Shape -> Float");
+    }
+
+    /// A part is blanked only where blanking it is what puts the text
+    /// right: a line left unfinished blanks itself, not the declaration
+    /// before it, however the problem is said.
+    #[test]
+    fn an_unfinished_line_blanks_only_itself() {
+        let dir = meadow_scratch::scratch!("meadowboot-types-unfinished-{}", std::process::id());
+        for (i, rest) in ["", " x =", " = 1 +", " : Int ->"].iter().enumerate() {
+            let src = format!(
+                "fun good x = x + 1\n\nfun user = good 2\n\nfun typing{rest}\n\nfun later = user + 1\n"
+            );
+            let path = dir.join(format!("Unfinished{i}.mw"));
+            std::fs::write(&path, &src).expect("a file");
+            let v = types_of(&dir, &path);
+            assert_eq!(
+                decl(&v, "value:user")["type"],
+                "n",
+                "`typing{rest}`: {}",
+                v["decls"]
+            );
+            assert_eq!(
+                decl(&v, "value:later")["type"],
+                "n",
+                "`typing{rest}`: {}",
+                v["decls"]
+            );
+            assert!(decl(&v, "value:typing")["type"].is_null(), "`typing{rest}`");
+            assert!(
+                v["refs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| at(&src, &r["span"]) == "user" && r["id"] == "value:user"),
+                "`typing{rest}`: {}",
+                v["refs"]
+            );
+            assert!(!v["errors"].as_array().unwrap().is_empty());
+        }
+    }
+
+    /// What the study says is wrong is kept unless it is only that a name a
+    /// blanked part declared is not there -- in the namespace it declared it
+    /// in: a record's field excuses no variable, and a type no constructor.
+    /// And a declaration that does not parse declares no type.
+    #[test]
+    fn only_what_blanking_made_is_not_said() {
+        let dir = meadow_scratch::scratch!("meadowboot-types-hidden-{}", std::process::id());
+        let field = dir.join("Field.mw");
+        std::fs::write(
+            &field,
+            "record R = { name : String, oops = }\n\nfun greet = \"hi \" ++ name\n",
+        )
+        .expect("a file");
+        let v = types_of(&dir, &field);
+        let said: Vec<&str> = v["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["message"].as_str().unwrap())
+            .collect();
+        assert!(said.contains(&"undefined variable: name"), "{said:?}");
+        assert!(decl(&v, "type:R")["type"].is_null(), "{}", v["decls"]);
+        assert!(decl(&v, "value:greet")["type"].is_null());
+
+        let ctor = dir.join("Ctor.mw");
+        std::fs::write(
+            &ctor,
+            "data D = Foo | Bar (\n\nfun f (x : Foo) = x\n\nfun g = Bar\n",
+        )
+        .expect("a file");
+        let v = types_of(&dir, &ctor);
+        let said: Vec<&str> = v["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["message"].as_str().unwrap())
+            .collect();
+        // `Bar` is only missing because `D` was blanked; `Foo` is no type
+        // whatever `D` is.
+        assert!(!said.iter().any(|m| m.contains("`Bar`")), "{said:?}");
+        assert!(said.contains(&"unknown type `Foo`"), "{said:?}");
+        assert!(decl(&v, "type:D")["type"].is_null(), "{}", v["decls"]);
+    }
+
+    /// A module of the standard library open in the editor, with edits not
+    /// saved, is not what a study reads -- it reads the library from the
+    /// disk -- so the ids of what it declares are the disk's too.
+    #[test]
+    fn the_standard_library_is_read_as_the_study_reads_it() {
+        let dir = meadow_scratch::scratch!("meadowboot-types-std-{}", std::process::id());
+        let std_copy = dir.join("Std");
+        copy_tree(&repo().join("lib").join("Std"), &std_copy);
+        let main = "use Std.Collections.Vector as V\n\nfun g xs = V.map (\\x -> x) xs\n\nfun h xs = V.len xs\n";
+        let path = package(&dir, "Ls", main);
+        let vector = std_copy.join("src").join("Collections").join("Vector.mw");
+        let text = std::fs::read_to_string(&vector).expect("the library's source");
+        let mut server = Server::start_with(&dir, &std_copy);
+        server.open(&path, main);
+        server.open(&vector, &format!("{}{text}", "-- padding\n".repeat(40)));
+        let answer = server.types(&path);
+        server.stop();
+        let refs = answer["result"]["refs"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{answer}"));
+        for (name, id) in [("map", "value:map"), ("len", "value:len")] {
+            assert!(
+                refs.iter().any(|r| at(main, &r["span"]) == name
+                    && r["id"] == id
+                    && r["module"] == "Std.Collections.Vector"),
+                "no `{name}`: {refs:?}"
+            );
+        }
+    }
+
+    /// `from`'s files and directories under `to`, but what builds wrote.
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).expect("a directory");
+        for entry in std::fs::read_dir(from).expect("a directory").flatten() {
+            let p = entry.path();
+            let name = entry.file_name();
+            if p.is_dir() {
+                if name != "target" {
+                    copy_tree(&p, &to.join(&name));
+                }
+            } else {
+                std::fs::copy(&p, to.join(&name)).expect("a copy");
+            }
+        }
     }
 
     /// What another module of the package declares is found as the editor

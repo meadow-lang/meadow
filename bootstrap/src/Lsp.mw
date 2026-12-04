@@ -2035,13 +2035,12 @@ fun typesWritten
                  | None -> Err "${name} cannot be typed: it is no module of its package"
                  | Just (_, (src : Source)) ->
                      let dump = srcFile src in
-                     let v = viewIn d.uri d.path studiedAs dump s in
                      let wrong =
                        V.map
                          (\(x : Diagnostic) ->
                            match whereAt x with
                            | Meta from to -> (from, to, message x))
-                         (V.append (foundWrong s d) (undeclared v))
+                         (V.append (foundWrong s d) (undeclaredIn s dump studiedAs))
                      in
                      let package = M.unwrapOr "" (V.get (S.split "/" dump) 0) in
                      Ok
@@ -2073,13 +2072,13 @@ fun studyWith (ed : Editor) (d : Doc) (text : String) =
   | None -> None
 
 -- The text of a file a study of package `package` names, as the study read
--- it -- where the binders it names were declared: one of the package's own,
--- as the editor holds it if it is open; one of a package it imports; or the
--- standard library's as this program was given it to build with.
+-- it -- where the binders it names were declared: a module of the package,
+-- as the editor holds it if it is open, since the study read that; and
+-- anything else -- a package it imports, the standard library as this
+-- program was given it to build with -- from the disk, as the study read
+-- it whatever an editor holds.
 fun sourceOf (ed : Editor) (s : Study) (package : String) (file : String) =
-  let ownStd = S.startsWith "Std/" file and package == "Std" in
-  let own = if ownStd then None else V.find (\x -> srcFile (snd x) == file) s.sources in
-  match own with
+  match V.find (\x -> srcFile (snd x) == file) s.sources with
   | Just (path, _) ->
       (match V.find (\(d : Doc) -> keyOf d.known == keyOf path) (H.values (getRef ed.docs)) with
        | Just (d : Doc) -> Just d.text
@@ -2090,11 +2089,7 @@ fun sourceOf (ed : Editor) (s : Study) (package : String) (file : String) =
           M.andThen
             (\dir ->
               (let p = Path.join dir (S.drop file 4) in
-               if not (exists p) then None
-               else
-                 match V.find (\(d : Doc) -> keyOf d.known == keyOf p) (H.values (getRef ed.docs)) with
-                 | Just (d : Doc) -> Just d.text
-                 | None -> Res.toMaybe (readToString p)))
+               if exists p then Res.toMaybe (readToString p) else None))
             (stdDir ())
         else None
       in
@@ -2309,7 +2304,11 @@ fun moduleFile (v : View) (m : String) : Maybe String =
 -- A name written in the document that nothing declares, as the renamer
 -- leaves one: a value with a binder of its own, declared nowhere; a type,
 -- constructor or module that is a use of the binder every such name shares.
-fun undeclared (v : View) : [Diagnostic] =
+fun undeclared (v : View) : [Diagnostic] = undeclaredIn v.study v.file v.text
+
+-- The same, of file `file` of study `s`, holding `text`: what needs no view
+-- of the document.
+fun undeclaredIn (s : Study) (file : String) (text : String) : [Diagnostic] =
   V.concatMap
     (\(b : Binder) ->
       let says =
@@ -2329,9 +2328,9 @@ fun undeclared (v : View) : [Diagnostic] =
                (\u ->
                  match u with
                  | (f, from, to) ->
-                     if f != v.file or to > stringByteLength v.text then []
+                     if f != file or to > stringByteLength text then []
                      else
-                       (let written = stringSlice v.text from to in
+                       (let written = stringSlice text from to in
                         if S.isEmpty b.name
                           and b.kind != "m"
                           and (not (named written) or V.elem written builtinTyconNames) then []
@@ -2343,7 +2342,7 @@ fun undeclared (v : View) : [Diagnostic] =
                              []
                              []]))
                b.uses)
-    v.study.renamed.binders
+    s.renamed.binders
 
 -- --- types, as inference left them ------------------------------------------------
 
