@@ -76,8 +76,9 @@
 --   after it share an id, the numbering counting each role on its own.
 -- * Members are given ids under their declaration's, `<id>/<name>`: a
 --   `data` type's constructors (`type:Shape/Circle`), an effect's operations
---   (`effect:State/get`), and a trait's or an impl's members
---   (`impl:Show (List a)/show`, with roles as at the top level).
+--   (`effect:State/get`), a record's fields (`type:Point/x`), and a trait's
+--   or an impl's members (`impl:Show (List a)/show`, with roles as at the
+--   top level).
 --
 -- Everything here is a function of the tree's slots and the text, so what
 -- an editor asks of a span -- its node, a type at it -- can be answered
@@ -121,8 +122,6 @@ use Std.Sort (stableSortBy)
       if depth > most then Err depth else Ok (treeText file text g parsedWrong)
 
 fun treeText (file : String) (text : String) (g : Tree) (parsedWrong : [(Int, String)]) : String =
-  let lexWrong = V.map (\(p : Problem) -> (p.from, p.to, p.message)) (lex text).problems in
-  let wrong = V.append lexWrong (V.map (\e -> (fst e, fst e, snd e)) parsedWrong) in
   let head =
     S.concatAll [
       "{\"format\":",
@@ -132,7 +131,7 @@ fun treeText (file : String) (text : String) (g : Tree) (parsedWrong : [(Int, St
       ",\"bytes\":",
       S.fromInt (stringByteLength text),
       ",\"errors\":[",
-      S.join "," (V.map errorText (stableSortBy byStart wrong)),
+      S.join "," (V.map errorText (syntaxErrors text parsedWrong)),
       "],\"tree\":"
     ]
   in S.concatAll (V.pushBack (written text g (declIds g) 0 (G.slots g) [head] [] True) "}")
@@ -146,23 +145,32 @@ fun deepest (g : Tree) (i : Int) (n : Int) (depths : [Int]) (most : Int) : Int =
     let d = (if p < 0 then 1 else V.getOr 0 depths p + 1) in
     deepest g (i + 1) n (V.pushBack depths d) (if d > most then d else most)
 
-fun byStart (a : (Int, Int, String)) (b : (Int, Int, String)) =
+-- What is wrong in `text`, whose parse found `parsedWrong`, as `errors`
+-- has it: each problem's bytes and what it says, in the order of where
+-- they are.
+@pub fun syntaxErrors (text : String) (parsedWrong : [(Int, String)]) : [(Int, Int, String)] =
+  let lexWrong = V.map (\(p : Problem) -> (p.from, p.to, p.message)) (lex text).problems in
+  stableSortBy byStart (V.append lexWrong (V.map (\e -> (fst e, fst e, snd e)) parsedWrong))
+
+@pub fun byStart (a : (Int, Int, String)) (b : (Int, Int, String)) =
   match (a, b) with
   | ((x, _, _), (y, _, _)) -> compare x y
 
-fun errorText (e : (Int, Int, String)) : String =
+-- An error as `errors` writes one.
+@pub fun errorText (e : (Int, Int, String)) : String =
   match e with
   | (from, to, message) ->
       S.concatAll ["{\"span\":", spanText from to, ",\"message\":", J.quote message, "}"]
 
-fun spanText (from : Int) (to : Int) : String =
+@pub fun spanText (from : Int) (to : Int) : String =
   S.concatAll ["[", S.fromInt from, ",", S.fromInt to, "]"]
 
 -- --- the tree ----------------------------------------------------------------
 
-type Tree = Green Surface
+@pub type Tree = Green Surface
 
-type Ids = HashMap Int (String, String)
+-- Each node with an id, by its slot: the id, and its role (`""` for none).
+@pub type Ids = HashMap Int (String, String)
 
 -- The tree from slot `i` on, onto `out`: each node opened where its slot
 -- is and closed where the slots of its subtree end -- `open` holds where
@@ -265,7 +273,7 @@ fun triviaEnd (text : String) (kind : String) (at : Int) (to : Int) : Int =
 
 -- Each top-level declaration's id and role (`""` for none), and its
 -- members', by slot.
-fun declIds (g : Tree) : Ids =
+@pub fun declIds (g : Tree) : Ids =
   let decls = V.filter (\c -> G.kindAt g c == NodeDecl) (G.childSlots g 0) in
   let keyed = V.concatMap (\d -> keyedAs d (M.andThen (itemKey g) (itemOf g d))) decls in
   let tops = numbered "" keyed in
@@ -301,7 +309,7 @@ fun numberOne
       (H.insert (key ++ "\n" ++ role) n seen, V.pushBack out (slot, id, role))
 
 -- What a `Decl` declares: the node after its attributes, inside its `Item`.
-fun itemOf (g : Tree) (d : Int) : Maybe Int =
+@pub fun itemOf (g : Tree) (d : Int) : Maybe Int =
   match nodeWhere g (\k -> k != NodeAttr) d with
   | Just c -> if G.kindAt g c == NodeItem then nodeWhere g (\k -> True) c else Just c
   | None -> None
@@ -328,7 +336,7 @@ fun upperNamed (prefix : String) (g : Tree) (it : Int) : Maybe (String, String) 
   M.map (\t -> (prefix ++ G.textAt g t, "")) (tokenOf g TokenUpperIdent it)
 
 -- A binding with a type and nothing bound by it is a signature.
-fun roleOf (g : Tree) (it : Int) : String =
+@pub fun roleOf (g : Tree) (it : Int) : String =
   if M.isSome (kidOf g NodeBody it) or M.isSome (kidOf g NodeClause it) then "definition"
   else if M.isSome (kidOf g NodeAnnot it) then "signature"
   else "definition"
@@ -414,10 +422,20 @@ fun memberKeys (g : Tree) (it : Int) : [(Int, (String, String))] =
     V.concatMap
       (\f -> keyedAs f (M.map (\t -> (G.textAt g t, "")) (tokenOf g TokenLowerIdent f)))
       (effectOps g it)
+  else if k == NodeRecordDecl then
+    V.concatMap
+      (\f -> keyedAs f (M.map (\t -> (G.textAt g t, "")) (tokenOf g TokenLowerIdent f)))
+      (recordFields g it)
   else []
 
-fun effectOps (g : Tree) (it : Int) : [Int] =
+@pub fun effectOps (g : Tree) (it : Int) : [Int] =
   match M.andThen (kidOf g NodeRecTy) (kidOf g NodeEffectBody it) with
+  | Just r -> kidsOf g NodeFieldTy r
+  | None -> []
+
+-- A record's fields, each a `FieldTy`.
+@pub fun recordFields (g : Tree) (it : Int) : [Int] =
+  match kidOf g NodeRecTy it with
   | Just r -> kidsOf g NodeFieldTy r
   | None -> []
 
@@ -435,30 +453,30 @@ fun memberKey (g : Tree) (m : Int) : Maybe (String, String) =
 -- --- slots -------------------------------------------------------------------
 
 -- `i`'s first child that is a node of a kind `p` holds of.
-fun nodeWhere (g : Tree) (p : Surface -> Bool) (i : Int) : Maybe Int =
+@pub fun nodeWhere (g : Tree) (p : Surface -> Bool) (i : Int) : Maybe Int =
   V.find (\c -> not (G.isTokenAt g c) and p (G.kindAt g c)) (G.childSlots g i)
 
-fun kidOf (g : Tree) (k : Surface) (i : Int) : Maybe Int =
+@pub fun kidOf (g : Tree) (k : Surface) (i : Int) : Maybe Int =
   V.find (\c -> G.kindAt g c == k) (G.childSlots g i)
 
-fun kidsOf (g : Tree) (k : Surface) (i : Int) : [Int] =
+@pub fun kidsOf (g : Tree) (k : Surface) (i : Int) : [Int] =
   V.filter (\c -> G.kindAt g c == k) (G.childSlots g i)
 
-fun tokenOf (g : Tree) (k : Surface) (i : Int) : Maybe Int =
+@pub fun tokenOf (g : Tree) (k : Surface) (i : Int) : Maybe Int =
   V.find (\c -> G.isTokenAt g c and G.kindAt g c == k) (G.childSlots g i)
 
 -- `i`'s children but the trivia.
-fun realKids (g : Tree) (i : Int) : [Int] = V.filter (\c -> G.kindAt g c != Unknown) (G.childSlots g i)
+@pub fun realKids (g : Tree) (i : Int) : [Int] = V.filter (\c -> G.kindAt g c != Unknown) (G.childSlots g i)
 
 -- The tokens at and under `i`, but the trivia.
-fun realTokens (g : Tree) (i : Int) : [Int] =
+@pub fun realTokens (g : Tree) (i : Int) : [Int] =
   V.filter (\j -> G.isTokenAt g j and G.kindAt g j != Unknown) (V.range i (G.after g i))
 
 -- Tokens as an id spells them, whatever the source's spacing: no space
 -- around `.`, none after `(`, `[` or `#`, none before `)`, `]`, `,` or `.*`,
 -- none before the `!` of a macro a `use` names, and one between any other
 -- two.
-fun spelled (g : Tree) (toks : [Int]) : String =
+@pub fun spelled (g : Tree) (toks : [Int]) : String =
   S.concatAll (V.map (\n -> spacedAt g toks n) (V.range 0 (V.len toks)))
 
 fun spacedAt (g : Tree) (toks : [Int]) (n : Int) : String =

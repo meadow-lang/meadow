@@ -52,6 +52,7 @@ use Lingua.Lsp (byteIn)
 use MeadowBoot.Types.Type.*
 use MeadowBoot.Tests (testsIn)
 use MeadowBoot.Outline (syntaxTextWithin, deepestServed)
+use MeadowBoot.TypeMap (typesJson, studiedParts, unbound, overVars, moduleOfFile)
 use MeadowBoot.Lex (lex, Lexed, Token, Problem)
 use Std.Result as Res
 use Std.Json as J
@@ -129,7 +130,10 @@ record Loaded = {
   cores : Ref (HashMap String (Int, Maybe CoreProgram)),
   -- The syntax tree `meadowboot/syntax` was last found able to answer, of
   -- which document and text, until it answers it (`syntaxRefused`).
-  syntaxAnswer : Ref (Maybe (Int, String, Json))
+  syntaxAnswer : Ref (Maybe (Int, String, Json)),
+  -- The same, of `meadowboot/types`, with what it was worked out from
+  -- (`typesKey`).
+  typesAnswer : Ref (Maybe ((Int, String, Int), Json))
 }
 
 @pub fun newEditor () =
@@ -141,7 +145,8 @@ record Loaded = {
     views = newRef H.empty,
     corpus = newRef None,
     cores = newRef H.empty,
-    syntaxAnswer = newRef None
+    syntaxAnswer = newRef None,
+    typesAnswer = newRef None
   }
 
 -- A path as the server compares it: the disk does not tell `C:` from `c:`,
@@ -314,17 +319,27 @@ fun studyOf (ed : Editor) (root : String) =
             | Err _ -> None)
        | None -> None)
 
-fun studied (ed : Editor) (g : Given Interface) =
+fun studied (ed : Editor) (g : Given Interface) = studiedOver ed g None
+
+-- The same, but that the file `over` names, if any, holds the text it gives.
+fun studiedOver (ed : Editor) (g : Given Interface) (over : Maybe (String, String)) =
   let db = studyDatabase g in
   let files = compilerFiles db 0 in
+  let held = V.map (\(d : Doc) -> (d.known, d.text)) (H.values (getRef ed.docs)) in
+  let texts =
+    match over with
+    | Just (known, text) ->
+        V.pushBack (V.filter (\x -> keyOf (fst x) != keyOf known) held) (known, text)
+    | None -> held
+  in
   let u =
     V.foldl
-      (\acc (d : Doc) ->
-        match V.find (\f -> keyOf f == keyOf d.known) files with
-        | Just f -> setCompilerSource db f d.text
+      (\acc x ->
+        match V.find (\f -> keyOf f == keyOf (fst x)) files with
+        | Just f -> setCompilerSource db f (snd x)
         | None -> ())
       ()
-      (H.values (getRef ed.docs))
+      texts
   in studyUnitOf db (V.map snd (unitImports g)) (V.map fst (unitImports g))
 
 -- --- one document, as the requests read it -----------------------------------
@@ -714,7 +729,8 @@ def editorRequests =
     ("textDocument/semanticTokens/full", \ed (a : Asked) -> tokensOf ed a),
     ("meadow/ir", \ed (a : Asked) -> irOf ed a),
     ("meadowboot/view", \ed (a : Asked) -> viewDump ed a),
-    ("meadowboot/syntax", \ed (a : Asked) -> syntaxOf ed a)
+    ("meadowboot/syntax", \ed (a : Asked) -> syntaxOf ed a),
+    ("meadowboot/types", \ed (a : Asked) -> typesOf ed a)
   ]
 
 -- What the server says it can do, over what Lingua says of the requests
@@ -776,7 +792,11 @@ fun studiedWrong (s : Study) (d : Doc) =
         if keyOf (fst x) != keyOf d.known then []
         else V.map (\e -> Diagnostic Severity.Error (snd e) (Meta (fst e) (fst e)) [] []) (snd x))
       s.parsed
-  in
+  in V.append parsed (foundWrong s d)
+
+-- What a study finds wrong in document `d` once it has parsed: how its
+-- operators group, and what inference says.
+fun foundWrong (s : Study) (d : Doc) =
   let grouped =
     V.concatMap (\x -> if keyOf (fst x) == keyOf d.known then snd x else []) s.grouped
   in
@@ -798,7 +818,7 @@ fun studiedWrong (s : Study) (d : Doc) =
              | None -> [])
         | None -> [])
       (V.range 0 (V.len s.inferred.said))
-  in V.concat [parsed, grouped, said]
+  in V.append grouped said
 
 -- --- names, and where they are declared ---------------------------------------
 
@@ -1021,6 +1041,7 @@ fun prepareRenameOf (ed : Editor) (a : Asked) =
 -- new name is not one it could be.
 fun refusalOf (ed : Editor) (a : Asked) =
   if a.method == "meadowboot/syntax" then syntaxRefused ed a
+  else if a.method == "meadowboot/types" then typesRefused ed a
   else if a.method != "textDocument/rename" then None
   else M.map (\why -> (requestFailed, why)) (renameRefused ed a)
 
@@ -1720,15 +1741,6 @@ fun siteParts (site : String) : Maybe (String, Int) =
   | None -> None
   | Just at -> M.map (\from -> (S.take site at, from)) (S.toInt (S.drop site (at + 1)))
 
--- The module a file of package `pkg` is, by its dotted path: `Std.Maybe`
--- for `Std/src/Maybe.mw`, and the package's name for its root.
-fun moduleOfFile (pkg : String) (file : String) : String =
-  let rel = S.drop file (stringByteLength pkg + 5) in
-  let bare = if S.endsWith ".mw" rel then stringSlice rel 0 (stringByteLength rel - 3) else rel in
-  let segs = S.split "/" bare in
-  if segs == ["Main"] or segs == ["Lib"] or (pkg == "Std" and segs == ["Prelude"]) then pkg
-  else S.join "." (V.pushFront segs pkg)
-
 -- --- the compiler's IRs -----------------------------------------------------------
 
 -- `meadow/ir`: the definition at a place in one of the compiler's IRs, as
@@ -1961,6 +1973,140 @@ fun syntaxOf (ed : Editor) (a : Asked) =
          | None -> syntaxOf ed a
          | Just _ -> J.jNull ())
 
+-- `meadowboot/types`: the document's declarations, names and expressions,
+-- typed, as `meadowboot types` writes a file's (`TypeMap`); `null` for a
+-- document the server does not have. Refused, answered and kept as
+-- `meadowboot/syntax` is: what can go wrong is a package that cannot be
+-- studied, or text that does not read back as JSON, a fault of the
+-- writer's.
+fun typesRefused (ed : Editor) (a : Asked) =
+  if a.file < 0 then None
+  else
+    match typesWritten ed a.file (pathOf (uriOf a.docs a.file)) a.text (studiedParts a.text) with
+    | Err why -> Just (requestFailed, why)
+    | Ok written ->
+        (match J.parse written with
+         | Err why -> Just (internalError, "the types written are not JSON: ${why}")
+         | Ok v ->
+             (let u = setRef ed.typesAnswer (Just (typesKey ed a, v)) in None))
+
+-- What an answer of `meadowboot/types` was worked out from: the document,
+-- its text, and how many times its package has changed -- any document of
+-- it, which the study reads too.
+fun typesKey (ed : Editor) (a : Asked) =
+  let changes =
+    match H.lookup a.file (getRef ed.docs) with
+    | Just (d : Doc) -> H.getOr 0 (keyOf d.root) (getRef ed.edits)
+    | None -> 0 - 1
+  in (a.file, a.text, changes)
+
+fun typesOf (ed : Editor) (a : Asked) =
+  if a.file < 0 then J.jNull ()
+  else
+    match getRef ed.typesAnswer with
+    | Just (key, v) if key == typesKey ed a -> (let u = setRef ed.typesAnswer None in v)
+    | _ ->
+        (match typesRefused ed a with
+         | None -> typesOf ed a
+         | Just _ -> J.jNull ())
+
+-- Document `file`, holding `text`, as `meadow-types/1`, named `name`: its
+-- package studied with it as `studied` has it, every part of it that does
+-- not parse blanked (`TypeMap.studiedParts`) -- which is a study of its own
+-- where that is not the text the editor holds. Or why its package cannot
+-- be studied: nothing is answered then, rather than a type of nothing.
+fun typesWritten
+    (ed : Editor)
+    (file : Int)
+    (name : String)
+    (text : String)
+    (studied : (String, [(Int, Int)])) =
+  match studied with
+  | (studiedAs, blanks) ->
+      (match H.lookup file (getRef ed.docs) with
+       | None -> Err "${name} is not open"
+       | Just (d : Doc) ->
+           let study = if studiedAs == d.text then studyOf ed d.root else studyWith ed d studiedAs in
+           (match study with
+            | None -> Err "${name} cannot be typed: ${unstudied ed d}"
+            | Just (s : Study) ->
+                (match V.find (\x -> keyOf (fst x) == keyOf d.known) s.sources with
+                 | None -> Err "${name} cannot be typed: it is no module of its package"
+                 | Just (_, (src : Source)) ->
+                     let dump = srcFile src in
+                     let wrong =
+                       V.map
+                         (\(x : Diagnostic) ->
+                           match whereAt x with
+                           | Meta from to -> (from, to, message x))
+                         (V.append (foundWrong s d) (undeclaredIn s dump studiedAs))
+                     in
+                     let package = M.unwrapOr "" (V.get (S.split "/" dump) 0) in
+                     Ok
+                       (typesJson
+                          name
+                          text
+                          blanks
+                          (Just (s, dump))
+                          wrong
+                          (\f -> sourceOf ed s package f)))))
+
+-- Why document `d`'s package could not be studied.
+fun unstudied (ed : Editor) (d : Doc) =
+  match H.lookup (keyOf d.root) (getRef ed.loaded) with
+  | Just (l : Loaded) ->
+      (match l.given with
+       | Err why -> "its package at ${d.root} did not build: ${why}"
+       | Ok _ -> "its package at ${d.root} could not be studied")
+  | None -> "its package at ${d.root} could not be read"
+
+-- Document `d`'s package studied with `text` for it, not what the editor
+-- holds: never kept, as it stands for no text the editor has.
+fun studyWith (ed : Editor) (d : Doc) (text : String) =
+  match H.lookup (keyOf d.root) (getRef ed.loaded) with
+  | Just (l : Loaded) ->
+      (match l.given with
+       | Ok g -> Res.toMaybe (toResult (\() -> studiedOver ed g (Just (d.known, text))))
+       | Err _ -> None)
+  | None -> None
+
+-- The text of a file a study of package `package` names, as the study read
+-- it -- where the binders it names were declared: a module of the package,
+-- as the editor holds it if it is open, since the study read that; and
+-- anything else -- a package it imports, the standard library as this
+-- program was given it to build with -- from the disk, as the study read
+-- it whatever an editor holds.
+fun sourceOf (ed : Editor) (s : Study) (package : String) (file : String) =
+  match V.find (\x -> srcFile (snd x) == file) s.sources with
+  | Just (path, _) ->
+      (match V.find (\(d : Doc) -> keyOf d.known == keyOf path) (H.values (getRef ed.docs)) with
+       | Just (d : Doc) -> Just d.text
+       | None -> Res.toMaybe (readToString path))
+  | None ->
+      let std =
+        if S.startsWith "Std/" file then
+          M.andThen
+            (\dir ->
+              (let p = Path.join dir (S.drop file 4) in
+               if exists p then Res.toMaybe (readToString p) else None))
+            (stdDir ())
+        else None
+      in
+      (match std with
+       | Just t -> Just t
+       | None -> M.andThen (\p -> Res.toMaybe (readToString p)) (pathIn s package file))
+
+-- `path` as `meadow-types/1`, holding `text`: opened as a document is, with
+-- what does not parse blanked, studied in its package -- or, for a file of
+-- no package, in one made for it -- and closed. What `meadowboot types`
+-- writes; or why the file cannot be typed.
+@pub fun typesOfFile (path : String) (text : String) =
+  let ed = newEditor () in
+  let studied = studiedParts text in
+  let a = openedAt ed 0 (uriOfPath (absolute path)) in
+  let b = textAt ed 0 (fst studied) in
+  typesWritten ed 0 path text studied
+
 -- --- not yet answered as the Rust server answers ------------------------------
 
 -- What the server read of the document asked about: MeadowBoot's own
@@ -2157,7 +2303,11 @@ fun moduleFile (v : View) (m : String) : Maybe String =
 -- A name written in the document that nothing declares, as the renamer
 -- leaves one: a value with a binder of its own, declared nowhere; a type,
 -- constructor or module that is a use of the binder every such name shares.
-fun undeclared (v : View) : [Diagnostic] =
+fun undeclared (v : View) : [Diagnostic] = undeclaredIn v.study v.file v.text
+
+-- The same, of file `file` of study `s`, holding `text`: what needs no view
+-- of the document.
+fun undeclaredIn (s : Study) (file : String) (text : String) : [Diagnostic] =
   V.concatMap
     (\(b : Binder) ->
       let says =
@@ -2177,9 +2327,9 @@ fun undeclared (v : View) : [Diagnostic] =
                (\u ->
                  match u with
                  | (f, from, to) ->
-                     if f != v.file or to > stringByteLength v.text then []
+                     if f != file or to > stringByteLength text then []
                      else
-                       (let written = stringSlice v.text from to in
+                       (let written = stringSlice text from to in
                         if S.isEmpty b.name
                           and b.kind != "m"
                           and (not (named written) or V.elem written builtinTyconNames) then []
@@ -2191,7 +2341,7 @@ fun undeclared (v : View) : [Diagnostic] =
                              []
                              []]))
                b.uses)
-    v.study.renamed.binders
+    s.renamed.binders
 
 -- --- types, as inference left them ------------------------------------------------
 
@@ -2674,18 +2824,6 @@ fun bodyOf (sc : Scheme) : String =
        (V.range 0 (V.len sc.quant)))
     (unbound sc.ty)
 
--- A scheme's type with each quantifier a variable again, numbered past any
--- the type has, so that it is named as a node's type is.
-fun unbound (t : Type) : Type =
-  match t with
-  | Bound i -> Var (1000000000 + i)
-  | Con n args -> Con n (V.map unbound args)
-  | Fun ps r e -> Fun (V.map unbound ps) (unbound r) (unbound e)
-  | Tuple ts -> Tuple (V.map unbound ts)
-  | Record row -> Record (unbound row)
-  | RowExtend l f rest -> RowExtend l (unbound f) (unbound rest)
-  | other -> other
-
 -- `t` without a trailing `! e` whose variable is mentioned nowhere else.
 fun withoutLoneEffect (t : String) : String =
   match lastIndexOf " ! " t with
@@ -2810,16 +2948,6 @@ fun fnType (cx : HintCx) (id : Int) : Type =
       (match H.lookup id cx.view.study.inferred.general with
        | Just (sc : Scheme) -> sc.ty
        | None -> M.unwrapOr Type.Error (H.lookup id cx.view.study.inferred.monos))
-
-fun overVars (vars : [Int]) (t : Type) : Type =
-  match t with
-  | Bound i -> Var (V.getOr (1000000000 + i) vars i)
-  | Con n args -> Con n (V.map (overVars vars) args)
-  | Fun ps r e -> Fun (V.map (overVars vars) ps) (overVars vars r) (overVars vars e)
-  | Tuple ts -> Tuple (V.map (overVars vars) ts)
-  | Record row -> Record (overVars vars row)
-  | RowExtend l f rest -> RowExtend l (overVars vars f) (overVars vars rest)
-  | other -> other
 
 -- What a function of `arity` parameters answers, and the effect of its last
 -- arrow -- none, if that is a variable nothing else names (`result_hint`).
