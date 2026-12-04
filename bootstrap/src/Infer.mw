@@ -1210,8 +1210,12 @@ fun labelsChecked
 
 -- A problem said to be where the name `n` is written.
 fun reportAtName (cx : Cx s) (src : HirArena) (n : HirName) (msg : String) : () ! { St s | e } =
+  reportAt cx (metaStart (metaHirName src n)) msg
+
+-- A problem said to be at the offset `at` of the module being inferred.
+fun reportAt (cx : Cx s) (at : Int) (msg : String) : () ! { St s | e } =
   let before = stGetRef cx.i.at in
-  let u = stSetRef cx.i.at (cx.here.m, metaStart (metaHirName src n)) in
+  let u = stSetRef cx.i.at (cx.here.m, at) in
   let v = report cx.i msg in
   stSetRef cx.i.at before
 
@@ -1324,9 +1328,11 @@ fun updateParts (cx : Cx s) (src : HirArena) out base (fields : [HirExprField]) 
          | None -> False)
       in if not one then
            (let fs = V.map (\f -> inferExprField src out (plain cx) f) fields in
+            -- Said where the base is, as `meadow-infer` says it.
             let v =
-              report
-                i
+              reportAt
+                cx
+                (metaStart (metaInferringExpr out b))
                 "`${spelling tyname}` has more than one constructor, so there is no one record to update"
             in
             (b, fs, pruned))

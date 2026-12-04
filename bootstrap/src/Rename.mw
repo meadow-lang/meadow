@@ -257,9 +257,22 @@ fun ctorOf (env : Env) (name : String) : Int =
 -- named fields the record it is given names -- `C { x = 1 }` -- as
 -- `meadow-rename`'s `named_ctor` picks; else the first.
 fun ctorApplied out (env : Env) (name : String) (args : [HirExpr]) =
+  ctorNamed env name (if V.len args == 1 then M.andThen (recordLabels out) (V.get args 0) else None)
+
+-- The same of a pattern, `C { x }`, as `meadow-rename`'s `resolve_ctor_pat`
+-- picks it: the labels it binds say which constructor it matches.
+fun ctorPatApplied out (env : Env) (name : String) (args : [HirPat]) =
+  ctorNamed
+    env
+    name
+    (if V.len args == 1 then M.andThen (recordPatLabels out) (V.get args 0) else None)
+
+-- The constructor `name` is, given the labels of the record written with it,
+-- if one is.
+fun ctorNamed (env : Env) (name : String) (given : Maybe [String]) =
   let cands = M.unwrapOr [] (H.lookup (unmarked name) env.scope.ctors) in
   let named = V.filter (\c -> M.isSome (H.lookup c env.scope.ctorFields)) cands in
-  match (if V.len args == 1 then M.andThen (recordLabels out) (V.get args 0) else None) with
+  match given with
   | Just labels ->
       if V.len named == 1 then V.getOr (ctorOf env name) named 0
       else
@@ -277,6 +290,12 @@ fun recordLabels out (e : HirExpr) =
       (match r.base with
        | None -> Just (V.map (\f -> textOf out (hirExprFieldName out f)) r.fields)
        | Just _ -> None)
+  | _ -> None
+
+-- The labels of a record pattern, `{ x = p, y }`.
+fun recordPatLabels out (p : HirPat) =
+  match viewHirPat out p with
+  | HirPatView.Record r -> Just (V.map (\f -> textOf out (hirPatFieldName out f)) r.fields)
   | _ -> None
 
 -- `ty`'s constructor `name`, if `ty` is a type this module can name. A name
@@ -415,7 +434,13 @@ pass! {
          | (None, Just matcher) -> synonymPat out env here (nameMeta out name) matcher args
          | _ ->
              Pat.Cons {
-               ref = refAlts out env (ctorOf env n) (ctorPatAlts env n) (nameMeta out name),
+               ref =
+                 refAlts
+                   out
+                   env
+                   (ctorPatApplied out env n args)
+                   (ctorPatAlts out env n args)
+                   (nameMeta out name),
                args
              })
     | Pat.Vector { items } ->
@@ -559,9 +584,13 @@ fun ctorAlts out (env : Env) (name : String) (args : [HirExpr]) =
        else False)
   in if picked or V.len cands < 2 then [] else cands
 
-fun ctorPatAlts (env : Env) (name : String) : [Int] =
+fun ctorPatAlts out (env : Env) (name : String) (args : [HirPat]) =
   let cands = M.unwrapOr [] (H.lookup (unmarked name) env.scope.ctors) in
-  if V.len cands < 2 then [] else cands
+  let picked =
+    V.any (\c -> M.isSome (H.lookup c env.scope.ctorFields)) cands
+      and M.isSome
+        (if V.len args == 1 then M.andThen (recordPatLabels out) (V.get args 0) else None)
+  in if picked or V.len cands < 2 then [] else cands
 
 -- The binder a binding of `n` at the top level is -- the one its module
 -- declared -- or, anywhere else, a new one.

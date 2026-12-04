@@ -4900,6 +4900,45 @@ fn a_record_s_labels_are_checked_by_meadowboot_as_by_meadow() {
              \n\
              fun main () = println 1\n",
         ),
+        // What is bound under a label the record does not have, or under
+        // one bound again, is bound all the same: the arm's body using it
+        // is not said to name something undefined.
+        (
+            "matched-and-used",
+            "record Point = { x : Float, y : Float }\n\
+             \n\
+             fun f (p : Point) : Float =\n\
+             \x20 match p with\n\
+             \x20 | Point { z = a } -> a\n\
+             \n\
+             fun g (p : Point) : Float =\n\
+             \x20 match p with\n\
+             \x20 | Point { x = a, x = b } -> b\n\
+             \n\
+             fun main () = println 1\n",
+        ),
+        // And a value under such a label is resolved all the same: a name
+        // in it that nothing declares is said to be undefined.
+        (
+            "built-of-undefined",
+            "record Point = { x : Float, y : Float }\n\
+             \n\
+             fun mk () : Point = Point { x = 1.0, x = zz, y = 2.0 }\n\
+             \n\
+             fun mk2 () : Point = Point { x = 1.0, y = 2.0, w = ww }\n\
+             \n\
+             fun main () = println 1\n",
+        ),
+        // A type of two constructors has no one record to update, said
+        // where the value updated is.
+        (
+            "updated-of-two",
+            "data S = A { x : Int } | B { x : Int }\n\
+             \n\
+             fun up (s : S) : S = { s | x = 1 }\n\
+             \n\
+             fun main () = println 1\n",
+        ),
     ];
     let dir = meadow_scratch::scratch!("meadowboot-labels-{}", std::process::id());
     let offline: &std::ffi::OsStr = "--offline".as_ref();
@@ -4927,6 +4966,168 @@ fn a_record_s_labels_are_checked_by_meadowboot_as_by_meadow() {
             "{name}:\nmeadow:\n{rust_err}\nMeadowBoot:\n{boot_out}{boot_err}"
         );
     }
+}
+
+/// A program of record patterns that leave fields out: the first, one in the
+/// middle, the last, all but one, with `| _` and without, of records of one
+/// to four fields, of a field that is itself a record matched the same way,
+/// of a generic record, matched at a type and in a function generic in it;
+/// and a constructor two modules declare, which a pattern's labels pick.
+const RECORD_PATTERNS: &str = r#"use Shapes.Flat
+use Shapes.Line
+
+record One = { a : Int }
+
+record Two = { a : Int, b : Int }
+
+record Three = { a : Int, b : String, c : Int }
+
+record Four = { a : Int, b : Float, c : Two, d : Int }
+
+record Outer = { inner : Two, tag : Int, rest : Three }
+
+record Box t = { item : t, count : Int }
+
+fun oneA (r : One) : Int = match r with | One { a } -> a
+
+fun twoA (r : Two) : Int = match r with | Two { a } -> a
+
+fun twoB (r : Two) : Int = match r with | Two { b = n } -> n
+
+fun twoOpen (r : Two) : Int = match r with | Two { a = n | _ } -> n
+
+fun twoLit (r : Two) : Int = match r with | Two { a = 0 } -> 0 | Two { b } -> b
+
+fun threeA (r : Three) : Int = match r with | Three { a } -> a
+
+fun threeB (r : Three) : String = match r with | Three { b } -> b
+
+fun threeC (r : Three) : Int = match r with | Three { c = n } -> n
+
+fun threeAC (r : Three) : Int = match r with | Three { a, c } -> a + c
+
+fun fourD (r : Four) : Int = match r with | Four { d } -> d
+
+fun fourC (r : Four) : Int = match r with | Four { c = Two { b } } -> b
+
+fun fourAC (r : Four) : Int = match r with | Four { a, c = Two { a = x } } -> a + x
+
+fun outerTag (o : Outer) : Int = match o with | Outer { tag } -> tag
+
+fun outerDeep (o : Outer) : String = match o with | Outer { rest = Three { b } } -> b
+
+fun outerBoth (o : Outer) : Int = match o with | Outer { inner = Two { a }, rest = Three { c } } -> a + c
+
+fun boxItem (b : Box Int) : Int = match b with | Box { item } -> item
+
+fun countOf (b : Box t) : Int = match b with | Box { count } -> count
+
+fun along p = match p with | Point { a = n } -> n
+
+fun across p = match p with | Point { y } -> y
+
+fun main () =
+  let two = Two { a = 100, b = 200 } in
+  let three = Three { a = 300, b = "three", c = 400 } in
+  let four = Four { a = 500, b = 1.5, c = Two { a = 600, b = 700 }, d = 800 } in
+  let outer = Outer { inner = two, tag = 900, rest = three } in
+  let words = Box { item = "box", count = 10 } in
+  let u1 = println (oneA (One { a = 2 })) in
+  let u2 = println (twoA two) in
+  let u3 = println (twoA two) in
+  let u4 = println (twoA (Two { a = 102, b = 202 })) in
+  let u5 = println (twoB two) in
+  let u6 = println (twoB (Two { a = 104, b = 204 })) in
+  let u7 = println (twoOpen two) in
+  let u8 = println (twoLit two) in
+  let u9 = println (twoLit (Two { a = 0, b = 4 })) in
+  let u10 = println (threeA three) in
+  let u11 = println (threeB three) in
+  let u12 = println (threeC three) in
+  let u13 = println (threeAC three) in
+  let u14 = println (fourD four) in
+  let u15 = println (fourC four) in
+  let u16 = println (fourAC four) in
+  let u17 = println (outerTag outer) in
+  let u18 = println (outerDeep outer) in
+  let u19 = println (outerBoth outer) in
+  let u20 = println (boxItem (Box { item = 12, count = 14 })) in
+  let u21 = println (countOf words) in
+  let u22 = println (countOf words) in
+  let u23 = println (countOf (Box { item = 16, count = 18 })) in
+  let u24 = println (along (Point { a = 20 })) in
+  let u25 = println (across (Point { x = 22, y = 24 })) in
+  let u26 = println (twoA two + threeA three + fourD four) in
+  println (threeB three)
+"#;
+
+/// [`RECORD_PATTERNS`] built and run by MeadowBoot answers as the Rust
+/// `meadow` has it answer, on Silo, debug and release, and on Glade. Each
+/// value matched is matched again after, so that what the first match did to
+/// it shows. MeadowBoot represented a field a pattern left out as a pointer,
+/// whatever its type, so on Silo an `Int` left out was counted as one when the
+/// value was taken apart, and the program was ended by an access violation
+/// (an odd number, which Silo takes for no pointer, got by); and of the two
+/// `Point`s it refused the pattern as having no field `a`.
+#[test]
+fn a_record_pattern_that_leaves_fields_out_runs_as_meadow_runs_it() {
+    let expected = "2\n100\n100\n102\n200\n204\n100\n200\n0\n300\nthree\n400\n700\n800\n\
+                    700\n1100\n900\nthree\n500\n12\n10\n10\n18\n20\n24\n1200\nthree\n";
+    let dir = meadow_scratch::scratch!("meadowboot-record-patterns-{}", std::process::id());
+    // One copy of the package for each compiler, so that neither finds what
+    // the other made.
+    let package = |at: &Path| {
+        std::fs::create_dir_all(at.join("src")).expect("a package directory");
+        std::fs::write(
+            at.join("Meadow.toml"),
+            "[package]\nname = \"Shapes\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("a manifest");
+        let put = |name: &str, text: &str| {
+            std::fs::write(at.join("src").join(name), text).expect("a source file")
+        };
+        put("Main.mw", RECORD_PATTERNS);
+        put("Flat.mw", "@pub record Point = { x : Int, y : Int }\n");
+        put("Line.mw", "@pub record Point = { a : Int }\n");
+        std::fs::canonicalize(at).expect("the package")
+    };
+    let ours = package(&dir.join("Boot"));
+    let theirs = package(&dir.join("Rust"));
+    let modes: [&[&str]; 3] = [
+        &["--runtime", "silo"],
+        &["--release", "--runtime", "silo"],
+        &[],
+    ];
+    for flags in modes {
+        let run = |boot: bool, root: &Path| {
+            let _ = std::fs::remove_dir_all(root.join("target"));
+            let mut c = Command::new(if boot { meadowboot_exe() } else { meadow() });
+            c.arg("run").arg("--offline").args(flags).arg(root);
+            if boot {
+                c.env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
+                    .env("MEADOW_HOST", meadow_host())
+                    .env_remove("MEADOW")
+                    .env_remove("MEADOWBOOT_EXPANSIONS");
+            }
+            let o = c.output().expect("a compiler runs");
+            (
+                o.status.code(),
+                String::from_utf8_lossy(&o.stdout).into_owned(),
+                String::from_utf8_lossy(&o.stderr).into_owned(),
+            )
+        };
+        let (code, out, err) = run(false, &theirs);
+        assert_eq!(code, Some(0), "{flags:?}: meadow:\n{out}{err}");
+        assert_eq!(out, expected, "{flags:?}: meadow:\n{err}");
+        // After what the build says it compiled, which is on standard output.
+        let (code, out, err) = run(true, &ours);
+        assert_eq!(code, Some(0), "{flags:?}: MeadowBoot:\n{out}{err}");
+        assert!(
+            out.ends_with(&format!("\n{expected}")),
+            "{flags:?}: MeadowBoot:\n{out}{err}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A package for `includeStr`, its `src/Main.mw` being `main`: beside it

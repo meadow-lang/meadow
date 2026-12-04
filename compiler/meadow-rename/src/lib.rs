@@ -537,6 +537,23 @@ fn bare_ctor(canonical: InternedString) -> InternedString {
     }
 }
 
+/// What a constructor's braces write that is not one of its fields, in the
+/// order written: under a label it does not declare, or under one written a
+/// second time.
+fn unkept<'f, T>(fields: &'f [(ast::Ident, T)], order: &[InternedString]) -> Vec<&'f T> {
+    let mut kept: Vec<InternedString> = Vec::new();
+    let mut rest = Vec::new();
+    for (label, x) in fields {
+        let l = *label.value();
+        if order.contains(&l) && !kept.contains(&l) {
+            kept.push(l);
+        } else {
+            rest.push(x);
+        }
+    }
+    rest
+}
+
 /// A name written in the source that the HIR does not keep.
 ///
 /// Most references survive resolution: a variable becomes a `VarId` in a
@@ -4455,6 +4472,12 @@ impl Resolver {
                 }
             }
         }
+        // A value under a label the constructor does not have, or under one
+        // written again, is resolved all the same, so that what is wrong in
+        // it is said too, and then dropped.
+        for e in unkept(fields, order) {
+            self.resolve_expr(e);
+        }
         self.unknown_fields(name, fields.iter().map(|(l, _)| l), order);
         // Where each field written is among the declared ones, in the order
         // written: what they are evaluated in.
@@ -4526,6 +4549,11 @@ impl Resolver {
                 Some(p) => pats.push(self.resolve_pat(p)),
                 None => pats.push(self.node(hir::Pat::Wildcard, span)),
             }
+        }
+        // The same of a pattern: what it binds is bound, so that the arm's
+        // body does not also say those names are undefined.
+        for p in unkept(fields, order) {
+            self.resolve_pat(p);
         }
         self.unknown_fields(name, fields.iter().map(|(l, _)| l), order);
         let label = self.node(name, name_span);
