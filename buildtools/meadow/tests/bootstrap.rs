@@ -7673,7 +7673,9 @@ fun usesBroken = broken 1
             assert!(out.status.success(), "types {}", file.display());
             (start.elapsed(), out)
         };
-        let (small, _) = timed(&base);
+        // Load only ever adds time, so the faster of two runs is the better
+        // measure of a one-line file, which everything below is measured from.
+        let small = timed(&base).0.min(timed(&base).0);
         let (few_typed, _) = timed(&few);
         let (many_typed, out) = timed(&many);
         let w = json_of(&out, "many problems");
@@ -7681,15 +7683,15 @@ fun usesBroken = broken 1
         assert_eq!(decl(&w, "value:ok")["type"], "n");
         // What the problems cost is the time past a one-line file's. Five
         // times the problems cost about five times as much when recovery is
-        // linear, and twenty-five times when it walks every part for each
-        // problem on the path this input takes (the first pass): measured,
-        // 8 to 10 seconds at 20000 problems and minutes at 100000. A runner
-        // stretches both runs alike, so the ratio holds where a fixed bound
-        // did not: on CI a one-line file has taken 22 seconds. Twelve times,
-        // with room for noise, sits between the two.
+        // linear, and up to twenty-five times when recovery walks every part
+        // for each problem: with the first pass taken out, that took 8 to 10
+        // seconds at 20000 problems and 46 at 40000, so minutes at 100000. A
+        // runner stretches both runs alike, so the ratio holds where a fixed
+        // bound did not: on CI a one-line file has taken 22 seconds. Ten
+        // times, with room for noise, sits between the two.
         let cost = |t: Duration| t.saturating_sub(small);
         assert!(
-            cost(many_typed) < cost(few_typed) * 12 + Duration::from_secs(15),
+            cost(many_typed) < cost(few_typed) * 10 + Duration::from_secs(15),
             "{many_typed:?} to type {more} problems and {few_typed:?} to type {fewer}, \
              where a one-line file took {small:?}"
         );
