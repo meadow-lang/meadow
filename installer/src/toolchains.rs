@@ -1591,18 +1591,35 @@ impl<'a> Manager<'a> {
         )
     }
 
-    /// Name `name` the default again, following `follows`, after a remove
-    /// that named another and then could not go on: nothing has changed.
-    /// What cannot be written back is said.
-    fn name_back(&mut self, lang: Lang, name: &str, follows: Channel) {
-        let back = write_default(&self.home, lang, name)
-            .and_then(|()| set_channel(&self.home, lang, follows));
-        if let Err(e) = back {
+    /// Undo what a remove that could not go on wrote of the toolchain it
+    /// named to take `name`'s place (`named`): name `name` the default again,
+    /// and follow `follows` again. Each is tried on its own, and only what
+    /// was written; what cannot be undone is said. Answers whether all of it
+    /// was, so that nothing has changed.
+    fn name_back(&mut self, lang: Lang, name: &str, follows: Channel, named: Named) -> bool {
+        let mut undone = true;
+        if named.default
+            && let Err(e) = write_default(&self.home, lang, name)
+        {
+            undone = false;
             self.warn(format!(
-                "{e}: run `meadowup default {} {name}` to name it the default again",
-                lang.name()
+                "{e}: another is named the default {l}, though {l} {name} is still \
+                 installed and in bin; run `meadowup default {l} {name}` to name it again",
+                l = lang.name()
             ));
         }
+        if named.channel
+            && let Err(e) = set_channel(&self.home, lang, follows)
+        {
+            undone = false;
+            self.warn(format!(
+                "{e}: {l} no longer follows the {} channel; run `meadowup default {l} {name}` \
+                 to follow {name}'s again",
+                follows.name(),
+                l = lang.name()
+            ));
+        }
+        undone
     }
 
     /// Take `lang`'s toolchain `name` away. Not the default meadow, which is
@@ -1652,16 +1669,23 @@ impl<'a> Manager<'a> {
         // The default named, and the channel it is of, are written together,
         // before the move: stopped between them, a later `update` would
         // follow the channel of what was removed, and fetch it again.
+        // A channel that is the one followed already is not written: a
+        // channel file that cannot be written does not then refuse a remove
+        // that changes no channel.
         let next_channel = next.as_ref().and_then(Build::channel);
+        let mut named = Named::default();
         if let Some(next) = &next {
-            let named =
-                write_default(&self.home, lang, &next.name).and_then(|()| match next_channel {
-                    Some(ch) => set_channel(&self.home, lang, ch),
-                    None => Ok(()),
-                });
-            if let Err(e) = named {
-                self.name_back(lang, &b.name, follows);
-                return Err(e);
+            let mut written = write_default(&self.home, lang, &next.name);
+            if written.is_ok() {
+                named.default = true;
+                if let Some(ch) = next_channel.filter(|ch| *ch != follows) {
+                    written = set_channel(&self.home, lang, ch);
+                    named.channel = written.is_ok();
+                }
+            }
+            if let Err(e) = written {
+                let undone = self.name_back(lang, &b.name, follows, named);
+                return Err(refused(lang, name, &e, undone));
             }
         }
         let mut left = None;
@@ -1669,11 +1693,12 @@ impl<'a> Manager<'a> {
             left = match toolchain::remove_dir(dir) {
                 Ok(left) => left,
                 Err(e) => {
-                    if next.is_some() {
-                        self.name_back(lang, &b.name, follows);
-                    }
-                    return Err(format!(
-                        "{e}; if a program from it is running, close it and remove again"
+                    let undone = self.name_back(lang, &b.name, follows, named);
+                    return Err(refused(
+                        lang,
+                        name,
+                        &format!("{e}; if a program from it is running, close it and remove again"),
+                        undone,
                     ));
                 }
             };
@@ -1718,6 +1743,30 @@ impl<'a> Manager<'a> {
         self.relink();
         Ok(())
     }
+}
+
+/// What a remove wrote to name the toolchain to take the removed one's
+/// place, before it moved the removed one aside.
+#[derive(Debug, Default, Clone, Copy)]
+struct Named {
+    /// The default file names it.
+    default: bool,
+    /// The channel file names its channel.
+    channel: bool,
+}
+
+/// The error for a remove of `lang`'s `name` that could not go on (`e`):
+/// saying, where it is so, that nothing was changed.
+fn refused(lang: Lang, name: &str, e: &str, nothing_changed: bool) -> String {
+    format!(
+        "could not remove {} {name}: {e}{}",
+        lang.name(),
+        if nothing_changed {
+            "; nothing was changed"
+        } else {
+            ""
+        }
+    )
 }
 
 /// What is said of a default that was named, but that `bin` did not hold,

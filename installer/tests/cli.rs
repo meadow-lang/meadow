@@ -115,6 +115,19 @@ fn the_init_script_hands_curl_the_token_on_its_input_and_not_its_command_line() 
     assert_eq!(stdin, format!("Authorization: Bearer {token}\n"));
 }
 
+/// Say, where whoever runs the tests sees it even with the output of passing
+/// tests hidden, that a test checked nothing: what it needs cannot be made
+/// here (`why`).
+#[cfg(unix)]
+fn skipped(why: &str) {
+    use std::io::Write;
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("a test")
+        .to_string();
+    let _ = writeln!(std::io::stderr(), "note: {test} checked nothing: {why}");
+}
+
 /// `meadowup <args>` with `MEADOW_HOME` set to `home` and the user's home
 /// directory, where shell profiles are, set to `user`.
 #[cfg(unix)]
@@ -302,7 +315,8 @@ fn an_env_a_profile_still_sources_is_kept_by_uninstall() {
         .open(user.join(".profile"))
         .is_ok()
     {
-        return; // run as root, which no permission stops
+        skipped("no permission stops what runs as root");
+        return;
     }
     let out = meadowup_as(&user, home.to_str().unwrap(), &["uninstall"]);
     let said = String::from_utf8_lossy(&out.stderr).to_string();
