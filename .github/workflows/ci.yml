@@ -27,8 +27,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The suite, as legs of one matrix. Linux runs all of `check.sh` in one leg.
+  # Windows runs it in two at once -- the tests that build MeadowBoot, and the
+  # rest (`check.sh --part`) -- since one after the other they came to between
+  # 70 and 120 minutes on a Windows runner, two thirds of that the MeadowBoot
+  # tests, and a slow runner reached the timeout below. Apart, the longer leg
+  # is the MeadowBoot one, at about an hour.
+  #
+  # The job id stays `check`: `rust-cache` keys on it, and a new id would
+  # start from no cache at all.
   check:
-    name: check (${{ matrix.os }})
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     # The default is six hours, which is how long a hung step would otherwise
     # hold a runner. This is not a guess at how long a run takes, and must not
@@ -43,7 +52,20 @@ jobs:
       matrix:
         # Linux is where releases are cut from; Windows is where the work is
         # done, and the only place path handling and the installer differ.
-        os: [ubuntu-latest, windows-latest]
+        #
+        # `check (ubuntu-latest)` is a name branch protection requires, so the
+        # Linux leg keeps it. `check (windows-latest)`, the other one, is the
+        # `windows` job below, which passes only when every leg did.
+        include:
+          - os: ubuntu-latest
+            part: all
+            name: check (ubuntu-latest)
+          - os: windows-latest
+            part: meadowboot
+            name: check (windows-latest, MeadowBoot)
+          - os: windows-latest
+            part: rest
+            name: check (windows-latest, all but MeadowBoot)
 
     steps:
       - uses: actions/checkout@v4
@@ -65,9 +87,9 @@ jobs:
 
       # `check.sh` also builds the VS Code extension, which needs npm. It skips
       # that step when npm is absent, so this is what makes it a gate rather
-      # than a suggestion.
+      # than a suggestion. The MeadowBoot part builds no extension.
       - uses: actions/setup-node@v4
-        if: steps.checked.outputs.skip != 'true'
+        if: steps.checked.outputs.skip != 'true' && matrix.part != 'meadowboot'
         with:
           node-version: "20"
 
@@ -76,9 +98,15 @@ jobs:
       # crates and test binaries, which are rebuilt on every change anyway.
       # Caching whole target directories made the cache several gigabytes, and
       # saving that on Windows took longer than the checks.
+      #
+      # The two Windows legs share one key. The MeadowBoot leg builds only
+      # `buildtools`, so it reads the cache and leaves saving it to the other,
+      # which builds every workspace: whichever saved first would be the
+      # cache, and a cache of one workspace would cost the next run the rest.
       - uses: Swatinem/rust-cache@v2
         if: steps.checked.outputs.skip != 'true'
         with:
+          save-if: ${{ matrix.part != 'meadowboot' }}
           workspaces: |
             compiler
             glade
@@ -94,25 +122,38 @@ jobs:
       # not compiled again (`clang_link` in `buildtools/meadow/src/aot.rs`
       # says so by a hash of the text), so with the last build's objects only
       # the modules a change touched are compiled, and nothing is taken on
-      # trust that the build does not check. Keyed by the runner's image,
-      # since the image is what says which clang made them. A run reads what
-      # its own ref saved last, or else `master`'s; a merge queue's ref is
-      # gone once its run is, so a queue run saves nothing.
-      - name: Which runner image
-        id: image
-        if: steps.checked.outputs.skip != 'true'
+      # trust that the build does not check. A run reads what its own ref
+      # saved last, or else `master`'s; a merge queue's ref is gone once its
+      # run is, so a queue run saves nothing. Only the legs that build
+      # MeadowBoot read or save them.
+      #
+      # Keyed by the clang that made them, which is what the hash leaves out.
+      # It was keyed by the runner's image, but GitHub serves two image
+      # versions at once for days while one replaces the other, and a run on
+      # the image `master` had not saved under found nothing: on 2026-12-04
+      # every Windows run on the newer image built MeadowBoot from nothing,
+      # 12 to 21 minutes where one that found the objects took 6 to 14, though
+      # neither image changed LLVM (their release notes say so by not listing
+      # it), and the objects are clang's alone.
+      - name: Which clang
+        id: clang
+        if: steps.checked.outputs.skip != 'true' && matrix.part != 'rest'
         shell: bash
-        run: echo "version=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+        run: |
+          line=$(clang --version 2>/dev/null | head -n 1 || true)
+          version=$(printf '%s' "${line:-no clang}" | tr -c 'A-Za-z0-9.' '-')
+          echo "clang: ${line:-none}"
+          echo "version=${RUNNER_OS}-${RUNNER_ARCH}-${version}" >> "$GITHUB_OUTPUT"
 
       - name: Restore MeadowBoot's objects
-        if: steps.checked.outputs.skip != 'true'
+        if: steps.checked.outputs.skip != 'true' && matrix.part != 'rest'
         uses: actions/cache/restore@v4
         with:
           path: |
             bootstrap/target/release/native/silo/*.o
             bootstrap/target/release/native/silo/MeadowBoot.units
-          key: meadowboot-objects-${{ steps.image.outputs.version }}-${{ github.sha }}
-          restore-keys: meadowboot-objects-${{ steps.image.outputs.version }}-
+          key: meadowboot-objects-${{ steps.clang.outputs.version }}-${{ github.sha }}
+          restore-keys: meadowboot-objects-${{ steps.clang.outputs.version }}-
 
       # Invoked through `bash` rather than executed: the tree is developed on
       # Windows, where `core.filemode` is off, so a script's executable bit is
@@ -120,13 +161,32 @@ jobs:
       - name: Check
         if: steps.checked.outputs.skip != 'true'
         shell: bash
-        run: bash scripts/check.sh
+        run: bash scripts/check.sh --part "${{ matrix.part }}"
 
       - name: Save MeadowBoot's objects
-        if: steps.checked.outputs.skip != 'true' && github.event_name != 'merge_group'
+        if: steps.checked.outputs.skip != 'true' && matrix.part != 'rest' && github.event_name != 'merge_group'
         uses: actions/cache/save@v4
         with:
           path: |
             bootstrap/target/release/native/silo/*.o
             bootstrap/target/release/native/silo/MeadowBoot.units
-          key: meadowboot-objects-${{ steps.image.outputs.version }}-${{ github.sha }}
+          key: meadowboot-objects-${{ steps.clang.outputs.version }}-${{ github.sha }}
+
+  # `check (windows-latest)`, the name branch protection requires of Windows:
+  # passed when every leg above passed, and failed otherwise -- a Windows leg
+  # that failed or ran out of time, and the Linux one too, since a matrix's
+  # legs are only answered for together. Run whatever they came to, so that
+  # it never reads as skipped, which a required check counts as passed.
+  windows:
+    name: check (windows-latest)
+    needs: check
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Did every leg pass?
+        env:
+          LEGS: ${{ needs.check.result }}
+        run: |
+          echo "the legs of check came to: $LEGS"
+          test "$LEGS" = success

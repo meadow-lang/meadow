@@ -7,6 +7,11 @@
 #   scripts/check.sh                 tests, and the checks that pass today
 #   scripts/check.sh --strict        ...plus rustfmt and clippy (not clean yet)
 #   scripts/check.sh --version v0.2.0    ...plus: the tag matches the manifests
+#   scripts/check.sh --part meadowboot   only the tests that build MeadowBoot
+#   scripts/check.sh --part rest         everything else
+#
+# The two parts are the whole script between them, for CI to run on two
+# machines at once: see `ci.yml`.
 #
 # `scripts/check-parallel.sh` runs the same checks side by side, and the
 # release workflow's smoke test with them: what to run before a push.
@@ -19,14 +24,20 @@ cd "$(dirname "$0")/.."
 
 STRICT=0
 VERSION=""
+PART=all
 while [ $# -gt 0 ]; do
   case "$1" in
     --strict) STRICT=1 ;;
     --version) VERSION="${2:-}"; shift ;;
+    --part) PART="${2:-}"; shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
 done
+case "$PART" in
+  all | meadowboot | rest) ;;
+  *) echo "--part is all, meadowboot or rest, not '$PART'" >&2; exit 2 ;;
+esac
 
 # The tree is five independent Cargo workspaces, so there is no one
 # `cargo test --workspace` that covers it. Missing one is the whole reason this
@@ -46,8 +57,49 @@ if [ -n "$VERSION" ]; then
 fi
 
 # --- tests -------------------------------------------------------------------
+#
+# The test binaries that build MeadowBoot -- `tests/bootstrap.rs`, and the
+# differentials that run it -- are most of a run: on a Windows runner, a build
+# of MeadowBoot and then the better part of an hour of comparing it with this
+# compiler. They are the ones that say how they get it, in a `meadowboot_exe`,
+# which is what picks them out here, so that a new one goes with the others
+# without anybody listing it.
+#
+# `--part meadowboot` is those and nothing else; `--part rest` is the script
+# without them, so that CI can run both at once on two machines.
+
+meadowboot_tests() {
+  { grep -l 'fn meadowboot_exe' buildtools/*/tests/*.rs || true; } | sed -e 's|.*/||' -e 's|\.rs$||' | sort -u
+}
+
+if [ "$PART" = "meadowboot" ]; then
+  targets=()
+  for t in $(meadowboot_tests); do targets+=(--test "$t"); done
+  # None found would be a bare `cargo test`: everything, and a pass that
+  # says nothing about MeadowBoot.
+  if [ "${#targets[@]}" = 0 ]; then
+    echo "no test in buildtools/*/tests has a meadowboot_exe: what changed?" >&2
+    exit 1
+  fi
+  step "test: buildtools (what builds MeadowBoot: ${targets[*]})"
+  (cd buildtools && cargo test --quiet --workspace "${targets[@]}")
+  printf '\n\033[1;32mall checks passed\033[0m (the MeadowBoot part)\n'
+  exit 0
+fi
 
 for ws in $WORKSPACES; do
+  if [ "$ws" = "buildtools" ] && [ "$PART" = "rest" ]; then
+    # What a bare `cargo test` runs -- the libraries, the binaries, every
+    # integration test and the doctests -- but the tests above.
+    skip=" $(meadowboot_tests | tr '\n' ' ') "
+    targets=(--lib --bins)
+    for t in $(ls buildtools/*/tests/*.rs | sed -e 's|.*/||' -e 's|\.rs$||' | sort -u); do
+      case "$skip" in *" $t "*) ;; *) targets+=(--test "$t") ;; esac
+    done
+    step "test: buildtools (but what builds MeadowBoot)"
+    (cd buildtools && cargo test --quiet --workspace "${targets[@]}" && cargo test --quiet --workspace --doc)
+    continue
+  fi
   step "test: $ws"
   (cd "$ws" && cargo test --quiet)
 done
