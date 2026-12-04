@@ -7674,10 +7674,11 @@ fun usesBroken = broken 1
         let w = json_of(&out, "many problems");
         assert_eq!(w["errors"].as_array().unwrap().len(), problems);
         assert_eq!(decl(&w, "value:ok")["type"], "n");
-        // Linear recovery types this in about a second and a half more than
-        // the tree takes to read. Recovery that walks every part for each
-        // problem took 8 to 10 seconds at 20000 problems and grows with the
-        // square, so at 100000 it takes minutes, far past the bound. The bound
+        // Linear recovery types this in about a second more than the tree
+        // takes to read. Recovery that walks every part for each problem on
+        // the path this input takes (the first pass) took 8 to 10 seconds at
+        // 20000 problems and grows with the square, so at 100000 it takes
+        // minutes, far past the bound. The bound
         // is twice the work of a small file and the tree, with room besides,
         // so that a loaded runner, which stretches every run alike, stays
         // under it: one once took 22 seconds for a one-line file.
