@@ -102,10 +102,12 @@
 //! program ends when its first thread -- `main` -- does, as in Go; threads still
 //! running then are dropped.
 //!
-//! Only a running thread can wake a waiting one. So the scheduler counts the
-//! threads that are running or queued, and if that count reaches zero with
-//! `main` unfinished, every thread is waiting on another and none ever will
-//! stop: a deadlock, reported as an error.
+//! Only a running thread can wake a waiting one, or a call into the world or
+//! a sleep coming to its end. So the scheduler counts the threads that are
+//! running or queued and the calls and sleeps under way, both in one word
+//! ([`Live`]), and if that word reaches zero with `main` unfinished, every
+//! thread is waiting on another and none ever will stop: a deadlock,
+//! reported as an error.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -372,7 +374,7 @@ fn run_all(
         }))]),
         world,
         stm_waiters: Mutex::new(std::collections::HashMap::new()),
-        active: AtomicUsize::new(1),
+        live: Live::main(),
         sleeping: AtomicUsize::new(0),
         sleep: Mutex::new(()),
         wake: Condvar::new(),
@@ -388,7 +390,6 @@ fn run_all(
         waits: Arc::new(meadow_rt::net::Waits::default()),
         io: Mutex::new(IoQueue::default()),
         io_ready: Condvar::new(),
-        io_pending: AtomicUsize::new(0),
         timers: Mutex::new(Timers::default()),
         timer_ready: Condvar::new(),
         timing: AtomicBool::new(false),
@@ -592,9 +593,9 @@ struct Shared<'p> {
     /// between the check and the parking.
     world: Arc<crate::stm::World>,
     stm_waiters: Mutex<std::collections::HashMap<u32, Vec<WaitSlot<'p>>>>,
-    /// Threads running or queued. Waiting ones are not counted -- see the
-    /// module docs on deadlock.
-    active: AtomicUsize,
+    /// Threads running or queued, and calls into the world and sleeps under
+    /// way -- see [`Live`] and the module docs on deadlock.
+    live: Live,
     /// Workers asleep, and what wakes them.
     sleeping: AtomicUsize,
     sleep: Mutex<()>,
@@ -620,9 +621,6 @@ struct Shared<'p> {
     /// an I/O thread to make it.
     io: Mutex<IoQueue<'p>>,
     io_ready: Condvar,
-    /// Calls made or to be made, and threads asleep on the timer: a thread
-    /// waiting on one is not deadlocked, whatever else is waiting.
-    io_pending: AtomicUsize,
     /// Threads in `Time.sleep`, by when each wakes, for [`timer_thread`].
     timers: Mutex<Timers<'p>>,
     timer_ready: Condvar,
@@ -677,6 +675,55 @@ struct IoQueue<'p> {
     idle: usize,
 }
 
+/// What could still wake a waiting thread: threads running or queued
+/// (active), and calls into the world made or to be made and threads asleep
+/// on the timer (pending) -- a thread waiting on one of those is not
+/// deadlocked, whatever else is waiting.
+///
+/// The two counts share one word, active in the low half and pending in the
+/// high, so that the thread counted out last sees both at the same instant.
+/// Kept apart, the last thread to wait would take active to zero and then
+/// read pending, and an I/O thread answering a call in between -- counting
+/// its thread active, then the call done -- would leave it reading no call
+/// and no thread: a deadlock reported in a program with one thread that is
+/// running. A program that only reads and writes sockets, on one thread,
+/// did that now and then on a busy machine.
+struct Live(AtomicU64);
+
+impl Live {
+    const ACTIVE: u64 = 1;
+    const PENDING: u64 = 1 << 32;
+
+    /// `main`, running.
+    fn main() -> Self {
+        Live(AtomicU64::new(Self::ACTIVE))
+    }
+
+    /// A thread is running or queued.
+    fn activate(&self) {
+        self.0.fetch_add(Self::ACTIVE, Ordering::SeqCst);
+    }
+
+    /// A thread stopped running or being queued. Is that the last thing that
+    /// could wake anyone -- no thread active and nothing pending?
+    #[must_use]
+    fn release(&self) -> bool {
+        self.0.fetch_sub(Self::ACTIVE, Ordering::SeqCst) == Self::ACTIVE
+    }
+
+    /// A call into the world, or a sleep, is under way. Counted before its
+    /// thread is counted out, so the two never both read zero.
+    fn pend(&self) {
+        self.0.fetch_add(Self::PENDING, Ordering::SeqCst);
+    }
+
+    /// A call or a sleep is over. Its thread, if it is to run, is counted
+    /// active first.
+    fn unpend(&self) {
+        self.0.fetch_sub(Self::PENDING, Ordering::SeqCst);
+    }
+}
+
 /// A lock, carrying on past a panic elsewhere: the data behind these locks is
 /// queues and counters, which a panicking worker leaves consistent.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -727,14 +774,9 @@ impl<'p> Shared<'p> {
     /// Called with whatever it waits on still locked, so nothing can wake it
     /// before it is counted out.
     fn release(&self) {
-        // A call into the world counts until its thread is active again,
-        // and it is counted active before the call stops counting: so this
-        // never sees neither.
-        if self.active.fetch_sub(1, Ordering::SeqCst) == 1
-            && self.io_pending.load(Ordering::SeqCst) == 0
-        {
-            // Nothing running and nothing queued: nobody is left who could
-            // wake a waiting thread.
+        if self.live.release() {
+            // Nothing running, nothing queued and nothing pending: nobody is
+            // left who could wake a waiting thread.
             self.finish(Err(Error {
                 msg: meadow_rt::thread::DEADLOCK.into(),
             }));
@@ -921,14 +963,14 @@ impl<'s, 'p: 's> Worker<'s, 'p> {
     /// Put a new thread on this worker's queue, counted as active, where an
     /// idle worker may take it.
     fn schedule(&self, fiber: Box<Fiber<'p>>) {
-        self.shared.active.fetch_add(1, Ordering::SeqCst);
+        self.shared.live.activate();
         self.requeue(fiber);
     }
 
     /// Run a thread this worker just woke as soon as the current one stops,
     /// counted as active. Whatever held the slot before goes on the queue.
     fn schedule_next(&mut self, fiber: Box<Fiber<'p>>) {
-        self.shared.active.fetch_add(1, Ordering::SeqCst);
+        self.shared.live.activate();
         if let Some(bumped) = self.next.replace(fiber) {
             self.requeue(bumped);
         }
@@ -1080,7 +1122,7 @@ impl<'s, 'p: 's> Worker<'s, 'p> {
                             // Taken from the timer, which now finds it gone:
                             // counted off here, once it is active again.
                             if sleeping {
-                                sh.io_pending.fetch_sub(1, Ordering::SeqCst);
+                                sh.live.unpend();
                             }
                         }
                     }
@@ -1105,8 +1147,8 @@ impl<'s, 'p: 's> Worker<'s, 'p> {
                         return Some(fiber);
                     }
                     // Counted as pending before the thread is counted out --
-                    // see `Shared::release`.
-                    sh.io_pending.fetch_add(1, Ordering::SeqCst);
+                    // see [`Live`].
+                    sh.live.pend();
                     let more = {
                         let mut io = lock(&sh.io);
                         io.calls.push_back((slot, job.0));
@@ -1124,7 +1166,7 @@ impl<'s, 'p: 's> Worker<'s, 'p> {
                 Request::Sleep { until, dst } => {
                     // Pending before it is filed where a canceller can take it
                     // out, since whoever takes it out counts it off.
-                    sh.io_pending.fetch_add(1, Ordering::SeqCst);
+                    sh.live.pend();
                     let slot: WaitSlot<'p> = Arc::new(Mutex::new(Some((fiber, dst))));
                     let cancelled = {
                         let held = lock(&slot);
@@ -1133,7 +1175,7 @@ impl<'s, 'p: 's> Worker<'s, 'p> {
                     };
                     if cancelled {
                         let (mut fiber, _) = lock(&slot).take().expect("not filed yet");
-                        sh.io_pending.fetch_sub(1, Ordering::SeqCst);
+                        sh.live.unpend();
                         fiber.wake = Wake::Fail(meadow_rt::thread::CANCELLED.into());
                         return Some(fiber);
                     }
@@ -1502,10 +1544,10 @@ fn io_thread(sh: &Shared) {
             Some(f)
         });
         if let Some(fiber) = fiber {
-            sh.active.fetch_add(1, Ordering::SeqCst);
+            sh.live.activate();
             lock(&sh.global).push_back(fiber);
         }
-        sh.io_pending.fetch_sub(1, Ordering::SeqCst);
+        sh.live.unpend();
         sh.nudge();
     }
 }
@@ -1530,10 +1572,10 @@ fn timer_thread(sh: &Shared) {
                 if let Some((mut f, dst)) = lock(&due.slot).take() {
                     f.wake = Wake::Set(dst, crate::value::Value::Unit);
                     // Active again before it stops counting as pending -- see
-                    // `Shared::release`.
-                    sh.active.fetch_add(1, Ordering::SeqCst);
+                    // [`Live`].
+                    sh.live.activate();
                     lock(&sh.global).push_back(f);
-                    sh.io_pending.fetch_sub(1, Ordering::SeqCst);
+                    sh.live.unpend();
                     sh.nudge();
                 }
                 continue;
