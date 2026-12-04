@@ -7710,6 +7710,140 @@ fun main () = println \"${after}\"
         );
     }
 
+    /// A source that uses the package `Mira` its package depends on.
+    const UNSAVED: &str = "use Mira as M\n\nfun g = M.greet 1\n";
+
+    /// A package `name` in `dir` that depends on a package `Mira` beside
+    /// it, which exports `greet`, and whose `src/` has nothing in it yet:
+    /// the path its `Main.mw` will have.
+    fn unsaved_with_dependency(dir: &Path, name: &str) -> PathBuf {
+        let mira = dir.join("Mira");
+        std::fs::create_dir_all(mira.join("src")).expect("a directory");
+        std::fs::write(
+            mira.join("Meadow.toml"),
+            "[package]\nname = \"Mira\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("a manifest");
+        std::fs::write(
+            mira.join("src").join("Lib.mw"),
+            "@pub fun greet (x : Int) : Int = x + 1\n",
+        )
+        .expect("a source");
+        let root = dir.join(name);
+        std::fs::create_dir_all(root.join("src")).expect("a directory");
+        std::fs::write(
+            root.join("Meadow.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n\
+                 [dependencies]\nMira = {{ path = \"../Mira\" }}\n"
+            ),
+        )
+        .expect("a manifest");
+        root.join("src").join("Main.mw")
+    }
+
+    /// `v`, the types of `UNSAVED`, has nothing wrong in it, and its use
+    /// of `greet` is the dependency's.
+    fn greets(v: &Value, what: &str) {
+        assert!(
+            v["errors"].as_array().is_some_and(|e| e.is_empty()),
+            "{what}: {v}"
+        );
+        let used = UNSAVED.rfind("greet").unwrap();
+        let refs = v["refs"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{what}: {v}"));
+        let r = refs
+            .iter()
+            .find(|r| span_of(&r["span"]) == Some((used, used + "greet".len())))
+            .unwrap_or_else(|| panic!("{what}: no use of `greet` in {refs:?}"));
+        assert_eq!(r["id"], "value:greet", "{what}: {r}");
+        assert_eq!(r["module"], "Mira", "{what}: {r}");
+        assert_eq!(r["type"], "Int -> Int", "{what}: {r}");
+    }
+
+    /// An editor's buffer for a file of a package's `src/` that is not on
+    /// the disk yet is a module of that package, as it will be once saved:
+    /// studied with what the package depends on, not alone -- whether its
+    /// path is absolute or relative. A relative path is read from where the
+    /// shell's `PWD` says it is, so each run here is given one: MeadowBoot
+    /// reads it, not the directory it is started in. A file the package's
+    /// build would not read -- outside its `src/`, under a `target`
+    /// directory there, or not ending in a lowercase `.mw` -- is still no
+    /// module of it, and is studied alone.
+    #[test]
+    fn an_unsaved_file_is_studied_with_its_package() {
+        let dir = meadow_scratch::scratch!("meadowboot-types-unsaved-{}", std::process::id());
+        let path = unsaved_with_dependency(&dir, "Fresh");
+        let len = UNSAVED.len().to_string();
+        let typed = |file: &Path, from: &Path, text: &str| {
+            let n = text.len().to_string();
+            let mut c = command("types", from);
+            c.env("PWD", from)
+                .args([
+                    "--json".as_ref(),
+                    "--stdin".as_ref(),
+                    n.as_ref(),
+                    file.as_os_str(),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = c.spawn().expect("MeadowBoot runs");
+            child
+                .stdin
+                .take()
+                .expect("its input")
+                .write_all(text.as_bytes())
+                .expect("the source is written");
+            let out = child.wait_with_output().expect("MeadowBoot runs");
+            json_of(&out, &file.display().to_string())
+        };
+        let src = dir.join("Fresh").join("src");
+        for (file, from) in [
+            (path.clone(), dir.to_path_buf()),
+            (PathBuf::from("Fresh/src/Main.mw"), dir.to_path_buf()),
+            (PathBuf::from("Main.mw"), src.clone()),
+        ] {
+            let what = format!("{} from {}", file.display(), from.display());
+            greets(&typed(&file, &from, UNSAVED), &what);
+        }
+        // Its syntax, which reads nothing but the text.
+        let out = run(
+            "syntax",
+            &dir,
+            &[
+                "--json".as_ref(),
+                "--stdin".as_ref(),
+                len.as_ref(),
+                path.as_os_str(),
+            ],
+            Some(UNSAVED.as_bytes()),
+        );
+        let tree = json_of(&out, "its syntax");
+        assert_eq!(tree["errors"], serde_json::json!([]), "{tree}");
+        // What the build would not read is studied alone, as before: typed,
+        // but without the package's dependencies.
+        for alone in [
+            dir.join("Fresh").join("Notes.mw"),
+            src.join("target").join("Built.mw"),
+            src.join("Shouted.MW"),
+        ] {
+            let v = typed(&alone, &dir, UNSAVED);
+            let errors = v["errors"].as_array().expect("its errors");
+            assert!(
+                errors.len() == 1
+                    && errors[0]["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("no module `Mira`")),
+                "{}: {v}",
+                alone.display()
+            );
+            assert_eq!(decl(&v, "value:g")["type"], "a", "{}", alone.display());
+        }
+        assert!(!path.exists(), "nothing writes the file");
+    }
+
     /// Brackets are never cut: an operator applied to an operand in
     /// brackets spans them, and so does an operator in brackets applied.
     /// And the rest of what is not a plain name: an arrow's result that is
@@ -8141,11 +8275,40 @@ fun usesBroken = broken 1
         }
 
         fn open(&mut self, path: &Path, text: &str) {
+            self.open_uri(&uri(path), text);
+        }
+
+        /// A document opened at `uri`, written as the editor writes it.
+        fn open_uri(&mut self, uri: &str, text: &str) {
             self.notify(
                 "textDocument/didOpen",
-                serde_json::json!({"textDocument": {"uri": uri(path), "languageId": "meadow",
+                serde_json::json!({"textDocument": {"uri": uri, "languageId": "meadow",
                     "version": 1, "text": text}}),
             );
+        }
+
+        /// What the server next says is wrong in the document at `path`:
+        /// asked before any request, which would pass over it.
+        fn diagnostics(&mut self, path: &Path) -> Vec<Value> {
+            let want = uri(path);
+            loop {
+                match self.from.recv_timeout(Duration::from_secs(600)) {
+                    Ok(m)
+                        if m["method"] == "textDocument/publishDiagnostics"
+                            && m["params"]["uri"] == want.as_str() =>
+                    {
+                        return m["params"]["diagnostics"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default();
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = self.child.kill();
+                        panic!("no diagnostics for {want}: {e}");
+                    }
+                }
+            }
         }
 
         fn close(&mut self, path: &Path) {
@@ -8156,9 +8319,13 @@ fun usesBroken = broken 1
         }
 
         fn types(&mut self, path: &Path) -> Value {
+            self.types_uri(&uri(path))
+        }
+
+        fn types_uri(&mut self, uri: &str) -> Value {
             self.request(
                 "meadowboot/types",
-                serde_json::json!({"textDocument": {"uri": uri(path)}}),
+                serde_json::json!({"textDocument": {"uri": uri}}),
             )
         }
 
@@ -8433,6 +8600,82 @@ fun usesBroken = broken 1
                 "said only for the blanking: {e}"
             );
         }
+    }
+
+    /// A document opened for a file of a package's `src/` that is not on
+    /// the disk yet is a module of that package: nothing is said to be
+    /// wrong in what it uses of the package's dependencies, and its types
+    /// are theirs.
+    #[test]
+    fn the_language_server_studies_an_unsaved_file_with_its_package() {
+        let dir = meadow_scratch::scratch!("meadowboot-types-lsp-unsaved-{}", std::process::id());
+        let path = unsaved_with_dependency(&dir, "Opened");
+        let mut server = Server::start(&dir);
+        server.open(&path, UNSAVED);
+        let said = server.diagnostics(&path);
+        let answer = server.types(&path);
+        server.close(&path);
+        server.stop();
+        let wrong: Vec<&Value> = said
+            .iter()
+            .filter(|d| {
+                d["severity"] == 1 || d["message"].as_str().is_some_and(|m| m.contains("module"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert!(answer.get("error").is_none(), "{answer}");
+        greets(&answer["result"], "the language server");
+        assert!(!path.exists(), "nothing writes the file");
+    }
+
+    /// An unsaved module of a package, opened at a path the editor spells
+    /// otherwise than the package is spelt -- the drive's letter in lower
+    /// case and escaped, a directory above `src/` in upper case, as the
+    /// disk on Windows allows -- is the module its path from `src/` names:
+    /// another module that uses it finds it, and it is typed.
+    #[cfg(windows)]
+    #[test]
+    fn an_unsaved_module_spelled_otherwise_is_its_package_s() {
+        let dir = meadow_scratch::scratch!("meadowboot-types-lsp-cased-{}", std::process::id());
+        let main = "use Cased.Helper (helper)\n\nfun g = helper 1\n";
+        let held = "@pub fun helper (x : Int) : Int = x\n";
+        let path = package(&dir, "Cased", main);
+        let helper = path.with_file_name("Helper.mw");
+        let written = uri(&helper);
+        let (scheme, rest) = written.split_at("file:///".len());
+        let mut cs = rest.chars();
+        let drive = cs.next().expect("a drive").to_ascii_lowercase();
+        assert_eq!(cs.next(), Some(':'), "{written}");
+        let shouted =
+            format!("{scheme}{drive}%3A{}", cs.as_str()).replace("/Cased/src/", "/CASED/src/");
+        assert!(shouted.contains("/CASED/src/Helper.mw"), "{shouted}");
+        let mut server = Server::start(&dir);
+        server.open(&path, main);
+        server.open_uri(&shouted, held);
+        let using = server.types(&path);
+        let own = server.types_uri(&shouted);
+        server.stop();
+        let v = &using["result"];
+        assert!(
+            v["errors"].as_array().is_some_and(|e| e.is_empty()),
+            "{using}"
+        );
+        let used = main.rfind("helper").unwrap();
+        let refs = v["refs"].as_array().unwrap_or_else(|| panic!("{using}"));
+        let r = refs
+            .iter()
+            .find(|r| span_of(&r["span"]) == Some((used, used + "helper".len())))
+            .unwrap_or_else(|| panic!("no use of `helper` in {refs:?}"));
+        assert_eq!(r["id"], "value:helper", "{r}");
+        assert_eq!(r["module"], "Cased.Helper", "{r}");
+        assert_eq!(r["type"], "Int -> Int", "{r}");
+        let w = &own["result"];
+        assert!(
+            w["errors"].as_array().is_some_and(|e| e.is_empty()),
+            "{own}"
+        );
+        assert_eq!(decl(w, "value:helper")["type"], "Int -> Int");
+        assert!(!helper.exists(), "nothing writes the file");
     }
 
     /// The package a source is in: the nearest directory above it with a
