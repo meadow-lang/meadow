@@ -137,7 +137,8 @@ fn install_toolchain(home: &Path, releases: &dyn Releases, lang: Lang, wanted: &
 /// What a fake editor command does: write each command line it was given
 /// to `calls.txt` beside it, answer `--list-extensions` with Meadow's
 /// extension, and anything else as an install that worked -- or with
-/// `fails`, fail.
+/// `fails`, fail. An install whose file it can open, as the editor reads
+/// its arguments, it names in `found.txt`.
 fn fake_editor(dir: &Path, command: &str, fails: bool) -> PathBuf {
     if cfg!(windows) {
         let file = dir.join(format!("{command}.cmd"));
@@ -152,6 +153,7 @@ fn fake_editor(dir: &Path, command: &str, fails: bool) -> PathBuf {
              echo someone.else@1.0.0\r\n\
              exit /b 0\r\n\
              )\r\n\
+             if exist \"%~2\" echo %~nx2>>\"%~dp0found.txt\"\r\n\
              echo Extension was successfully installed.\r\n"
                 .to_string()
         };
@@ -166,6 +168,7 @@ fn fake_editor(dir: &Path, command: &str, fails: bool) -> PathBuf {
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/calls.txt\"\n\
              if [ \"$1\" = --list-extensions ]; then\n\
              echo ChrisMcDearman.Meadow@0.4.0\necho someone.else@1.0.0\nexit 0\nfi\n\
+             if [ -f \"$2\" ]; then basename \"$2\" >> \"$(dirname \"$0\")/found.txt\"; fi\n\
              echo Extension was successfully installed.\n"
         };
         std::fs::write(&file, body).unwrap();
@@ -564,13 +567,35 @@ fn the_extension_is_handed_to_the_editors_command_line() {
     assert!(said.contains("it runs `meadow lsp`"), "{said}");
     let ran = calls(&editors);
     assert_eq!(ran.len(), 2, "{ran:?}");
-    for (call, file) in ran
-        .iter()
-        .zip(["meadow-0.6.0.vsix", "meadow-theme-0.6.0.vsix"])
-    {
-        assert!(call.starts_with("--install-extension "), "{call}");
-        assert!(call.ends_with(&format!("{file} --force")), "{call}");
+    let files = ["meadow-0.6.0.vsix", "meadow-theme-0.6.0.vsix"];
+    for (call, file) in ran.iter().zip(files) {
+        // The path as the command line held it: quoted, where Rust quotes
+        // it for `cmd.exe` -- as it does one with a `~` in it, such as a
+        // short name of the temporary directory -- which the editor's own
+        // argument parsing takes off.
+        let path = call
+            .strip_prefix("--install-extension ")
+            .and_then(|c| c.strip_suffix(" --force"))
+            .unwrap_or_else(|| panic!("{call}"));
+        let path = path
+            .strip_prefix('"')
+            .and_then(|p| p.strip_suffix('"'))
+            .unwrap_or(path);
+        let path = Path::new(path);
+        assert_eq!(path.file_name().unwrap(), file, "{call}");
+        // Downloaded into a directory of its own in the temporary one,
+        // however that is named; gone now, as the download is.
+        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap();
+        assert_eq!(
+            canonical(path.parent().unwrap().parent().unwrap()),
+            canonical(&std::env::temp_dir()),
+            "{call}"
+        );
     }
+    // And what the editor was given was a file it could open.
+    let found = std::fs::read_to_string(editors.join("found.txt")).unwrap_or_default();
+    let found: Vec<&str> = found.lines().map(str::trim).collect();
+    assert_eq!(found, files, "{ran:?}");
     assert!(
         notes.contains(&Note::Info(
             "Extension was successfully installed.".to_string()
