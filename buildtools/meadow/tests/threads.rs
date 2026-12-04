@@ -133,6 +133,46 @@ fn a_thread_cancelled_while_it_waits_on_a_socket_is_woken() {
     }
 }
 
+#[test]
+fn a_thread_that_only_waits_on_sockets_is_not_taken_for_a_deadlock() {
+    // One thread, and every write and read a call an I/O thread makes. The
+    // scheduler once counted the thread out and then looked for calls under
+    // way, so an answer that came in between left it seeing neither, and it
+    // reported a deadlock in a program that was running. A busy machine made
+    // that likely, so several runs go at once, each with workers of its own.
+    let src = "use Std.Net as Net
+               fun spin (c : Net.Stream) (s : Net.Stream) (n : Int) : Int ! Eff =
+                 if n == 0 then 0
+                 else
+                   (match Net.writeText c \"x\" with
+                    | Err _ -> n
+                    | Ok _ ->
+                        (match Net.read s 1 with
+                         | Err _ -> n
+                         | Ok _ -> spin c s (n - 1)))
+               fun talk () : Int ! Eff =
+                 match Net.listen \"127.0.0.1\" 0 with
+                 | Err _ -> -1
+                 | Ok l ->
+                     (match Net.port l with
+                      | Err _ -> -2
+                      | Ok p ->
+                          (match Net.connect \"127.0.0.1\" p with
+                           | Err _ -> -3
+                           | Ok c ->
+                               (match Net.accept l with
+                                | Err _ -> -4
+                                | Ok (s, _) -> spin c s 20000)))
+               def result = talk ()
+";
+    let runs: Vec<_> = (0..16)
+        .map(|_| std::thread::spawn(move || run_main_std(src, meadow::Engine::Vm)))
+        .collect();
+    for run in runs {
+        assert_eq!(run.join().expect("the run ends"), "0");
+    }
+}
+
 // --- sleeping ----------------------------------------------------------------
 
 #[test]
