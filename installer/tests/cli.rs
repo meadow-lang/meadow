@@ -125,6 +125,8 @@ fn meadowup_as(user: &std::path::Path, home: &str, args: &[&str]) -> std::proces
         .env("MEADOW_HOME", home)
         .env("HOME", user)
         .env("USERPROFILE", user)
+        // Which profiles are made follows the login shell.
+        .env("SHELL", "/bin/sh")
         .stdin(Stdio::null())
         .output()
         .unwrap()
@@ -435,4 +437,145 @@ fn an_env_meadowup_did_not_write_is_neither_sourced_nor_unsourced() {
         "uninstall took the user's own line"
     );
     assert_eq!(std::fs::read_to_string(&env).unwrap(), "export MYVAR=1\n");
+}
+
+/// A directory of binaries `install idyll --from` takes: this meadowup as
+/// `idyll`, which says its version as an Idyll would, and no `requires`, so
+/// that no meadow is needed -- Idyll is all that is installed.
+fn idyll_from(base: &std::path::Path) -> std::path::PathBuf {
+    let from = base.join("idyll-from");
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_meadowup"),
+        from.join(meadowup::lang::exe("idyll")),
+    )
+    .unwrap();
+    from
+}
+
+#[test]
+fn idyll_installed_alone_is_in_bin_and_runs_and_uninstall_takes_it() {
+    let base = meadowup::scratch_dir("meadowup-idyll-alone").unwrap();
+    let home = base.join("home");
+    let home_s = home.to_str().unwrap();
+    let from = idyll_from(&base);
+    let out = meadowup(
+        &base,
+        home_s,
+        &[
+            "install",
+            "idyll",
+            "--no-modify-path",
+            "--from",
+            from.to_str().unwrap(),
+        ],
+    );
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bin = meadowup::bin_dir(&home);
+    let idyll = bin.join(meadowup::lang::exe("idyll"));
+    assert!(idyll.is_file(), "no idyll in bin");
+    assert!(!bin.join(meadowup::exe_name()).exists());
+    let ran = Command::new(&idyll)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "bin/idyll did not run");
+    assert!(
+        said.contains(&format!("Add this to your PATH: {}", bin.display())),
+        "{said}"
+    );
+
+    let out = meadowup(&base, home_s, &["which", "idyll"]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        idyll.display().to_string()
+    );
+
+    let out = meadowup(&base, home_s, &["uninstall", "--no-modify-path"]);
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(said.contains("idyll uninstalled"), "{said}");
+    assert!(!home.exists(), "the home was left");
+}
+
+#[cfg(unix)]
+#[test]
+fn idyll_installed_alone_is_on_a_new_login_shells_path_until_uninstalled() {
+    let base = meadowup::scratch_dir("meadowup-idyll-path").unwrap();
+    let user = base.join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    // Only `.bashrc`, which no login shell reads.
+    std::fs::write(user.join(".bashrc"), "# mine\n").unwrap();
+    let home = base.join("home");
+    let home_s = home.to_str().unwrap();
+    let from = idyll_from(&base);
+    let out = meadowup_as(
+        &user,
+        home_s,
+        &["install", "idyll", "--from", from.to_str().unwrap()],
+    );
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env = home.join("env");
+    assert!(
+        said.contains(&format!(
+            "Open a new shell, or run:  . \"{}\"",
+            env.display()
+        )),
+        "{said}"
+    );
+    let idyll = meadowup::bin_dir(&home).join("idyll");
+    let login = |user: &std::path::Path| {
+        Command::new("sh")
+            .args(["-lc", "command -v idyll"])
+            .env_clear()
+            .env("HOME", user)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let found = login(&user);
+    assert_eq!(
+        String::from_utf8_lossy(&found.stdout).trim(),
+        idyll.display().to_string(),
+        "{}",
+        String::from_utf8_lossy(&found.stderr)
+    );
+    for p in [".bashrc", ".profile"] {
+        let text = std::fs::read_to_string(user.join(p)).unwrap();
+        assert!(text.contains(&env.display().to_string()), "{p}: {text}");
+    }
+
+    let out = meadowup_as(&user, home_s, &["uninstall"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!home.exists(), "the home was left");
+    assert!(!login(&user).status.success(), "idyll is still found");
+    for p in [".bashrc", ".profile"] {
+        let text = std::fs::read_to_string(user.join(p)).unwrap();
+        assert!(!text.contains(&env.display().to_string()), "{p}: {text}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(user.join(".bashrc")).unwrap(),
+        "# mine\n"
+    );
 }

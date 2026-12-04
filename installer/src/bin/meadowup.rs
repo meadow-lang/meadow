@@ -35,7 +35,7 @@ use meadowup::release::{Download, GitHub};
 use meadowup::toolchains::{self, Build, Manager, Note, Request, number};
 use meadowup::ui::{self, bold};
 use meadowup::{
-    Provenance, bin_dir, closing_hint, exe_name, home, path, uninstall, up_name, version_of,
+    OnPath, Provenance, bin_dir, closing_hint, exe_name, home, path, uninstall, up_name, version_of,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -380,6 +380,10 @@ fn install(
     drop(m);
 
     if !out.changed {
+        // Nothing to put in place, but `bin` still goes on the PATH where it
+        // is not: an install leaves the language on it, whatever an earlier
+        // one did.
+        let on_path = meadowup::put_on_path(&bin, opts.modify_path, &mut sayer());
         let have = before.clone().unwrap_or_else(|| out.build.describe());
         println!();
         println!("  {} unchanged - {have}", bold(lang.name()));
@@ -388,6 +392,18 @@ fn install(
             ui::info(n);
         }
         println!();
+        if on_path == OnPath::Added {
+            println!(
+                "{}",
+                closing_hint(
+                    true,
+                    cfg!(windows),
+                    lang.name(),
+                    &meadowup::env_file(&opts.home),
+                    &bin
+                )
+            );
+        }
         return Ok(());
     }
 
@@ -402,17 +418,7 @@ fn install(
     // Whether `bin` was put on the PATH, or was there already: if not,
     // what is said at the end says to put it there, and not to source an
     // `env` that may not be meadowup's.
-    let added = if opts.modify_path {
-        path::add(&bin)
-    } else {
-        Ok(false)
-    };
-    match &added {
-        Ok(true) if opts.modify_path => ui::info(format!("added {} to your PATH", bin.display())),
-        Err(e) => ui::warn(format!("could not update PATH: {e}")),
-        _ => {}
-    }
-    let on_path = on_path(opts.modify_path, &added);
+    let on_path = meadowup::put_on_path(&bin, opts.modify_path, &mut sayer()).is_on();
     for name in &out.removed {
         ui::info(format!(
             "removed {} {name}, which this replaces",
@@ -750,12 +756,6 @@ fn should_pause(clicked: bool, no_args: bool, at_console: bool) -> bool {
     clicked && no_args && at_console
 }
 
-/// Whether `bin` is on the PATH after an install that was to put it there
-/// (`modify_path`), as adding it went (`added`).
-fn on_path(modify_path: bool, added: &Result<bool, String>) -> bool {
-    modify_path && added.is_ok()
-}
-
 fn help() {
     println!(
         "meadowup {} — installs and updates Meadow, and Idyll",
@@ -988,6 +988,23 @@ mod tests {
         assert!(!home.exists());
     }
 
+    #[test]
+    fn uninstall_takes_idyll_away_with_the_rest() {
+        let home = meadowup::scratch_dir("meadowup-uninstall-idyll").unwrap();
+        let bin = bin_dir(&home);
+        let idyll = Lang::Idyll.exe();
+        let kept = toolchains::toolchain_dir(&home, Lang::Idyll, "nightly-2026-12-03-e680379");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(bin.join(&idyll), "idyll").unwrap();
+        std::fs::write(bin.join("idyll.meadow"), "/x/meadow\n").unwrap();
+        std::fs::write(bin.join(up_name()), "meadowup").unwrap();
+        std::fs::write(kept.join(&idyll), "idyll").unwrap();
+        uninstall::mark(&home).unwrap();
+        uninstall(&options(&home)).unwrap();
+        assert!(!home.exists(), "the home was left");
+    }
+
     fn options(home: &Path) -> Options {
         Options {
             version: None,
@@ -1057,12 +1074,11 @@ mod tests {
     fn what_is_said_at_the_end_follows_whether_bin_went_on_the_path() {
         let env = Path::new("/h/env");
         let bin = Path::new("/h/bin");
-        // Asked to, and it did: Windows' registry, or a profile.
-        assert!(on_path(true, &Ok(true)));
-        assert!(on_path(true, &Ok(false)));
-        // Asked to, and it could not; or not asked.
-        assert!(!on_path(true, &Err("no".into())));
-        assert!(!on_path(false, &Ok(true)));
+        // Put there just now, or there already: Windows' registry, or a
+        // profile. Not asked to, or it could not be.
+        assert!(OnPath::Added.is_on());
+        assert!(OnPath::Already.is_on());
+        assert!(!OnPath::Not.is_on());
         let said = closing_hint(true, true, "meadow", env, bin);
         assert!(said.contains("Open a new terminal"), "{said}");
         let said = closing_hint(true, false, "meadow", env, bin);

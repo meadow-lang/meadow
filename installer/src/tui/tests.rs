@@ -564,3 +564,146 @@ fn a_wait_for_a_change_ends_when_its_time_is_up() {
     );
     assert!(app.running.is_some());
 }
+
+/// What an install does beyond the toolchain, with the PATH a test's own
+/// ([`crate::path::fake`]).
+const ON_PATH: Finish = Finish {
+    place_self: false,
+    modify_path: true,
+};
+
+fn run_on_path(home: &Path, fake: &Fake, op: Op) -> Result<String, String> {
+    perform(home, TARGET, fake, &op, ON_PATH, &mut |_| {})
+}
+
+fn install_idyll(wanted: Option<&str>) -> Op {
+    Op::Install {
+        lang: Lang::Idyll,
+        wanted: wanted.map(str::to_string),
+    }
+}
+
+#[test]
+fn idyll_installed_alone_is_put_in_bin_and_bin_on_the_path() {
+    // An Idyll that asks nothing of meadow, in a home that has never had
+    // one: Idyll is all there is.
+    let fake = Fake::new();
+    fake.idyll(
+        "v0.1.0-alpha",
+        "stable 0.1.0-alpha 2026-11-30 1234abc",
+        None,
+    );
+    let user = scratch_dir("meadowup-tui-idyll-user").unwrap();
+    let home = user.join(".meadow");
+    let bin = crate::bin_dir(&home);
+    crate::path::fake::set_up("", &user, Some("/bin/sh"));
+
+    let done = run_on_path(&home, &fake, install_idyll(None)).unwrap();
+    assert!(bin.join(crate::lang::exe("idyll")).is_file());
+    assert!(
+        !bin.join(crate::exe_name()).exists(),
+        "a meadow was installed"
+    );
+    assert!(crate::path::fake::finds(&bin), "bin is not on the PATH");
+    let hint = crate::closing_hint(true, cfg!(windows), "idyll", &crate::env_file(&home), &bin);
+    assert_eq!(
+        done,
+        format!("idyll installed - stable 0.1.0-alpha 2026-11-30 1234abc\n{hint}")
+    );
+
+    // A PATH that lost it since gets it back from an install that finds
+    // everything else in place, and says how to start using it again.
+    let elsewhere = scratch_dir("meadowup-tui-idyll-user2").unwrap();
+    crate::path::fake::set_up("", &elsewhere, Some("/bin/sh"));
+    assert!(!crate::path::fake::finds(&bin));
+    let done = run_on_path(&home, &fake, install_idyll(None)).unwrap();
+    assert!(crate::path::fake::finds(&bin), "bin was not put back");
+    assert_eq!(
+        done,
+        format!("idyll unchanged - stable 0.1.0-alpha 2026-11-30 1234abc\n{hint}")
+    );
+    // With it there, nothing more is said.
+    let done = run_on_path(&home, &fake, install_idyll(None)).unwrap();
+    assert_eq!(
+        done,
+        "idyll unchanged - stable 0.1.0-alpha 2026-11-30 1234abc"
+    );
+}
+
+#[test]
+fn idyll_that_brings_its_meadow_puts_both_in_bin_and_bin_on_the_path() {
+    let fake = fake();
+    fake.idyll(
+        "nightly",
+        "nightly 2026-11-30 1234abc",
+        Some("meadow nightly 2026-11-27\n"),
+    );
+    let user = scratch_dir("meadowup-tui-idyll-meadow").unwrap();
+    let home = user.join(".meadow");
+    let bin = crate::bin_dir(&home);
+    crate::path::fake::set_up("", &user, Some("/bin/sh"));
+    let done = run_on_path(&home, &fake, install_idyll(Some("nightly"))).unwrap();
+    assert!(bin.join(crate::lang::exe("idyll")).is_file());
+    assert!(bin.join("idyll.meadow").is_file());
+    assert!(bin.join(crate::toolchain::meadow_name()).is_file());
+    assert!(crate::path::fake::finds(&bin));
+    assert!(
+        done.contains("run `idyll`") || done.contains(". \""),
+        "{done}"
+    );
+}
+
+#[test]
+fn idyll_in_bin_follows_the_default_and_goes_with_the_last_toolchain() {
+    let fake = fake();
+    fake.idyll(
+        "v0.1.0-alpha",
+        "stable 0.1.0-alpha 2026-11-30 1234abc",
+        None,
+    );
+    fake.idyll("nightly", "nightly 2026-12-01 5678def", None);
+    let home = scratch_dir("meadowup-tui-idyll-default").unwrap();
+    let bin = crate::bin_dir(&home);
+    let in_bin = || std::fs::read_to_string(bin.join(crate::lang::exe("idyll"))).ok();
+    let stable = "stable-0.1.0-alpha-2026-11-30-1234abc";
+    let nightly = "nightly-2026-12-01-5678def";
+
+    run(&home, &fake, install_idyll(None)).0.unwrap();
+    run(&home, &fake, install_idyll(Some("nightly"))).0.unwrap();
+    assert_eq!(
+        in_bin().as_deref(),
+        Some("idyll nightly 2026-12-01 5678def")
+    );
+
+    let op = Op::Default {
+        lang: Lang::Idyll,
+        name: stable.to_string(),
+    };
+    run(&home, &fake, op).0.unwrap();
+    assert_eq!(
+        in_bin().as_deref(),
+        Some("idyll stable 0.1.0-alpha 2026-11-30 1234abc")
+    );
+
+    // Removing the default leaves the other on the PATH in its place.
+    let op = Op::Remove {
+        lang: Lang::Idyll,
+        name: stable.to_string(),
+    };
+    run(&home, &fake, op).0.unwrap();
+    assert_eq!(
+        in_bin().as_deref(),
+        Some("idyll nightly 2026-12-01 5678def")
+    );
+    let default = toolchains::default_build(&home, Lang::Idyll).unwrap();
+    assert_eq!(default.name, nightly);
+
+    // And the last takes `idyll` out of bin.
+    let op = Op::Remove {
+        lang: Lang::Idyll,
+        name: nightly.to_string(),
+    };
+    run(&home, &fake, op).0.unwrap();
+    assert_eq!(in_bin(), None);
+    assert!(!bin.join("idyll.meadow").exists());
+}

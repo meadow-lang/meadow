@@ -1563,8 +1563,9 @@ impl<'a> Manager<'a> {
 
     /// Take `lang`'s toolchain `name` away. Not the default meadow, which is
     /// what `meadow` on the `PATH` is; and not a meadow an Idyll needs,
-    /// unless `force`. Taking away the default of another language takes it
-    /// out of `bin` too.
+    /// unless `force`. Taking away the default of another language makes
+    /// another of its toolchains the default ([`successor`]), or, where it
+    /// was the last, takes it out of `bin`.
     pub fn remove(&mut self, lang: Lang, name: &str, force: bool) -> Result<(), String> {
         self.tidy();
         let builds = installed(&self.home, lang);
@@ -1586,7 +1587,21 @@ impl<'a> Manager<'a> {
                 users.join(" and ")
             ));
         }
-        if b.default {
+        // The default of another language is what is on the `PATH` under its
+        // name: while any other toolchain of it is installed, one of those
+        // takes its place, and only with the last one gone does it leave
+        // `bin`.
+        let next = if b.default {
+            successor(&builds, &b, channel(&self.home, lang))
+        } else {
+            None
+        };
+        if let Some(next) = &next {
+            self.make_default(lang, &next.name, false)?;
+            if let Some(ch) = next.channel() {
+                set_channel(&self.home, lang, ch)?;
+            }
+        } else if b.default {
             let bin = self.bin();
             for stem in lang.info().binaries {
                 toolchain::remove(&bin.join(exe(stem)));
@@ -1606,9 +1621,33 @@ impl<'a> Manager<'a> {
             None => self.info(format!("removed {} {name}", lang.name())),
             Some(left) => self.warn(busy(lang, name, &left)),
         }
+        if let Some(next) = &next {
+            self.info(format!("the default {} is {} now", lang.name(), next.name));
+        }
         self.relink();
         Ok(())
     }
+}
+
+/// What becomes `b`'s language's default when `b`, the default, is taken
+/// away: the newest other toolchain of the channel followed, or of any, if
+/// none is of that one. Never for meadow, whose default is not removed.
+fn successor(builds: &[Build], b: &Build, follows: Channel) -> Option<Build> {
+    if b.lang == Lang::Meadow {
+        return None;
+    }
+    let others: Vec<&Build> = builds
+        .iter()
+        .filter(|o| o.name != b.name && !o.legacy())
+        .collect();
+    newest(
+        others
+            .iter()
+            .copied()
+            .filter(|o| o.channel() == Some(follows)),
+    )
+    .or_else(|| newest(others.iter().copied()))
+    .cloned()
 }
 
 /// What is said of a toolchain taken away whose files could not all be

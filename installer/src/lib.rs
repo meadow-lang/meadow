@@ -797,6 +797,8 @@ pub fn wait_for_enter() {
 pub mod path {
     #[cfg(windows)]
     pub(crate) mod imp {
+        // A test reads and writes a fake `PATH`, and never opens the registry.
+        #![cfg_attr(test, allow(dead_code, unused_imports))]
 
         use std::path::Path;
         use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, RegType};
@@ -858,6 +860,23 @@ pub mod path {
                 .map_err(|e| format!("could not open HKCU\\Environment: {e}"))
         }
 
+        /// In a test, the user `PATH` is [`super::fake`]'s, never the
+        /// registry's.
+        #[cfg(test)]
+        fn read() -> Result<(String, RegType), String> {
+            super::fake::user_path().map(|p| (p, RegType::REG_EXPAND_SZ))
+        }
+
+        #[cfg(test)]
+        fn write(value: &str, _kind: RegType) -> Result<(), String> {
+            super::fake::set_user_path(value);
+            Ok(())
+        }
+
+        #[cfg(test)]
+        fn broadcast() {}
+
+        #[cfg(not(test))]
         fn read() -> Result<(String, RegType), String> {
             let key = env_key(false)?;
             match key.get_raw_value("Path") {
@@ -879,6 +898,7 @@ pub mod path {
             }
         }
 
+        #[cfg(not(test))]
         fn write(value: &str, kind: RegType) -> Result<(), String> {
             // An entry with `%VARS%` only works from a REG_EXPAND_SZ value.
             let kind = if value.contains('%') {
@@ -906,6 +926,7 @@ pub mod path {
 
         /// Tell running programs the environment changed, so a newly opened terminal
         /// picks up the new `PATH` without a logout.
+        #[cfg(not(test))]
         fn broadcast() {
             use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
             use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -948,9 +969,54 @@ pub mod path {
                 .collect()
         }
 
+        /// The profiles made where they are not there, so that a new shell
+        /// finds `bin` whichever profiles a person happened to have:
+        /// `.profile`, which `sh` reads, and a login `bash` that has no
+        /// `.bash_profile`; and `.zshenv` when zsh is the login shell
+        /// (`shell`, as `$SHELL` says), as zsh reads none of the others.
+        ///
+        /// Making only the first of [`profiles_in`], and only where none was
+        /// there, left a home whose only profile was `.bashrc` with `bin` on
+        /// the PATH of an interactive `bash` and of no login shell -- until a
+        /// second install made `.profile`, as by then every profile there
+        /// had the line.
+        pub(crate) fn made_in(
+            home: &Path,
+            shell: Option<&std::ffi::OsStr>,
+        ) -> Vec<std::path::PathBuf> {
+            let mut made = vec![home.join(".profile")];
+            let zsh = shell
+                .and_then(|s| Path::new(s).file_name())
+                .is_some_and(|n| n == "zsh");
+            if zsh {
+                made.push(home.join(".zshenv"));
+            }
+            made
+        }
+
+        /// The user's home directory, whose profiles are changed, and the
+        /// login shell; in a test, [`super::fake`]'s, never the real ones.
+        #[cfg(not(test))]
+        fn user() -> Option<(std::path::PathBuf, Option<std::ffi::OsString>)> {
+            let home = std::env::var_os("HOME")?;
+            Some((home.into(), std::env::var_os("SHELL")))
+        }
+
+        #[cfg(test)]
+        fn user() -> Option<(std::path::PathBuf, Option<std::ffi::OsString>)> {
+            Some(super::fake::shell_home())
+        }
+
         fn profiles() -> Vec<std::path::PathBuf> {
-            match std::env::var_os("HOME") {
-                Some(home) => profiles_in(Path::new(&home)),
+            match user() {
+                Some((home, _)) => profiles_in(&home),
+                None => Vec::new(),
+            }
+        }
+
+        fn made() -> Vec<std::path::PathBuf> {
+            match user() {
+                Some((home, shell)) => made_in(&home, shell.as_deref()),
                 None => Vec::new(),
             }
         }
@@ -1008,13 +1074,18 @@ pub mod path {
         }
 
         pub fn add(dir: &Path) -> Result<bool, String> {
-            add_for(dir, &profiles())
+            add_for(dir, &profiles(), &made())
         }
 
-        /// [`add`], against a given set of profiles -- which is how it is
+        /// [`add`], against a given set of profiles, and of those to make
+        /// where they are not there ([`made_in`]) -- which is how it is
         /// tested without writing into the profiles of whoever is running the
         /// tests.
-        pub(crate) fn add_for(dir: &Path, profiles: &[std::path::PathBuf]) -> Result<bool, String> {
+        pub(crate) fn add_for(
+            dir: &Path,
+            profiles: &[std::path::PathBuf],
+            made: &[std::path::PathBuf],
+        ) -> Result<bool, String> {
             // `dir` is the bin directory; the env file sits beside it.
             let home = dir.parent().unwrap_or(dir);
             write_env(home)?;
@@ -1022,6 +1093,12 @@ pub mod path {
             let marker = env_file(home).display().to_string();
             let mut touched = false;
             for profile in profiles {
+                if std::fs::symlink_metadata(profile).is_err() && made.contains(profile) {
+                    std::fs::write(profile, format!("{MARK}\n{line}\n"))
+                        .map_err(|e| format!("could not write {}: {e}", profile.display()))?;
+                    touched = true;
+                    continue;
+                }
                 if !profile.is_file() {
                     continue;
                 }
@@ -1035,16 +1112,6 @@ pub mod path {
                     .map_err(|e| format!("could not open {}: {e}", profile.display()))?;
                 writeln!(f, "\n{MARK}\n{line}")
                     .map_err(|e| format!("could not write {}: {e}", profile.display()))?;
-                touched = true;
-            }
-            // No profile at all: make the one every shell reads, so a new
-            // terminal still finds meadow.
-            if !touched
-                && let Some(first) = profiles.first()
-                && !first.exists()
-            {
-                std::fs::write(first, format!("{MARK}\n{line}\n"))
-                    .map_err(|e| format!("could not write a profile: {e}"))?;
                 touched = true;
             }
             Ok(touched)
@@ -1145,6 +1212,120 @@ pub mod path {
     }
 
     pub use imp::{add, remove};
+
+    /// What a test changes in place of the real `PATH`: on Windows a user
+    /// `Path` value kept here rather than the registry, and elsewhere the
+    /// profiles in a scratch home directory rather than `$HOME`'s. Each test
+    /// runs on a thread of its own, and so has its own; one that changes the
+    /// `PATH` without having set it up fails, rather than reach the real one.
+    #[cfg(test)]
+    pub(crate) mod fake {
+        use std::cell::RefCell;
+        use std::ffi::OsString;
+        use std::path::{Path, PathBuf};
+
+        thread_local! {
+            static USER_PATH: RefCell<Option<String>> = const { RefCell::new(None) };
+            static SHELL_HOME: RefCell<Option<(PathBuf, Option<OsString>)>> =
+                const { RefCell::new(None) };
+        }
+
+        /// Stand in for the user's `PATH` on this thread, from now on: the
+        /// user `Path` is `path`, and the profiles are those in `home`, for
+        /// the login shell `shell`.
+        pub(crate) fn set_up(path: &str, home: &Path, shell: Option<&str>) {
+            USER_PATH.with(|p| *p.borrow_mut() = Some(path.to_string()));
+            SHELL_HOME
+                .with(|h| *h.borrow_mut() = Some((home.to_path_buf(), shell.map(OsString::from))));
+        }
+
+        #[cfg_attr(not(windows), allow(dead_code))]
+        pub(crate) fn user_path() -> Result<String, String> {
+            USER_PATH
+                .with(|p| p.borrow().clone())
+                .ok_or_else(|| "a test changed the PATH without `path::fake::set_up`".to_string())
+        }
+
+        #[cfg_attr(not(windows), allow(dead_code))]
+        pub(crate) fn set_user_path(value: &str) {
+            USER_PATH.with(|p| *p.borrow_mut() = Some(value.to_string()));
+        }
+
+        #[cfg_attr(windows, allow(dead_code))]
+        pub(crate) fn shell_home() -> (PathBuf, Option<OsString>) {
+            SHELL_HOME
+                .with(|h| h.borrow().clone())
+                .expect("a test changed the PATH without `path::fake::set_up`")
+        }
+
+        /// Whether a new shell would find `bin` on its `PATH`: on Windows,
+        /// whether the user `Path` names it; elsewhere, whether the `env`
+        /// beside it adds it and `.profile` sources that `env`.
+        pub(crate) fn finds(bin: &Path) -> bool {
+            if cfg!(windows) {
+                let dir = bin.display().to_string();
+                return user_path().is_ok_and(|p| {
+                    p.split(';')
+                        .any(|e| e.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(&dir))
+                });
+            }
+            let env = crate::env_file(bin.parent().unwrap_or(bin));
+            let (home, _) = shell_home();
+            let adds = std::fs::read_to_string(&env)
+                .is_ok_and(|t| t.contains(&format!("\"{}\"", bin.display())));
+            let sourced = std::fs::read_to_string(home.join(".profile"))
+                .is_ok_and(|t| t.contains(&env.display().to_string()));
+            adds && sourced
+        }
+    }
+}
+
+/// Whether `bin` is on the `PATH` after [`put_on_path`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnPath {
+    /// It was not to be put there (`--no-modify-path`), or could not be.
+    Not,
+    /// It was there already.
+    Already,
+    /// It was put there just now.
+    Added,
+}
+
+impl OnPath {
+    /// Whether a new shell will find it, which is how the closing hint
+    /// ([`closing_hint`]) reads.
+    pub fn is_on(self) -> bool {
+        self != OnPath::Not
+    }
+}
+
+/// Put `bin` on the `PATH` after an install, where `modify_path` says to,
+/// telling `say` what was done.
+///
+/// Every install runs this, whatever the language, and whether or not
+/// anything was downloaded: `meadowup install idyll` in a home that has never
+/// had a meadow puts `bin` on the `PATH` as `meadowup install` does, and so
+/// does one that finds everything already installed.
+pub fn put_on_path(bin: &Path, modify_path: bool, say: &mut dyn FnMut(toolchains::Note)) -> OnPath {
+    if !modify_path {
+        return OnPath::Not;
+    }
+    match path::add(bin) {
+        Ok(true) => {
+            say(toolchains::Note::Info(format!(
+                "added {} to your PATH",
+                bin.display()
+            )));
+            OnPath::Added
+        }
+        Ok(false) => OnPath::Already,
+        Err(e) => {
+            say(toolchains::Note::Warn(format!(
+                "could not update PATH: {e}"
+            )));
+            OnPath::Not
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1426,9 +1607,69 @@ mod home_tests {
     }
 }
 
+#[cfg(test)]
+mod put_on_path_tests {
+    use super::path::fake;
+    use super::*;
+
+    fn said(notes: &[toolchains::Note]) -> String {
+        notes
+            .iter()
+            .map(|n| format!("{n:?}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn bin_is_put_on_the_path_once_and_found_by_a_new_shell() {
+        let user = scratch_dir("meadowup-on-path").unwrap();
+        let home = user.join(".meadow");
+        let bin = bin_dir(&home);
+        std::fs::create_dir_all(&bin).unwrap();
+        let theirs = r"%JAVA_HOME%\bin;C:\Windows";
+        fake::set_up(theirs, &user, Some("/bin/sh"));
+        let mut notes = Vec::new();
+
+        // Not asked to: nothing changes.
+        assert_eq!(
+            put_on_path(&bin, false, &mut |n| notes.push(n)),
+            OnPath::Not
+        );
+        assert!(!fake::finds(&bin));
+        assert!(notes.is_empty());
+
+        assert_eq!(
+            put_on_path(&bin, true, &mut |n| notes.push(n)),
+            OnPath::Added
+        );
+        assert!(fake::finds(&bin));
+        assert!(said(&notes).contains("to your PATH"), "{}", said(&notes));
+        if cfg!(windows) {
+            // What was there is kept as it was, `%VARS%` and all.
+            let now = fake::user_path().unwrap();
+            assert!(now.starts_with(theirs), "{now}");
+        }
+
+        notes.clear();
+        assert_eq!(
+            put_on_path(&bin, true, &mut |n| notes.push(n)),
+            OnPath::Already
+        );
+        assert!(notes.is_empty(), "{}", said(&notes));
+        assert!(fake::finds(&bin));
+
+        // Taken off it, as `uninstall` does.
+        assert!(path::remove(&bin).unwrap());
+        assert!(!fake::finds(&bin));
+        if cfg!(windows) {
+            assert_eq!(fake::user_path().unwrap(), theirs);
+        }
+    }
+}
+
 #[cfg(all(test, not(windows)))]
 mod unix_path_tests {
-    use super::path::imp::{add_for, profiles_in, remove_for};
+    use super::path::imp::{add_for, made_in, profiles_in, remove_for};
     use super::{Scratch, bin_dir, env_file, scratch_dir};
 
     /// A pretend home directory, with the profiles that exist in it named.
@@ -1447,7 +1688,7 @@ mod unix_path_tests {
         let bin = bin_dir(&meadow_home);
         let profiles = profiles_in(&shell_home);
 
-        assert!(add_for(&bin, &profiles).unwrap(), "nothing was added");
+        assert!(add_for(&bin, &profiles, &[]).unwrap(), "nothing was added");
 
         // The file itself, guarding against adding the directory twice.
         let env = std::fs::read_to_string(env_file(&meadow_home)).unwrap();
@@ -1478,9 +1719,9 @@ mod unix_path_tests {
         let bin = bin_dir(&shell_home.join(".meadow"));
         let profiles = profiles_in(&shell_home);
 
-        assert!(add_for(&bin, &profiles).unwrap());
+        assert!(add_for(&bin, &profiles, &[]).unwrap());
         assert!(
-            !add_for(&bin, &profiles).unwrap(),
+            !add_for(&bin, &profiles, &[]).unwrap(),
             "said it added something again"
         );
 
@@ -1496,8 +1737,107 @@ mod unix_path_tests {
         let bin = bin_dir(&shell_home.join(".meadow"));
         let profiles = profiles_in(&shell_home);
 
-        assert!(add_for(&bin, &profiles).unwrap());
+        assert!(
+            add_for(
+                &bin,
+                &profiles,
+                &made_in(&shell_home, Some("/bin/bash".as_ref()))
+            )
+            .unwrap()
+        );
         assert!(shell_home.join(".profile").is_file(), "no profile was made");
+        assert!(!shell_home.join(".zshenv").exists());
+    }
+
+    #[test]
+    fn a_profile_is_made_beside_a_bashrc_on_the_first_add_as_on_the_second() {
+        // `.bashrc` alone is read by an interactive bash and by no login
+        // shell. The first add made no `.profile` then, as a profile had
+        // been changed, and a second -- `meadowup install idyll` after
+        // `meadowup install` -- made one, as none was left to change: a
+        // home that only ever had one install was not on a login shell's
+        // PATH.
+        let shell_home = home("bashrc-only", &[".bashrc"]);
+        let meadow_home = shell_home.join(".meadow");
+        let bin = bin_dir(&meadow_home);
+        let profiles = profiles_in(&shell_home);
+        let made = made_in(&shell_home, Some("/bin/bash".as_ref()));
+        let marker = env_file(&meadow_home).display().to_string();
+
+        assert!(add_for(&bin, &profiles, &made).unwrap());
+        for name in [".bashrc", ".profile"] {
+            let text = std::fs::read_to_string(shell_home.join(name)).unwrap();
+            assert_eq!(text.matches(&marker).count(), 1, "{name}: {text}");
+        }
+        assert!(!shell_home.join(".bash_profile").exists());
+        assert!(!shell_home.join(".zshenv").exists());
+
+        // The second add finds it all there, and changes nothing.
+        let before: Vec<String> = [".bashrc", ".profile"]
+            .iter()
+            .map(|n| std::fs::read_to_string(shell_home.join(n)).unwrap())
+            .collect();
+        assert!(!add_for(&bin, &profiles, &made).unwrap());
+        let after: Vec<String> = [".bashrc", ".profile"]
+            .iter()
+            .map(|n| std::fs::read_to_string(shell_home.join(n)).unwrap())
+            .collect();
+        assert_eq!(after, before);
+
+        // And taking it away takes away both lines.
+        assert!(remove_for(&bin, &profiles).unwrap());
+        for name in [".bashrc", ".profile"] {
+            let text = std::fs::read_to_string(shell_home.join(name)).unwrap();
+            assert!(!text.contains(&marker), "{name}: {text}");
+        }
+    }
+
+    #[test]
+    fn zsh_as_the_login_shell_is_given_a_zshenv() {
+        // zsh reads none of `.profile`, `.bash_profile` and `.bashrc`: with
+        // only a `.zshrc`, as a Mac often has, a new terminal found nothing.
+        let shell_home = home("zsh", &[".zshrc"]);
+        let meadow_home = shell_home.join(".meadow");
+        let bin = bin_dir(&meadow_home);
+        let profiles = profiles_in(&shell_home);
+        let marker = env_file(&meadow_home).display().to_string();
+
+        for shell in ["/bin/zsh", "/usr/local/bin/zsh"] {
+            assert_eq!(
+                made_in(&shell_home, Some(shell.as_ref())),
+                [shell_home.join(".profile"), shell_home.join(".zshenv")]
+            );
+        }
+        assert_eq!(
+            made_in(&shell_home, Some("/bin/zsh-not".as_ref())),
+            [shell_home.join(".profile")]
+        );
+        assert_eq!(made_in(&shell_home, None), [shell_home.join(".profile")]);
+
+        let made = made_in(&shell_home, Some("/bin/zsh".as_ref()));
+        assert!(add_for(&bin, &profiles, &made).unwrap());
+        let zshenv = std::fs::read_to_string(shell_home.join(".zshenv")).unwrap();
+        assert!(zshenv.contains(&marker), "{zshenv}");
+        // `.zshrc` is the person's own, and is not one meadowup edits.
+        assert_eq!(
+            std::fs::read_to_string(shell_home.join(".zshrc")).unwrap(),
+            "# something that was already here\n"
+        );
+        assert!(remove_for(&bin, &profiles).unwrap());
+        let zshenv = std::fs::read_to_string(shell_home.join(".zshenv")).unwrap();
+        assert!(!zshenv.contains(&marker), "{zshenv}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_that_is_a_dangling_link_is_not_made_through() {
+        let shell_home = home("profile-link", &[]);
+        let bin = bin_dir(&shell_home.join(".meadow"));
+        let target = shell_home.join("dotfiles").join("profile");
+        std::os::unix::fs::symlink(&target, shell_home.join(".profile")).unwrap();
+        let made = made_in(&shell_home, None);
+        add_for(&bin, &profiles_in(&shell_home), &made).unwrap();
+        assert!(!target.exists(), "a file was made where the link points");
     }
 
     #[test]
@@ -1508,7 +1848,7 @@ mod unix_path_tests {
         let profiles = profiles_in(&shell_home);
         let before = std::fs::read_to_string(shell_home.join(".profile")).unwrap();
 
-        add_for(&bin, &profiles).unwrap();
+        add_for(&bin, &profiles, &[]).unwrap();
         assert!(remove_for(&bin, &profiles).unwrap(), "nothing was removed");
 
         let after = std::fs::read_to_string(shell_home.join(".profile")).unwrap();
@@ -1530,7 +1870,7 @@ mod unix_path_tests {
         let before = std::fs::read_to_string(shell_home.join(".profile")).unwrap();
 
         for _ in 0..3 {
-            add_for(&bin, &profiles).unwrap();
+            add_for(&bin, &profiles, &[]).unwrap();
             remove_for(&bin, &profiles).unwrap();
         }
         let after = std::fs::read_to_string(shell_home.join(".profile")).unwrap();
@@ -1563,7 +1903,7 @@ mod unix_path_tests {
         );
         std::fs::write(shell_home.join(".bashrc"), &own).unwrap();
         let before = std::fs::read_to_string(shell_home.join(".profile")).unwrap();
-        add_for(&bin, &profiles).unwrap();
+        add_for(&bin, &profiles, &[]).unwrap();
         assert_eq!(
             std::fs::read_to_string(shell_home.join(".bashrc")).unwrap(),
             own
@@ -1592,7 +1932,7 @@ mod unix_path_tests {
         let own = format!("# mine\n. \"{}\"\n", env.display());
         std::fs::write(shell_home.join(".profile"), &own).unwrap();
 
-        let err = add_for(&bin, &profiles).unwrap_err();
+        let err = add_for(&bin, &profiles, &[]).unwrap_err();
         assert!(err.contains("meadowup did not write it"), "{err}");
         assert_eq!(std::fs::read_to_string(&env).unwrap(), "export MYVAR=1\n");
         assert_eq!(
@@ -1621,17 +1961,17 @@ mod unix_path_tests {
         // A dangling link: following it would make a file in the dotfiles.
         let target = dotfiles.join("env");
         std::os::unix::fs::symlink(&target, env_file(&meadow_home)).unwrap();
-        let err = add_for(&bin, &profiles).unwrap_err();
+        let err = add_for(&bin, &profiles, &[]).unwrap_err();
         assert!(err.contains("link"), "{err}");
         assert!(!target.exists(), "a file was made where the link points");
 
         // A link to another home's env, which meadowup wrote.
         std::fs::remove_file(env_file(&meadow_home)).unwrap();
         let other = shell_home.join("other-home");
-        add_for(&bin_dir(&other), &[]).unwrap();
+        add_for(&bin_dir(&other), &[], &[]).unwrap();
         let theirs = std::fs::read_to_string(env_file(&other)).unwrap();
         std::os::unix::fs::symlink(env_file(&other), env_file(&meadow_home)).unwrap();
-        assert!(add_for(&bin, &profiles).is_err());
+        assert!(add_for(&bin, &profiles, &[]).is_err());
         assert_eq!(std::fs::read_to_string(env_file(&other)).unwrap(), theirs);
     }
     #[test]
@@ -1641,7 +1981,7 @@ mod unix_path_tests {
         let meadow_home = shell_home.join(".meadow");
         let bin = bin_dir(&meadow_home);
         let profiles = profiles_in(&shell_home);
-        add_for(&bin, &profiles).unwrap();
+        add_for(&bin, &profiles, &[]).unwrap();
         let ro = shell_home.join(".profile");
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444)).unwrap();
         if std::fs::OpenOptions::new().append(true).open(&ro).is_ok() {
@@ -1669,7 +2009,7 @@ mod unix_path_tests {
         let meadow_home = shell_home.join(".meadow");
         let bin = bin_dir(&meadow_home);
         let profiles = profiles_in(&shell_home);
-        add_for(&bin, &profiles).unwrap();
+        add_for(&bin, &profiles, &[]).unwrap();
         let hidden = shell_home.join(".zshenv");
         std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::read(&hidden).is_ok() {
@@ -1690,7 +2030,7 @@ mod unix_path_tests {
         let meadow_home = shell_home.join(".meadow");
         let bin = bin_dir(&meadow_home);
         let profiles = profiles_in(&shell_home);
-        add_for(&bin, &profiles).unwrap();
+        add_for(&bin, &profiles, &[]).unwrap();
         let profile = shell_home.join(".profile");
         let mut bytes = b"# caf\xe9\n".to_vec();
         bytes.extend(std::fs::read(&profile).unwrap());
@@ -1713,7 +2053,7 @@ mod unix_path_tests {
         let profiles = profiles_in(&shell_home);
         let before = "# mine\r\nexport A=1\r\n";
         std::fs::write(shell_home.join(".profile"), before).unwrap();
-        add_for(&bin, &profiles).unwrap();
+        add_for(&bin, &profiles, &[]).unwrap();
         remove_for(&bin, &profiles).unwrap();
         assert_eq!(
             std::fs::read_to_string(shell_home.join(".profile")).unwrap(),
@@ -1727,7 +2067,7 @@ mod unix_path_tests {
         let meadow_home = shell_home.join(".meadow");
         let bin = bin_dir(&meadow_home);
         let profiles = profiles_in(&shell_home);
-        add_for(&bin, &profiles).unwrap();
+        add_for(&bin, &profiles, &[]).unwrap();
         // The env is someone else's now: the line meadowup added sources
         // what is theirs, and is left.
         std::fs::write(env_file(&meadow_home), "export MYVAR=1\n").unwrap();

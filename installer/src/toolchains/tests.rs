@@ -1549,3 +1549,101 @@ fn stale_downloads_are_not_looked_for_through_a_link() {
     let _ = h.install(&fake, Lang::Meadow, None);
     assert!(theirs.join("data").is_file());
 }
+
+#[test]
+fn removing_the_default_idyll_makes_the_newest_of_its_channel_the_default() {
+    let fake = Fake::new();
+    fake.idyll(
+        "v0.1.0-alpha",
+        "stable 0.1.0-alpha 2026-11-30 1234abc",
+        None,
+    );
+    fake.idyll(NIGHTLY_TAG, "nightly 2026-12-01 5678def", None);
+    let mut h = Home::new("idyll-successor");
+    h.install(&fake, Lang::Idyll, None).unwrap();
+    h.install(&fake, Lang::Idyll, Some("nightly")).unwrap();
+    fake.idyll(NIGHTLY_TAG, "nightly 2026-12-02 9abcdef", None);
+    h.install(&fake, Lang::Idyll, Some("nightly")).unwrap();
+    let in_bin = |h: &Home| read(&h.bin().join(exe("idyll")));
+    assert_eq!(in_bin(&h), "idyll nightly 2026-12-02 9abcdef");
+    assert_eq!(channel(&h.home, Lang::Idyll), Channel::Nightly);
+
+    // The newest other nightly, as nightly is followed -- not the stable.
+    h.run(&fake, |m| {
+        m.remove(Lang::Idyll, "nightly-2026-12-02-9abcdef", false)
+    })
+    .unwrap();
+    assert_eq!(
+        h.default_name(Lang::Idyll).as_deref(),
+        Some("nightly-2026-12-01-5678def")
+    );
+    assert_eq!(in_bin(&h), "idyll nightly 2026-12-01 5678def");
+    assert!(
+        h.said()
+            .contains("the default idyll is nightly-2026-12-01-5678def now"),
+        "{}",
+        h.said()
+    );
+
+    // With no nightly left, the stable, which is followed from then on.
+    h.run(&fake, |m| {
+        m.remove(Lang::Idyll, "nightly-2026-12-01-5678def", false)
+    })
+    .unwrap();
+    assert_eq!(
+        h.default_name(Lang::Idyll).as_deref(),
+        Some("stable-0.1.0-alpha-2026-11-30-1234abc")
+    );
+    assert_eq!(in_bin(&h), "idyll stable 0.1.0-alpha 2026-11-30 1234abc");
+    assert_eq!(channel(&h.home, Lang::Idyll), Channel::Stable);
+
+    // Updating replaces what is in bin with the newest of the channel.
+    fake.idyll(
+        "v0.1.0-alpha",
+        "stable 0.1.0-alpha 2026-12-03 0fedcba",
+        None,
+    );
+    let out = h.update(&fake, Lang::Idyll).unwrap();
+    assert_eq!(out.removed, ["stable-0.1.0-alpha-2026-11-30-1234abc"]);
+    assert_eq!(in_bin(&h), "idyll stable 0.1.0-alpha 2026-12-03 0fedcba");
+
+    // The last one goes, and `idyll` with it.
+    h.run(&fake, |m| {
+        m.remove(Lang::Idyll, "stable-0.1.0-alpha-2026-12-03-0fedcba", false)
+    })
+    .unwrap();
+    assert!(h.names(Lang::Idyll).is_empty());
+    assert!(!h.bin().join(exe("idyll")).exists());
+    assert!(!h.bin().join("idyll.meadow").exists());
+    assert_eq!(h.default_name(Lang::Idyll), None);
+}
+
+#[test]
+fn removing_an_idyll_that_is_not_the_default_leaves_bin_as_it_was() {
+    let fake = Fake::new();
+    fake.idyll(
+        "v0.1.0-alpha",
+        "stable 0.1.0-alpha 2026-11-30 1234abc",
+        None,
+    );
+    fake.idyll(NIGHTLY_TAG, "nightly 2026-12-01 5678def", None);
+    let mut h = Home::new("idyll-not-default");
+    h.install(&fake, Lang::Idyll, Some("nightly")).unwrap();
+    h.install(&fake, Lang::Idyll, Some("stable")).unwrap();
+    assert_eq!(
+        read(&h.bin().join(exe("idyll"))),
+        "idyll stable 0.1.0-alpha 2026-11-30 1234abc"
+    );
+    h.run(&fake, |m| {
+        m.remove(Lang::Idyll, "nightly-2026-12-01-5678def", false)
+    })
+    .unwrap();
+    assert_eq!(
+        read(&h.bin().join(exe("idyll"))),
+        "idyll stable 0.1.0-alpha 2026-11-30 1234abc"
+    );
+    assert_eq!(
+        h.default_name(Lang::Idyll).as_deref(),
+        Some("stable-0.1.0-alpha-2026-11-30-1234abc")
+    );
+}
