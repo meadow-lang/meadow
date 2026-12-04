@@ -22,6 +22,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// A VS Code extension a release carries.
@@ -289,13 +290,17 @@ pub fn install(
         match editor {
             Some(ed) => {
                 if let Err(e) = ed.install(&file, cancel, say) {
-                    let at = keep(home, ext, &file)?;
-                    return Err(format!(
-                        "{e}\nIt is kept at {}: install it with \"Extensions: Install from \
-                         VSIX...\" from {}'s command palette",
-                        at.display(),
-                        ed.name
-                    ));
+                    // The editor's failure is said whether or not the file
+                    // could be kept.
+                    return Err(match keep(home, ext, &file) {
+                        Ok(at) => format!(
+                            "{e}\nIt is kept at {}: install it with \"Extensions: Install \
+                             from VSIX...\" from {}'s command palette",
+                            at.display(),
+                            ed.name
+                        ),
+                        Err(k) => format!("{e}\nNor could it be kept to install by hand: {k}"),
+                    });
                 }
                 said.push(format!("{} {version} installed in {}", ext.what, ed.name));
             }
@@ -526,52 +531,80 @@ impl Editor {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("could not run {}: {e}", self.program.display()))?;
-        let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        // Everything it starts, to be stopped with it -- even once it has
+        // exited itself and left them running. On Windows this is the
+        // moment after it starts, in which what it starts is not caught: a
+        // `.cmd` starts nothing that soon.
+        let tree = Tree::of(&child);
+        // What it writes, read as it is written, and handed over when each
+        // pipe closes: when it, and everything it started, has let go of it.
+        let (tx, rx) = mpsc::channel::<(usize, Vec<u8>)>();
+        let drain = |i: usize, pipe: Option<Box<dyn Read + Send>>| {
+            let tx = tx.clone();
             std::thread::spawn(move || {
                 let mut all = Vec::new();
                 if let Some(mut p) = pipe {
                     let _ = p.read_to_end(&mut all);
                 }
-                all
-            })
+                let _ = tx.send((i, all));
+            });
         };
-        let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
-        let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
-        let started = Instant::now();
+        drain(0, child.stdout.take().map(|p| Box::new(p) as _));
+        drain(1, child.stderr.take().map(|p| Box::new(p) as _));
+        drop(tx);
+        let deadline = Instant::now() + limit;
+        let stopped = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
+        let give_up = |child: &mut std::process::Child, stopped: bool| {
+            tree.stop(child);
+            // What it started may hold its output open still, should it
+            // have escaped: what reads that is left, and ends when it does.
+            if stopped {
+                "stopped".to_string()
+            } else {
+                format!(
+                    "{} did not finish in {} seconds, so it was stopped",
+                    self.program.display(),
+                    limit.as_secs()
+                )
+            }
+        };
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
-                    let stopped = cancel.is_some_and(|c| c.load(Ordering::SeqCst));
-                    if stopped || started.elapsed() >= limit {
-                        stop(&mut child);
-                        // What it started may hold its output open: what
-                        // reads it is left, and ends when that does.
-                        return Err(if stopped {
-                            "stopped".to_string()
-                        } else {
-                            format!(
-                                "{} did not finish in {} seconds, so it was stopped",
-                                self.program.display(),
-                                limit.as_secs()
-                            )
-                        });
+                    let s = stopped();
+                    if s || Instant::now() >= deadline {
+                        return Err(give_up(&mut child, s));
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(e) => {
-                    stop(&mut child);
-                    return Err(format!(
-                        "could not wait for {}: {e}",
-                        self.program.display()
-                    ));
+                    tree.stop(&mut child);
+                    let program = self.program.display();
+                    return Err(format!("could not wait for {program}: {e}"));
                 }
             }
         };
+        // It has exited; what it started may not have, and may hold its
+        // output open. Waited for under the same limit.
+        let mut got: [Option<Vec<u8>>; 2] = [None, None];
+        while got.iter().any(Option::is_none) {
+            let s = stopped();
+            let left = deadline.saturating_duration_since(Instant::now());
+            if s || left.is_zero() {
+                return Err(give_up(&mut child, s));
+            }
+            match rx.recv_timeout(left.min(Duration::from_millis(50))) {
+                Ok((i, bytes)) => got[i] = Some(bytes),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let [stdout, stderr] = got;
         let out = std::process::Output {
             status,
-            stdout: stdout.join().unwrap_or_default(),
-            stderr: stderr.join().unwrap_or_default(),
+            stdout: stdout.unwrap_or_default(),
+            stderr: stderr.unwrap_or_default(),
         };
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         if !out.status.success() {
@@ -608,7 +641,7 @@ impl Editor {
             vsix.as_os_str(),
             OsStr::new("--force"),
         ];
-        let said = self.run(&args, INSTALL_LIMIT, cancel)?;
+        let said = crate::ui::printable(&self.run(&args, INSTALL_LIMIT, cancel)?);
         for line in said.lines().map(str::trim).filter(|l| !l.is_empty()) {
             say(Note::Info(line.to_string()));
         }
@@ -634,32 +667,122 @@ pub const INSTALL_LIMIT: Duration = Duration::from_secs(120);
 /// How long `code --list-extensions` is given: what it says is only shown.
 pub const LIST_LIMIT: Duration = Duration::from_secs(30);
 
-/// Stop `child`, and on Windows what it started -- `code.cmd` runs the
-/// editor's own program, which ending `cmd.exe` would leave running --
-/// with the system's own `taskkill`; on Unix its process group, which
-/// [`Editor::run`] gave it.
-fn stop(child: &mut std::process::Child) {
-    let pid = child.id().to_string();
-    let quiet = |mut c: Command| {
-        let _ = c
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    };
-    if cfg!(windows) {
-        if let Ok(taskkill) = crate::release::tool("taskkill") {
-            let mut c = Command::new(taskkill);
-            c.args(["/T", "/F", "/PID", &pid]);
-            quiet(c);
+/// An editor's command and everything it starts, to be stopped as one:
+/// `code.cmd` runs the editor's own program, and VS Code's `code` for a
+/// Unix shell is a script that does, and stopping the command alone would
+/// leave that running. On Unix, the process group [`Editor::run`] gives
+/// it, which outlives it while anything in it runs; on Windows, a job
+/// object, which holds what it starts even once it has exited.
+struct Tree {
+    #[cfg(windows)]
+    job: Option<job::Job>,
+    #[cfg(unix)]
+    group: libc::pid_t,
+}
+
+impl Tree {
+    fn of(child: &std::process::Child) -> Tree {
+        Tree {
+            #[cfg(windows)]
+            job: job::Job::holding(child),
+            // The group's id is its first member's, which a group in use
+            // keeps from being given to anything else.
+            #[cfg(unix)]
+            group: child.id() as libc::pid_t,
         }
-    } else {
-        let mut c = Command::new("kill");
-        c.args(["-KILL", "--", &format!("-{pid}")]);
-        quiet(c);
     }
-    let _ = child.kill();
-    let _ = child.wait();
+
+    /// Stop it all, and wait for the command itself.
+    fn stop(&self, child: &mut std::process::Child) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        #[cfg(unix)]
+        // SAFETY: a signal sent to a process group; nothing is borrowed.
+        unsafe {
+            libc::killpg(self.group, libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(windows)]
+mod job {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
+    };
+
+    /// A job object of this process's own.
+    pub struct Job(HANDLE);
+
+    impl Job {
+        /// A new job holding `child`, and so what it starts from now on;
+        /// `None` where the system would not make one, or put it in one.
+        pub fn holding(child: &std::process::Child) -> Option<Job> {
+            // SAFETY: an unnamed job with default security; the handle is
+            // this struct's own, closed when it is dropped, and `child`'s
+            // handle is valid for as long as `child` is.
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                if AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Job(job))
+            }
+        }
+
+        /// End every process in it.
+        pub fn terminate(&self) {
+            // SAFETY: the handle is this struct's own, and open.
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: as above; closing it ends nothing, as it is not asked
+            // to kill on close.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// On Unix, a flag Ctrl-C (or `SIGTERM`) sets from now on, instead of
+/// ending meadowup: for the command line, whose editor command has a
+/// process group of its own, and so is not sent the terminal's Ctrl-C, to
+/// stop it and all it started ([`Editor::run`]) before meadowup ends.
+#[cfg(unix)]
+pub fn stop_on_interrupt() -> Option<&'static AtomicBool> {
+    static STOP: AtomicBool = AtomicBool::new(false);
+    extern "C" fn on_signal(_: libc::c_int) {
+        // An atomic store is all a signal handler may safely do here.
+        STOP.store(true, Ordering::SeqCst);
+    }
+    let handler: extern "C" fn(libc::c_int) = on_signal;
+    // SAFETY: the handler only stores to a static atomic.
+    unsafe {
+        libc::signal(libc::SIGINT, handler as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, handler as libc::sighandler_t);
+    }
+    Some(&STOP)
+}
+
+/// See the Unix one: here, Ctrl-C reaches every program at the console.
+#[cfg(not(unix))]
+pub fn stop_on_interrupt() -> Option<&'static AtomicBool> {
+    None
 }
 
 /// What `code --list-extensions --show-versions` says, read: a line for

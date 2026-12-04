@@ -271,6 +271,14 @@ fn the_editor_is_found_on_the_path_by_its_whole_path_and_never_relative() {
     // in, though there is an editor there -- one that, named relative to
     // where the tests run, is found by its whole path.
     let here = std::env::current_dir().unwrap();
+    // What a run of this test that was killed left there, first: each is
+    // removed when the test ends, as it panics too, but not when killed.
+    for e in std::fs::read_dir(&here).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with("meadowup-vscode-relative-") && crate::is_scratch_name(&name) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
     let near = crate::new_dir_in(&here, "meadowup-vscode-relative").unwrap();
     fake_editor(&near, "code", false);
     let relative = std::env::join_paths([Path::new(near.file_name().unwrap())]).unwrap();
@@ -768,4 +776,129 @@ fn the_tuis_change_installs_the_toolchain_first_then_the_extension() {
         "{notes:?}"
     );
     assert_eq!(calls(&editors).len(), 2);
+}
+
+/// An editor command that starts a program which, two seconds on, writes
+/// `marker.txt` beside it, holding the command's output open the while;
+/// and then, with `waits`, answers nothing for half a minute, or without,
+/// exits at once.
+fn editor_that_starts_another(dir: &Path, waits: bool) -> Editor {
+    let program = if cfg!(windows) {
+        runnable_file(
+            dir,
+            "child.cmd",
+            "@echo off\r\nping -n 3 127.0.0.1 >nul\r\necho done>\"%~dp0marker.txt\"\r\n",
+        );
+        let wait = if waits {
+            "ping -n 30 127.0.0.1 >nul\r\n"
+        } else {
+            ""
+        };
+        let body = format!("@echo off\r\nstart \"\" /b \"%~dp0child.cmd\"\r\n{wait}");
+        runnable_file(dir, "code.cmd", &body)
+    } else {
+        let wait = if waits { "sleep 30\n" } else { "" };
+        let body =
+            format!("#!/bin/sh\n(sleep 2; echo done > \"$(dirname \"$0\")/marker.txt\") &\n{wait}");
+        runnable_file(dir, "code", &body)
+    };
+    Editor {
+        name: "VS Code",
+        program,
+    }
+}
+
+#[test]
+fn what_the_editor_started_is_stopped_with_it_when_its_time_is_up() {
+    for waits in [true, false] {
+        let dir = scratch_dir("meadowup-vscode-tree").unwrap();
+        let editor = editor_that_starts_another(&dir, waits);
+        let started = Instant::now();
+        let got = editor.run(
+            &[OsStr::new("--list-extensions")],
+            Duration::from_secs(1),
+            None,
+        );
+        let took = started.elapsed();
+        // Exited or not, what it started held its output open past the
+        // limit: that is the limit reached, and all of it stopped.
+        let e = got.unwrap_err();
+        assert!(
+            e.contains("did not finish in 1 seconds"),
+            "waits {waits}: {e}"
+        );
+        assert!(took < Duration::from_secs(2), "waits {waits}: {took:?}");
+        std::thread::sleep(Duration::from_millis(3500));
+        assert!(
+            !dir.join("marker.txt").exists(),
+            "waits {waits}: what the editor started was left running"
+        );
+    }
+}
+
+#[test]
+fn what_the_editor_says_is_said_without_escapes() {
+    let dir = scratch_dir("meadowup-vscode-escapes").unwrap();
+    let line = "\x1b]0;title\x07Extension \x1b[1minstalled\x1b[0m.";
+    let program = if cfg!(windows) {
+        runnable_file(
+            dir.as_ref(),
+            "code.cmd",
+            &format!("@echo off\r\necho {line}\r\n"),
+        )
+    } else {
+        runnable_file(
+            dir.as_ref(),
+            "code",
+            &format!("#!/bin/sh\nprintf '%s\\n' '{line}'\n"),
+        )
+    };
+    let editor = Editor {
+        name: "VS Code",
+        program,
+    };
+    let mut notes = Vec::new();
+    editor
+        .install(&dir.join("x.vsix"), None, &mut |n| notes.push(n))
+        .unwrap();
+    assert_eq!(notes, [Note::Info("Extension installed.".to_string())]);
+}
+
+#[test]
+fn an_editor_that_fails_is_said_to_even_when_the_file_cannot_be_kept() {
+    let fake = fake();
+    let releases = WithVsix::new(&fake);
+    let home = scratch_dir("meadowup-vscode-fails-unkept").unwrap();
+    // Where it would be kept is a file, so it cannot be.
+    std::fs::write(home.join(KEPT), "in the way").unwrap();
+    let editors = scratch_dir("meadowup-vscode-fails-unkept-editor").unwrap();
+    fake_editor(&editors, "code", true);
+    let editor = Editors::In(editors.to_path_buf()).find().unwrap();
+    let e = install(
+        &home,
+        &releases,
+        Lang::Meadow,
+        false,
+        Some(&editor),
+        None,
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(e.contains("it went wrong"), "{e}");
+    assert!(e.contains("Nor could it be kept"), "{e}");
+    assert!(e.contains("not a directory of meadowup's own"), "{e}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_on_the_command_line_sets_what_stops_the_editor() {
+    let stop = stop_on_interrupt().unwrap();
+    stop.store(false, Ordering::SeqCst);
+    // SAFETY: the handler set just now only stores to an atomic.
+    unsafe {
+        libc::raise(libc::SIGINT);
+    }
+    // Handled, and so this process is still here to see it.
+    assert!(stop.load(Ordering::SeqCst));
+    stop.store(false, Ordering::SeqCst);
 }

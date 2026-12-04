@@ -26,11 +26,18 @@ path = "src/bin/meadowup.rs"
 [dependencies]
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 
+# `meadowup vscode` stops the editor's command, and what it started, as one:
+# on Unix as a process group, and on Ctrl-C; on Windows as a job object.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_Console",
+    "Win32_System_JobObjects",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -523,15 +523,22 @@ fn vscode(lang: Lang, theme: bool, opts: &Options) -> Result<(), String> {
     let github = GitHub::new(&opts.home);
     let editor = meadowup::vscode::editor();
     let mut note = sayer();
+    // Ctrl-C stops the editor's command, and what it started, rather than
+    // leaving them running: on Unix they are not sent the terminal's.
+    let interrupted = meadowup::vscode::stop_on_interrupt();
     let said = meadowup::vscode::install(
         &opts.home,
         &github,
         lang,
         theme,
         editor.as_ref(),
-        None,
+        interrupted,
         &mut note,
-    )?;
+    )
+    .map_err(|e| match e.as_str() {
+        "stopped" => "stopped by Ctrl-C".to_string(),
+        _ => e,
+    })?;
     println!();
     for line in said.lines() {
         println!("  {line}");

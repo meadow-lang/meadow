@@ -526,11 +526,11 @@ pub fn download(
             }
             Ok(None) => {
                 let got = grown();
-                if max.is_some_and(|m| got > m) {
+                if let Err(e) = within(asset, max, got) {
                     let _ = child.kill();
                     let _ = child.wait();
                     progress(Download::Abandoned);
-                    return Err(too_big(asset, max.unwrap_or_default()));
+                    return Err(e);
                 }
                 progress(Download::Got(got));
                 std::thread::sleep(Duration::from_millis(50));
@@ -565,9 +565,27 @@ pub fn download(
             "could not download {asset} of the {tag} release of {repo}: {said}"
         ));
     }
-    let fetched = grown();
+    // Once more now it is done: what arrived between the last look and the
+    // end, from a `curl` that did not know the length ahead, and so could
+    // not hold it to `--max-filesize`.
+    let fetched = finished(asset, max, &archive).inspect_err(|_| progress(Download::Abandoned))?;
     progress(Download::Finished(fetched));
     Ok((dir, archive, fetched))
+}
+
+/// Whether `got` bytes of `asset` are within `max`.
+fn within(asset: &str, max: Option<u64>, got: u64) -> Result<(), String> {
+    match max {
+        Some(m) if got > m => Err(too_big(asset, m)),
+        _ => Ok(()),
+    }
+}
+
+/// How long the `file` downloaded as `asset` is, if it is within `max`.
+fn finished(asset: &str, max: Option<u64>, file: &Path) -> Result<u64, String> {
+    let got = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+    within(asset, max, got)?;
+    Ok(got)
 }
 
 /// The most a file fetched with [`Releases::download`] may be: a VS Code
@@ -1252,6 +1270,19 @@ mod tests {
         // A toolchain's archive is not.
         assert!(!args(None).iter().any(|a| a == "--max-filesize"));
         assert!(too_big("x.vsix", MAX_FILE).contains("100.0 MiB"));
+    }
+
+    #[test]
+    fn a_file_that_ended_up_too_large_is_refused_once_it_is_done() {
+        // As a `curl` that was not told the length leaves it, the last of it
+        // arriving after the last look at it.
+        let dir = crate::scratch_dir("meadowup-too-large").unwrap();
+        let file = dir.join("x.vsix");
+        std::fs::write(&file, [0u8; 2048]).unwrap();
+        let e = finished("x.vsix", Some(1024), &file).unwrap_err();
+        assert!(e.contains("x.vsix is larger than 1.0 KiB"), "{e}");
+        assert_eq!(finished("x.vsix", Some(4096), &file), Ok(2048));
+        assert_eq!(finished("x.vsix", None, &file), Ok(2048));
     }
 
     #[test]
