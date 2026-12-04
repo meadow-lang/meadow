@@ -416,7 +416,7 @@ fn an_env_meadowup_did_not_write_is_neither_sourced_nor_unsourced() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        !said.contains(". \""),
+        !said.contains("run:  . "),
         "told to source an env meadowup did not write: {said}"
     );
     assert!(said.contains("Add this to your PATH"), "{said}");
@@ -533,10 +533,7 @@ fn idyll_installed_alone_is_on_a_new_login_shells_path_until_uninstalled() {
     );
     let env = home.join("env");
     assert!(
-        said.contains(&format!(
-            "Open a new shell, or run:  . \"{}\"",
-            env.display()
-        )),
+        said.contains(&format!("Open a new shell, or run:  . '{}'", env.display())),
         "{said}"
     );
     let idyll = meadowup::bin_dir(&home).join("idyll");
@@ -570,12 +567,13 @@ fn idyll_installed_alone_is_on_a_new_login_shells_path_until_uninstalled() {
     );
     assert!(!home.exists(), "the home was left");
     assert!(!login(&user).status.success(), "idyll is still found");
-    for p in [".bashrc", ".profile"] {
-        let text = std::fs::read_to_string(user.join(p)).unwrap();
-        assert!(!text.contains(&env.display().to_string()), "{p}: {text}");
-    }
+    // `.bashrc` is as it was, and the `.profile` meadowup made is gone.
     assert_eq!(
         std::fs::read_to_string(user.join(".bashrc")).unwrap(),
         "# mine\n"
+    );
+    assert!(
+        std::fs::symlink_metadata(user.join(".profile")).is_err(),
+        "the .profile meadowup made was left"
     );
 }

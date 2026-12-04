@@ -1591,38 +1591,58 @@ impl<'a> Manager<'a> {
         // name: while any other toolchain of it is installed, one of those
         // takes its place, and only with the last one gone does it leave
         // `bin`.
+        let follows = channel(&self.home, lang);
         let next = if b.default {
-            successor(&builds, &b, channel(&self.home, lang))
+            successor(&builds, &b, follows)
         } else {
             None
         };
-        if let Some(next) = &next {
-            self.make_default(lang, &next.name, false)?;
-            if let Some(ch) = next.channel() {
-                set_channel(&self.home, lang, ch)?;
-            }
-        } else if b.default {
-            let bin = self.bin();
-            for stem in lang.info().binaries {
-                toolchain::remove(&bin.join(exe(stem)));
-            }
-            if let Some(file) = link_file(lang) {
-                let _ = std::fs::remove_file(bin.join(file));
-            }
-            let _ = std::fs::remove_file(default_file(&self.home, lang));
-        }
+        // Its directory is moved aside first: where that cannot be done --
+        // a program of it is running, on Windows -- nothing has changed. The
+        // default in `bin` is a copy, which runs still meanwhile.
         let mut left = None;
         if let Some(dir) = &b.dir {
             left = toolchain::remove_dir(dir).map_err(|e| {
                 format!("{e}; if a program from it is running, close it and remove again")
             })?;
         }
-        match left {
+        match &left {
             None => self.info(format!("removed {} {name}", lang.name())),
-            Some(left) => self.warn(busy(lang, name, &left)),
+            Some(left) => self.warn(busy(lang, name, left)),
         }
         if let Some(next) = &next {
+            self.make_default(lang, &next.name, false).map_err(|e| {
+                format!(
+                    "{} {name} is removed, but {} could not be made the default in its \
+                     place: {e}",
+                    lang.name(),
+                    next.name
+                )
+            })?;
             self.info(format!("the default {} is {} now", lang.name(), next.name));
+            if let Some(ch) = next.channel() {
+                set_channel(&self.home, lang, ch)?;
+                if ch != follows {
+                    self.info(format!(
+                        "following the {} channel now",
+                        crate::ui::bold(ch.name())
+                    ));
+                }
+            }
+        } else if b.default {
+            let bin = self.bin();
+            for stem in lang.info().binaries {
+                if let Err(e) = toolchain::remove(&bin.join(exe(stem))) {
+                    self.warn(format!(
+                        "{e}: it is still on your PATH, though no {} is installed",
+                        lang.name()
+                    ));
+                }
+            }
+            if let Some(file) = link_file(lang) {
+                let _ = std::fs::remove_file(bin.join(file));
+            }
+            let _ = std::fs::remove_file(default_file(&self.home, lang));
         }
         self.relink();
         Ok(())

@@ -1555,7 +1555,7 @@ fn removing_the_default_idyll_makes_the_newest_of_its_channel_the_default() {
     let fake = Fake::new();
     fake.idyll(
         "v0.1.0-alpha",
-        "stable 0.1.0-alpha 2026-11-30 1234abc",
+        "stable 0.1.0-alpha 2026-12-03 1234abc",
         None,
     );
     fake.idyll(NIGHTLY_TAG, "nightly 2026-12-01 5678def", None);
@@ -1568,7 +1568,8 @@ fn removing_the_default_idyll_makes_the_newest_of_its_channel_the_default() {
     assert_eq!(in_bin(&h), "idyll nightly 2026-12-02 9abcdef");
     assert_eq!(channel(&h.home, Lang::Idyll), Channel::Nightly);
 
-    // The newest other nightly, as nightly is followed -- not the stable.
+    // The newest other nightly, as nightly is followed -- not the stable,
+    // which is newer still.
     h.run(&fake, |m| {
         m.remove(Lang::Idyll, "nightly-2026-12-02-9abcdef", false)
     })
@@ -1584,6 +1585,7 @@ fn removing_the_default_idyll_makes_the_newest_of_its_channel_the_default() {
         "{}",
         h.said()
     );
+    assert!(!h.said().contains("following the"), "{}", h.said());
 
     // With no nightly left, the stable, which is followed from then on.
     h.run(&fake, |m| {
@@ -1592,24 +1594,29 @@ fn removing_the_default_idyll_makes_the_newest_of_its_channel_the_default() {
     .unwrap();
     assert_eq!(
         h.default_name(Lang::Idyll).as_deref(),
-        Some("stable-0.1.0-alpha-2026-11-30-1234abc")
+        Some("stable-0.1.0-alpha-2026-12-03-1234abc")
     );
-    assert_eq!(in_bin(&h), "idyll stable 0.1.0-alpha 2026-11-30 1234abc");
+    assert_eq!(in_bin(&h), "idyll stable 0.1.0-alpha 2026-12-03 1234abc");
     assert_eq!(channel(&h.home, Lang::Idyll), Channel::Stable);
+    let said = h.said();
+    assert!(
+        said.contains("following the") && said.contains("stable") && said.contains("channel now"),
+        "{said}"
+    );
 
     // Updating replaces what is in bin with the newest of the channel.
     fake.idyll(
         "v0.1.0-alpha",
-        "stable 0.1.0-alpha 2026-12-03 0fedcba",
+        "stable 0.1.0-alpha 2026-12-04 0fedcba",
         None,
     );
     let out = h.update(&fake, Lang::Idyll).unwrap();
-    assert_eq!(out.removed, ["stable-0.1.0-alpha-2026-11-30-1234abc"]);
-    assert_eq!(in_bin(&h), "idyll stable 0.1.0-alpha 2026-12-03 0fedcba");
+    assert_eq!(out.removed, ["stable-0.1.0-alpha-2026-12-03-1234abc"]);
+    assert_eq!(in_bin(&h), "idyll stable 0.1.0-alpha 2026-12-04 0fedcba");
 
     // The last one goes, and `idyll` with it.
     h.run(&fake, |m| {
-        m.remove(Lang::Idyll, "stable-0.1.0-alpha-2026-12-03-0fedcba", false)
+        m.remove(Lang::Idyll, "stable-0.1.0-alpha-2026-12-04-0fedcba", false)
     })
     .unwrap();
     assert!(h.names(Lang::Idyll).is_empty());
@@ -1646,4 +1653,179 @@ fn removing_an_idyll_that_is_not_the_default_leaves_bin_as_it_was() {
         h.default_name(Lang::Idyll).as_deref(),
         Some("stable-0.1.0-alpha-2026-11-30-1234abc")
     );
+}
+
+/// Two idylls installed, the nightly the default, the stable beside it.
+fn two_idylls(which: &str) -> (Fake, Home) {
+    let fake = Fake::new();
+    fake.idyll(
+        "v0.1.0-alpha",
+        "stable 0.1.0-alpha 2026-11-30 1234abc",
+        None,
+    );
+    fake.idyll(NIGHTLY_TAG, "nightly 2026-12-01 5678def", None);
+    let mut h = Home::new(which);
+    h.install(&fake, Lang::Idyll, Some("stable")).unwrap();
+    h.install(&fake, Lang::Idyll, Some("nightly")).unwrap();
+    (fake, h)
+}
+
+const IDYLL_STABLE: &str = "stable-0.1.0-alpha-2026-11-30-1234abc";
+const IDYLL_NIGHTLY: &str = "nightly-2026-12-01-5678def";
+
+/// A program running from `file`, as an `idyll` someone is using is: on
+/// Windows its image can be renamed but neither deleted nor replaced while
+/// it runs. `file` is made a copy of Windows' `PING.EXE`, which is kept
+/// waiting; it is stopped -- by its own handle -- when this is dropped.
+#[cfg(windows)]
+struct Running(std::process::Child);
+
+#[cfg(windows)]
+impl Running {
+    fn from(file: &Path) -> Running {
+        Running::within(file, file.parent().unwrap())
+    }
+
+    /// [`Running::from`], with its current directory `cwd`: a directory
+    /// that cannot be renamed while it is.
+    fn within(file: &Path, cwd: &Path) -> Running {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let ping = Path::new(&root).join("System32").join("PING.EXE");
+        std::fs::copy(&ping, file).unwrap();
+        let child = std::process::Command::new(file)
+            .args(["-n", "120", "127.0.0.1"])
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // Until it has started, its image is not yet held.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        Running(child)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn idyll_leaves_bin_with_its_last_toolchain_though_what_was_moved_aside_is_stuck() {
+    // Removing the default moved the `idyll` that was running aside, as
+    // `idyll.old`, where it stays while it runs. Moving the next one aside
+    // onto it then fails -- here, as it is a directory that cannot be
+    // replaced -- and the next is deleted where it is, as it is not running.
+    let (fake, mut h) = two_idylls("idyll-stuck-aside");
+    h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_NIGHTLY, false))
+        .unwrap();
+    let aside = crate::backup_path(&h.bin().join(exe("idyll")));
+    write(&aside.join("held"), "the image of a program still running");
+    h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_STABLE, false))
+        .unwrap();
+    assert!(
+        !h.bin().join(exe("idyll")).exists(),
+        "idyll was left in bin"
+    );
+    assert!(installed(&h.home, Lang::Idyll).is_empty());
+    assert!(!h.said().contains("still on your PATH"), "{}", h.said());
+}
+
+#[cfg(windows)]
+#[test]
+fn idyll_leaves_bin_with_its_last_toolchain_while_an_older_one_still_runs() {
+    let (fake, mut h) = two_idylls("idyll-running-aside");
+    let in_bin = h.bin().join(exe("idyll"));
+    // The nightly in bin runs while it is replaced: it is moved aside, and
+    // is still there, held, after.
+    let running = Running::from(&in_bin);
+    h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_NIGHTLY, false))
+        .unwrap();
+    let aside = crate::backup_path(&in_bin);
+    assert!(aside.is_file(), "the running idyll was not moved aside");
+    h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_STABLE, false))
+        .unwrap();
+    assert!(!in_bin.exists(), "idyll was left in bin");
+    assert!(installed(&h.home, Lang::Idyll).is_empty());
+    drop(running);
+}
+
+#[cfg(windows)]
+#[test]
+fn an_idyll_that_cannot_leave_bin_is_said() {
+    let (fake, mut h) = two_idylls("idyll-cannot-leave");
+    h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_NIGHTLY, false))
+        .unwrap();
+    let in_bin = h.bin().join(exe("idyll"));
+    let aside = crate::backup_path(&in_bin);
+    let held = (Running::from(&in_bin), Running::from(&aside));
+    h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_STABLE, false))
+        .unwrap();
+    assert!(h.said().contains("still on your PATH"), "{}", h.said());
+    drop(held);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_idyll_that_cannot_leave_bin_is_said() {
+    use std::os::unix::fs::PermissionsExt;
+    let (fake, mut h) = two_idylls("idyll-cannot-leave");
+    h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_NIGHTLY, false))
+        .unwrap();
+    let bin = h.bin();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(bin.join("probe"), "").is_ok() {
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return; // run as root, which no permission stops
+    }
+    let done = h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_STABLE, false));
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    done.unwrap();
+    assert!(h.said().contains("still on your PATH"), "{}", h.said());
+}
+
+/// A failed remove changes nothing: the default, what is in bin, and the
+/// channel followed are as they were.
+fn assert_unchanged_after_a_failed_remove(h: &Home, done: Result<(), String>) {
+    let err = done.unwrap_err();
+    assert!(err.contains("could not move"), "{err}");
+    assert_eq!(h.default_name(Lang::Idyll).as_deref(), Some(IDYLL_NIGHTLY));
+    assert_eq!(
+        read(&h.bin().join(exe("idyll"))),
+        "idyll nightly 2026-12-01 5678def"
+    );
+    assert_eq!(channel(&h.home, Lang::Idyll), Channel::Nightly);
+    assert_eq!(h.names(Lang::Idyll), [IDYLL_NIGHTLY, IDYLL_STABLE]);
+    assert!(!h.said().contains("the default idyll is"), "{}", h.said());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_remove_that_cannot_move_the_toolchain_aside_changes_nothing() {
+    let (fake, mut h) = two_idylls("idyll-remove-held");
+    let dir = toolchain_dir(&h.home, Lang::Idyll, IDYLL_NIGHTLY);
+    let held = Running::from(&dir.join(exe("idyll")));
+    let done = h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_NIGHTLY, false));
+    drop(held);
+    assert_unchanged_after_a_failed_remove(&h, done);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_remove_that_cannot_move_the_toolchain_aside_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let (fake, mut h) = two_idylls("idyll-remove-held");
+    let dir = lang_dir(&h.home, Lang::Idyll);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(dir.join("probe"), "").is_ok() {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return; // run as root
+    }
+    let done = h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_NIGHTLY, false));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_unchanged_after_a_failed_remove(&h, done);
 }

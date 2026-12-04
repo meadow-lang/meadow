@@ -648,7 +648,7 @@ fn idyll_that_brings_its_meadow_puts_both_in_bin_and_bin_on_the_path() {
     assert!(bin.join(crate::toolchain::meadow_name()).is_file());
     assert!(crate::path::fake::finds(&bin));
     assert!(
-        done.contains("run `idyll`") || done.contains(". \""),
+        done.contains("run `idyll`") || done.contains("run:  . "),
         "{done}"
     );
 }
@@ -706,4 +706,30 @@ fn idyll_in_bin_follows_the_default_and_goes_with_the_last_toolchain() {
     run(&home, &fake, op).0.unwrap();
     assert_eq!(in_bin(), None);
     assert!(!bin.join("idyll.meadow").exists());
+}
+
+#[test]
+fn an_update_that_changes_nothing_leaves_the_path_as_it_is() {
+    // A person who took `bin` off their PATH is not given it back by an
+    // update that finds nothing newer: only an install puts it there.
+    let fake = Fake::new();
+    fake.idyll(
+        "v0.1.0-alpha",
+        "stable 0.1.0-alpha 2026-11-30 1234abc",
+        None,
+    );
+    let user = scratch_dir("meadowup-tui-update-path").unwrap();
+    let home = user.join(".meadow");
+    let bin = crate::bin_dir(&home);
+    crate::path::fake::set_up("", &user, Some("/bin/sh"));
+    run_on_path(&home, &fake, install_idyll(None)).unwrap();
+    let elsewhere = scratch_dir("meadowup-tui-update-path2").unwrap();
+    crate::path::fake::set_up("", &elsewhere, Some("/bin/sh"));
+    let done = run_on_path(&home, &fake, Op::Update { lang: Lang::Idyll }).unwrap();
+    assert_eq!(
+        done,
+        "idyll unchanged - stable 0.1.0-alpha 2026-11-30 1234abc"
+    );
+    assert!(!crate::path::fake::finds(&bin), "an update put bin back");
+    assert!(!elsewhere.join(".profile").exists());
 }

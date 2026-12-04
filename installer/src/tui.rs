@@ -162,9 +162,10 @@ fn installed(
     let bin = crate::bin_dir(home);
     if !out.changed {
         // Nothing to put in place, but `bin` still goes on the PATH where it
-        // is not, as the command line's install does.
+        // is not, as the command line's install does -- not an update's,
+        // which leaves the PATH as the person left it.
         let mut said = format!("{name} unchanged - {}", out.build.describe());
-        if crate::put_on_path(&bin, finish.modify_path, note) == OnPath::Added {
+        if !updating && crate::put_on_path(&bin, finish.modify_path, note) == OnPath::Added {
             said.push('\n');
             said.push_str(&crate::closing_hint(
                 true,

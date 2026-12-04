@@ -380,10 +380,7 @@ fn install(
     drop(m);
 
     if !out.changed {
-        // Nothing to put in place, but `bin` still goes on the PATH where it
-        // is not: an install leaves the language on it, whatever an earlier
-        // one did.
-        let on_path = meadowup::put_on_path(&bin, opts.modify_path, &mut sayer());
+        let hint = unchanged_path(lang, updating, opts, &mut path::add, &mut sayer());
         let have = before.clone().unwrap_or_else(|| out.build.describe());
         println!();
         println!("  {} unchanged - {have}", bold(lang.name()));
@@ -392,17 +389,8 @@ fn install(
             ui::info(n);
         }
         println!();
-        if on_path == OnPath::Added {
-            println!(
-                "{}",
-                closing_hint(
-                    true,
-                    cfg!(windows),
-                    lang.name(),
-                    &meadowup::env_file(&opts.home),
-                    &bin
-                )
-            );
+        if let Some(hint) = hint {
+            println!("{hint}");
         }
         return Ok(());
     }
@@ -476,6 +464,35 @@ fn install(
         );
     }
     Ok(())
+}
+
+/// After an install that found everything in place: nothing to put there,
+/// but `bin` still goes on the PATH where it is not -- through `add`, which
+/// is [`path::add`] but in a test -- as an install leaves the language on it,
+/// whatever an earlier one did. Not on an update, which leaves the PATH as
+/// the person left it. Answers what is said last, where `bin` was put on the
+/// PATH just now.
+fn unchanged_path(
+    lang: Lang,
+    updating: bool,
+    opts: &Options,
+    add: &mut dyn FnMut(&Path) -> Result<OnPath, String>,
+    say: &mut dyn FnMut(Note),
+) -> Option<String> {
+    if updating {
+        return None;
+    }
+    let bin = bin_dir(&opts.home);
+    match meadowup::put_on_path_with(&bin, opts.modify_path, add, say) {
+        OnPath::Added => Some(closing_hint(
+            true,
+            cfg!(windows),
+            lang.name(),
+            &meadowup::env_file(&opts.home),
+            &bin,
+        )),
+        _ => None,
+    }
 }
 
 /// Put the running program in `bin` ([`meadowup::install_self`]), saying so.
@@ -1082,11 +1099,77 @@ mod tests {
         let said = closing_hint(true, true, "meadow", env, bin);
         assert!(said.contains("Open a new terminal"), "{said}");
         let said = closing_hint(true, false, "meadow", env, bin);
-        assert!(said.contains(". \"/h/env\""), "{said}");
+        assert!(said.contains(". '/h/env'"), "{said}");
         for windows in [true, false] {
             let said = closing_hint(false, windows, "meadow", env, bin);
             assert!(said.contains("Add this to your PATH"), "{said}");
             assert!(!said.contains("env"), "{said}");
         }
+        // A home's path is one word to the shell, whatever is in it.
+        let odd = Path::new("/h/it's $(x)/env");
+        let said = closing_hint(true, false, "meadow", odd, bin);
+        assert!(said.ends_with(r"'/h/it'\''s $(x)/env'"), "{said}");
+    }
+
+    #[test]
+    fn an_install_that_changes_nothing_still_puts_bin_on_the_path() {
+        let home = meadowup::scratch_dir("meadowup-unchanged-path").unwrap();
+        let bin = bin_dir(&home);
+        let on = |opts: &Options, updating: bool, answer: Result<OnPath, String>| {
+            let mut asked = Vec::new();
+            let mut said = Vec::new();
+            let hint = unchanged_path(
+                Lang::Idyll,
+                updating,
+                opts,
+                &mut |dir: &Path| {
+                    asked.push(dir.to_path_buf());
+                    answer.clone()
+                },
+                &mut |n| said.push(n),
+            );
+            (hint, asked, said)
+        };
+        let opts = Options {
+            modify_path: true,
+            ..options(&home)
+        };
+
+        // Not on the PATH: put there, and how to start said.
+        let (hint, asked, said) = on(&opts, false, Ok(OnPath::Added));
+        assert_eq!(asked, std::slice::from_ref(&bin));
+        let hint = hint.expect("no closing hint");
+        assert_eq!(
+            hint,
+            closing_hint(
+                true,
+                cfg!(windows),
+                "idyll",
+                &meadowup::env_file(&home),
+                &bin
+            )
+        );
+        assert!(format!("{said:?}").contains("to your PATH"), "{said:?}");
+
+        // There already: nothing more said.
+        let (hint, asked, _) = on(&opts, false, Ok(OnPath::Already));
+        assert_eq!(asked, std::slice::from_ref(&bin));
+        assert_eq!(hint, None);
+
+        // An update, or `--no-modify-path`, leaves the PATH alone.
+        let (hint, asked, _) = on(&opts, true, Ok(OnPath::Added));
+        assert!(asked.is_empty(), "an update changed the PATH");
+        assert_eq!(hint, None);
+        let (hint, asked, _) = on(&options(&home), false, Ok(OnPath::Added));
+        assert!(asked.is_empty());
+        assert_eq!(hint, None);
+
+        // Where it cannot be put there, that is said.
+        let (hint, _, said) = on(&opts, false, Err("no".into()));
+        assert_eq!(hint, None);
+        assert!(
+            format!("{said:?}").contains("could not update PATH"),
+            "{said:?}"
+        );
     }
 }
