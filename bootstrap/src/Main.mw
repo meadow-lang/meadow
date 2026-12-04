@@ -1596,14 +1596,20 @@ fun parseFile (path : String) : Bool ! { Fs, Console | e } =
 -- `path`'s syntax tree as JSON (`Outline`), on one line: of the file, or
 -- of `bytes` bytes of standard input named `path`. Whatever is wrong in the
 -- source is in what is written; a source that cannot be read, or is not
--- UTF-8, fails with status 1, and a negative count is a mistake on the
--- command line, status 2.
+-- UTF-8, fails with status 1, and a count that is negative, or more than
+-- `mostRead`, is a mistake on the command line, status 2.
 fun syntaxFile (path : String) (bytes : Maybe Int) =
   match bytes with
   | Just n if n < 0 or not (countAsWritten n) ->
       (let u =
          writeError
            "meadowboot: `--stdin` takes a count of bytes, and `${countWritten ()}` is not one\n"
+       in
+       exit 2)
+  | Just n if n > mostRead ->
+      (let u =
+         writeError
+           "meadowboot: `--stdin` reads at most ${S.fromInt mostRead} bytes, and ${S.fromInt n} is more\n"
        in
        exit 2)
   | _ ->
@@ -1616,15 +1622,21 @@ fun syntaxFile (path : String) (bytes : Maybe Int) =
        | Err why -> (let u = writeError "meadowboot: cannot read ${path}: ${why}\n" in exit 1)
        | Ok text -> writeOutput (syntaxText path text ++ "\n"))
 
--- What `--stdin` was given, as it was written: after it, or after its `=`.
-fun countWritten () =
-  let args = Proc.argv () in
-  match V.find (\i -> V.get args i == Just "--stdin") (V.range 0 (V.len args)) with
-  | Just i -> M.unwrapOr "" (V.get args (i + 1))
-  | None ->
-      (match V.find (\a -> S.startsWith "--stdin=" a) args with
-       | Just a -> S.drop a 8
-       | None -> "")
+-- What `--stdin` was given, as it was written: the argument after it, or
+-- what follows its `=`. The command line is read as `cli!` reads it: a `--`
+-- ends the flags, so an argument after one is a file however it is spelt;
+-- the argument after `--stdin` is its value whatever it is; and `--stdin`
+-- given twice is refused before this is asked, so the first is the one.
+fun countWritten () = writtenFrom (Proc.argv ()) 0
+
+fun writtenFrom (args : [String]) (i : Int) : String =
+  match V.get args i with
+  | None -> ""
+  | Just a ->
+      if a == "--" then ""
+      else if a == "--stdin" then M.unwrapOr "" (V.get args (i + 1))
+      else if S.startsWith "--stdin=" a then S.drop a 8
+      else writtenFrom args (i + 1)
 
 -- Whether the count read is the number written: the command line reads a
 -- number too big for an `Int` as another, wrapped round.
@@ -1636,8 +1648,8 @@ fun countAsWritten (n : Int) = S.fromInt n == countWritten ()
 -- that is not UTF-8 becoming U+FFFD -- which shifts every span after it, and
 -- which no check of the text afterwards can tell from a U+FFFD that was
 -- there. So `--stdin` reads bytes, through the system's own call by
--- `Std.Ffi`, a chunk at a time, and makes text of them only once they are
--- seen to be UTF-8, as a file's are.
+-- `Std.Ffi`, a chunk at a time, into C's memory, and makes text of them
+-- only once they are seen to be UTF-8, as a file's are.
 --
 -- Which call is decided by the system this program was built for, never by
 -- looking for a library: a library opened by a bare name is searched for,
@@ -1650,42 +1662,62 @@ fun countAsWritten (n : Int) = S.fromInt n == countWritten ()
 -- the name against each loaded object's soname first); Android's the same,
 -- `libc.so`.
 
--- `n` bytes of standard input, as text.
+-- `n` bytes of standard input, as text: held as bytes, in C's memory,
+-- until all of them are read and seen to be UTF-8.
 fun stdinText (n : Int) =
   match stdinReader () with
   | Err why -> Err why
   | Ok readSome ->
-      Ffi.withBuffer
-        chunk
-        (\buf ->
-          match readChunks readSome buf n [] 0 with
-          | Err why -> Err why
-          | Ok (pieces, got) ->
-              if got < n then
-                Err "standard input ended after ${S.fromInt got} of ${S.fromInt n} bytes"
-              else
-                (let bytes = V.concat pieces in
-                 if isUtf8 bytes 0 n then Ok (S.fromBytes (V.toArray (V.map toUInt8 bytes)))
-                 else Err "standard input is not UTF-8"))
+      let buf = Ffi.alloc n in
+      if Ffi.isNull buf then Err "there is no memory for ${S.fromInt n} bytes"
+      else
+        (let answer =
+           (match readInto readSome buf n 0 with
+            | Err why -> Err why
+            | Ok got ->
+                if got < n then
+                  Err "standard input ended after ${S.fromInt got} of ${S.fromInt n} bytes"
+                else
+                  (match utf8Through buf n 0 with
+                   | Err why -> Err why
+                   | Ok True -> Ok (Ffi.readText buf n)
+                   | Ok False -> Err "standard input is not UTF-8"))
+         in
+         let u = Ffi.free buf in
+         answer)
 
--- How much is read at once: never more than this is asked of the system,
--- nor held in C's memory.
+-- The most `--stdin` reads: 64 MiB, hundreds of times the biggest source
+-- there is. What is read is held whole, so a count with no bound, given
+-- input that never ends, would hold more the longer it ran.
+def mostRead : Int = 67108864
+
+-- How much is asked of the system at once, and how much of what was read is
+-- looked at, as numbers, at once.
 def chunk : Int = 65536
 
--- Chunks of standard input into `pieces`, until `n` bytes are read or it
--- ends; the pieces, and how many bytes they hold.
-fun readChunks readSome buf (n : Int) (pieces : [[Int]]) (got : Int) =
-  if got >= n then Ok (pieces, got)
+-- Standard input into `buf` from `got` on, until `n` bytes are read or it
+-- ends: how many bytes it holds.
+fun readInto readSome buf (n : Int) (got : Int) =
+  if got >= n then Ok got
   else
     let want = (if n - got < chunk then n - got else chunk) in
-    match readSome buf want with
+    match readSome (Ffi.offset buf got) want with
     | Err why -> Err why
-    | Ok k ->
-        if k <= 0 then Ok (pieces, got)
-        else
-          (match Ffi.readUnsigned buf 1 k with
-           | Err why -> Err why
-           | Ok bs -> readChunks readSome buf n (V.pushBack pieces bs) (got + k))
+    | Ok k -> (if k <= 0 then Ok got else readInto readSome buf n (got + k))
+
+-- Whether the `n` bytes at `buf` are UTF-8 from `i` on, looked at a chunk
+-- at a time: with the three bytes after it, where a character begun in it
+-- may end.
+fun utf8Through buf (n : Int) (i : Int) =
+  if i >= n then Ok True
+  else
+    let len = (if n - i < chunk + 3 then n - i else chunk + 3) in
+    let stop = (if n - i < chunk then n - i else chunk) in
+    match Ffi.readUnsigned (Ffi.offset buf i) 1 len with
+    | Err why -> Err why
+    | Ok bytes ->
+        let reached = utf8Prefix bytes 0 stop len in
+        if reached < 0 then Ok False else utf8Through buf n (i + reached)
 
 -- A function that reads at most `want` bytes of standard input to `p` and
 -- says how many it read, 0 at its end.
@@ -1753,23 +1785,24 @@ fun windowsReader kernel =
   | (Err why, _) -> Err why
   | (_, Err why) -> Err why
 
--- Whether `bytes` from `i` to `n` are UTF-8 as Unicode defines it (its
--- table 3-7): no overlong form, no surrogate, nothing past U+10FFFF, no
--- sequence cut short.
-fun isUtf8 (bytes : [Int]) (i : Int) (n : Int) : Bool =
-  if i >= n then True
+-- Where the characters of `bytes` begun from `i` up to `stop` end, each
+-- UTF-8 as Unicode defines it (its table 3-7): no overlong form, no
+-- surrogate, nothing past U+10FFFF, no sequence cut short of `len`, the end
+-- of the bytes there are. -1 if one is not.
+fun utf8Prefix (bytes : [Int]) (i : Int) (stop : Int) (len : Int) : Int =
+  if i >= stop then i
   else
     let b = V.getOr 0 bytes i in
-    if b < 128 then isUtf8 bytes (i + 1) n
+    if b < 128 then utf8Prefix bytes (i + 1) stop len
     else
       match leadOf b with
-      | (0, _, _) -> False
+      | (0, _, _) -> 0 - 1
       | (more, lo, hi) ->
           let second = V.getOr 0 bytes (i + 1) in
-          if i + more >= n then False
-          else if second < lo or second > hi then False
-          else if not (continuing bytes (i + 2) (i + more)) then False
-          else isUtf8 bytes (i + more + 1) n
+          if i + more >= len then 0 - 1
+          else if second < lo or second > hi then 0 - 1
+          else if not (continuing bytes (i + 2) (i + more)) then 0 - 1
+          else utf8Prefix bytes (i + more + 1) stop len
 
 -- How many bytes follow a lead byte `b`, and the range the first of them
 -- must be in; 0 for a byte that leads nothing.
