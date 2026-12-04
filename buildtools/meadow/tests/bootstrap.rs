@@ -5438,7 +5438,11 @@ fn dap_session(root: &Path) -> String {
         .to_string();
         format!("Content-Length: {}\r\n\r\n{body}", body.len())
     };
+    // The program runs on Glade, through `meadow-host`, as an editor's
+    // session runs it: the CEK machine's debugger has no `Process` to ask.
     let mut child = coloured_command(&["dap"], Colour::Forced)
+        .env("MEADOW_HOST", meadow_host())
+        .env_remove("MEADOW")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -5475,11 +5479,14 @@ fn dap_session(root: &Path) -> String {
     .concat();
     stdin.write_all(requests.as_bytes()).expect("the requests");
     stdin.flush().expect("the requests");
-    // Until the program ends, or the launch is refused: the input stays open
-    // meanwhile, since an adapter whose input ends stops what it runs.
+    // Until the program ends, stops or is refused a launch: the input stays
+    // open meanwhile, since an adapter whose input ends stops what it runs.
     let mut out = String::new();
     let until = std::time::Instant::now() + std::time::Duration::from_secs(900);
-    while !(out.contains("\"terminated\"") || out.contains("\"success\":false")) {
+    while !(out.contains("\"terminated\"")
+        || out.contains("\"stopped\"")
+        || out.contains("\"success\":false"))
+    {
         let left = until.saturating_duration_since(std::time::Instant::now());
         match said.recv_timeout(left) {
             Ok(text) => out.push_str(&text),
@@ -5530,7 +5537,7 @@ fn a_debug_adapter_says_nothing_coloured_whatever_it_is_told() {
     );
     let out = dap_session(&told);
     assert!(
-        out.contains(r#"force=Just \"1\""#),
+        out.contains(r#"force=Just(\"1\")"#),
         "the program was not told CLICOLOR_FORCE:\n{out}"
     );
     assert!(
