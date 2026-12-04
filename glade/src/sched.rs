@@ -107,7 +107,13 @@
 //! running or queued and the calls and sleeps under way, both in one word
 //! ([`Live`]), and if that word reaches zero with `main` unfinished, every
 //! thread is waiting on another and none ever will stop: a deadlock,
-//! reported as an error.
+//! reported as an error. (A finished `main` is never counted out, so the word
+//! stays above zero from then on.) Whatever takes it to zero reports it: most
+//! often the last thread to wait, as it is counted out, but it can be a call
+//! ending -- one whose thread a cancel took out of it while it was being
+//! made, and which nobody else was waiting on. A call that never ends, such
+//! as an `accept` nobody connects to, keeps the word above zero, and the
+//! threads waiting then wait for as long as it does.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -688,6 +694,11 @@ struct IoQueue<'p> {
 /// and no thread: a deadlock reported in a program with one thread that is
 /// running. A program that only reads and writes sockets, on one thread,
 /// did that now and then on a busy machine.
+///
+/// Whatever counts a thread active is counted itself as it does -- a running
+/// thread, or a call or sleep not yet over -- so a word at zero stays there,
+/// and both ways down to it, [`Live::release`] and [`Live::unpend`], say
+/// when they took it there.
 struct Live(AtomicU64);
 
 impl Live {
@@ -708,7 +719,9 @@ impl Live {
     /// could wake anyone -- no thread active and nothing pending?
     #[must_use]
     fn release(&self) -> bool {
-        self.0.fetch_sub(Self::ACTIVE, Ordering::SeqCst) == Self::ACTIVE
+        let old = self.0.fetch_sub(Self::ACTIVE, Ordering::SeqCst);
+        debug_assert!(old & 0xFFFF_FFFF != 0, "a thread counted out twice");
+        old == Self::ACTIVE
     }
 
     /// A call into the world, or a sleep, is under way. Counted before its
@@ -718,9 +731,14 @@ impl Live {
     }
 
     /// A call or a sleep is over. Its thread, if it is to run, is counted
-    /// active first.
-    fn unpend(&self) {
-        self.0.fetch_sub(Self::PENDING, Ordering::SeqCst);
+    /// active first. Was that the last thing that could wake anyone? It can
+    /// be: a cancel takes a thread out of its call while the call is being
+    /// made, and everything else may have stopped by the time it ends.
+    #[must_use]
+    fn unpend(&self) -> bool {
+        let old = self.0.fetch_sub(Self::PENDING, Ordering::SeqCst);
+        debug_assert!(old >> 32 != 0, "a call counted over twice");
+        old == Self::PENDING
     }
 }
 
@@ -775,12 +793,24 @@ impl<'p> Shared<'p> {
     /// before it is counted out.
     fn release(&self) {
         if self.live.release() {
-            // Nothing running, nothing queued and nothing pending: nobody is
-            // left who could wake a waiting thread.
-            self.finish(Err(Error {
-                msg: meadow_rt::thread::DEADLOCK.into(),
-            }));
+            self.deadlock();
         }
+    }
+
+    /// A call into the world or a sleep is over: see [`Live::unpend`]. Not
+    /// called holding a lock [`Shared::finish`] takes.
+    fn unpend(&self) {
+        if self.live.unpend() {
+            self.deadlock();
+        }
+    }
+
+    /// Nothing running, nothing queued and nothing pending: nobody is left
+    /// who could wake a waiting thread, or start anything that could.
+    fn deadlock(&self) {
+        self.finish(Err(Error {
+            msg: meadow_rt::thread::DEADLOCK.into(),
+        }));
     }
 
     /// Wake a sleeping worker, if there is one, to look for work.
@@ -1122,7 +1152,7 @@ impl<'s, 'p: 's> Worker<'s, 'p> {
                             // Taken from the timer, which now finds it gone:
                             // counted off here, once it is active again.
                             if sleeping {
-                                sh.live.unpend();
+                                sh.unpend();
                             }
                         }
                     }
@@ -1142,7 +1172,15 @@ impl<'s, 'p: 's> Worker<'s, 'p> {
                         f.ctl.park(Parked::Io(Arc::downgrade(&slot)))
                     };
                     if cancelled {
-                        let (mut fiber, _) = lock(&slot).take().expect("not filed yet");
+                        // A canceller whose flag came between the place and
+                        // the look has taken it out, and counts it active as
+                        // it wakes it to fail: this worker only counts it
+                        // out. The canceller is running, so that never takes
+                        // the count to zero.
+                        let Some((mut fiber, _)) = lock(&slot).take() else {
+                            sh.release();
+                            return None;
+                        };
                         fiber.wake = Wake::Fail(meadow_rt::thread::CANCELLED.into());
                         return Some(fiber);
                     }
@@ -1174,8 +1212,14 @@ impl<'s, 'p: 's> Worker<'s, 'p> {
                         f.ctl.park(Parked::Sleep(Arc::downgrade(&slot)))
                     };
                     if cancelled {
-                        let (mut fiber, _) = lock(&slot).take().expect("not filed yet");
-                        sh.live.unpend();
+                        // Taken out already, as a call is above -- and the
+                        // canceller, finding it asleep, has counted the sleep
+                        // over too.
+                        let Some((mut fiber, _)) = lock(&slot).take() else {
+                            sh.release();
+                            return None;
+                        };
+                        sh.unpend();
                         fiber.wake = Wake::Fail(meadow_rt::thread::CANCELLED.into());
                         return Some(fiber);
                     }
@@ -1330,9 +1374,12 @@ impl<'s, 'p: 's> Worker<'s, 'p> {
                         f.ctl.park(Parked::Stm(Arc::downgrade(&slot)))
                     };
                     if cancelled {
+                        // Taken back before the lock goes: a canceller takes
+                        // a thread out of `retry` under it too, so none can
+                        // have, and none can after.
+                        let (mut fiber, _) = lock(&slot).take().expect("not filed yet");
                         drop(waiters);
                         sh.world.wait_ends();
-                        let (mut fiber, _) = lock(&slot).take().expect("not filed yet");
                         fiber.wake = Wake::Fail(meadow_rt::thread::CANCELLED.into());
                         return Some(fiber);
                     }
@@ -1547,7 +1594,10 @@ fn io_thread(sh: &Shared) {
             sh.live.activate();
             lock(&sh.global).push_back(fiber);
         }
-        sh.live.unpend();
+        // With no thread to hand back, this call may be the last thing
+        // anyone was waiting on: its thread was cancelled out of it, and every
+        // other thread may be waiting by now.
+        sh.unpend();
         sh.nudge();
     }
 }
@@ -1572,10 +1622,13 @@ fn timer_thread(sh: &Shared) {
                 if let Some((mut f, dst)) = lock(&due.slot).take() {
                     f.wake = Wake::Set(dst, crate::value::Value::Unit);
                     // Active again before it stops counting as pending -- see
-                    // [`Live`].
+                    // [`Live`] -- so this is never the last: no deadlock to
+                    // look for, which `Shared::finish` could not do here, as
+                    // it takes the timer's lock.
                     sh.live.activate();
                     lock(&sh.global).push_back(f);
-                    sh.live.unpend();
+                    let last = sh.live.unpend();
+                    debug_assert!(!last, "a woken sleeper not counted");
                     sh.nudge();
                 }
                 continue;
@@ -1633,4 +1686,66 @@ fn run_slice(sh: &Shared, fiber: &mut Fiber) -> Stop {
         return Stop::OutOfFuel;
     }
     Stop::Preempted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Live;
+
+    #[test]
+    fn the_last_thread_out_sees_a_call_under_way() {
+        // `main` makes a call and waits on it: not a deadlock.
+        let live = Live::main();
+        live.pend();
+        assert!(!live.release(), "a call is under way");
+        // The call ends, its thread counted active first.
+        live.activate();
+        assert!(!live.unpend(), "its thread runs");
+        // And then waits on something nobody will send.
+        assert!(live.release(), "nothing is left");
+    }
+
+    #[test]
+    fn a_call_whose_thread_went_is_the_last_thing_out() {
+        // A thread waits on a call, a cancel takes it out to fail, and it
+        // ends; `main` waits on a channel. Only the call is left.
+        let live = Live::main();
+        live.activate();
+        live.pend();
+        assert!(!live.release(), "the thread waits on its call");
+        live.activate();
+        assert!(!live.release(), "the cancelled thread ends");
+        assert!(!live.release(), "main waits while the call is made");
+        assert!(live.unpend(), "the call ends, and nothing is left");
+    }
+
+    #[test]
+    fn many_calls_are_counted_apart_from_threads() {
+        let live = Live::main();
+        for _ in 0..3 {
+            live.pend();
+        }
+        assert!(!live.release());
+        assert!(!live.unpend());
+        assert!(!live.unpend());
+        assert!(live.unpend(), "the third call was the last");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a call counted over twice")]
+    fn a_call_is_not_counted_over_twice() {
+        let live = Live::main();
+        let _ = live.unpend();
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a thread counted out twice")]
+    fn a_thread_is_not_counted_out_twice() {
+        let live = Live::main();
+        live.pend();
+        let _ = live.release();
+        let _ = live.release();
+    }
 }
