@@ -1,0 +1,1688 @@
+-- A source's declarations, names and expressions, typed, as JSON: for an
+-- editor that draws a file as its declarations wired together where one
+-- uses another -- `meadowboot types`, and the language server's
+-- `meadowboot/types`.
+--
+-- The format is `meadow-types/1`, one line of JSON:
+--
+--   {
+--     "format": "meadow-types/1",
+--     "file": "src/Main.mw",
+--     "bytes": 1234,
+--     "decls": [{"id": "value:area", "span": [40, 90], "type": "Shape -> Float",
+--                "params": [{"name": "s", "span": [49, 50], "type": "Shape"}],
+--                "result": "Float"}],
+--     "refs": [{"span": [120, 124], "id": "value:area", "module": null,
+--               "type": "Shape -> Float"}],
+--     "calls": [{"span": [120, 126], "callee": [120, 124],
+--                "args": [{"position": 0, "span": [125, 126], "type": "Shape"}]}],
+--     "exprs": [{"span": [120, 126], "type": "Float"}],
+--     "errors": [{"span": [88, 88], "message": "expected `=`"}]
+--   }
+--
+-- * Spans are UTF-8 byte offsets, half open, into the same text as
+--   `meadow-syntax/1`'s (`Outline`), and ids are its ids: what is said here
+--   of a declaration joins the syntax tree's node by its `id`, and what is
+--   said of an expression joins the tree by its `span`.
+-- * `decls`: each node of the syntax tree that has an id -- each top-level
+--   declaration, and each member under one -- in the order of the tree, a
+--   signature and its definition each. `span` is that node's. `type` is
+--   what it declares, as text: a value's type, as inferred or as its
+--   annotation gives it; an effect operation's, a trait method's and an
+--   `impl` method's; a constructor's, as a function of its fields --
+--   `type:Shape/Circle` is `Float -> Shape`; a record field's own type; and,
+--   for a `data`, `record`, `type` or `effect` declaration, the type it
+--   declares over its parameters, `Tree a`. A type is written as a
+--   signature writes it, without its `where` bounds. What declares no type
+--   -- a `use`, an `impl`, a `trait`, a macro -- has `null`.
+-- * A `fun` written with parameters also has `params`, each as written: its
+--   `name`, or `null` for a pattern, its span, and its type; and `result`,
+--   what it answers after them, with the effect of its last arrow.
+-- * `refs`: each name written that means a declaration -- a value, a type, a
+--   constructor, an effect, a record's field -- in the order of where they
+--   start. `id` is that declaration's, and `module` is `null` for one this
+--   file declares, or else the module that does, as a `use` names it
+--   (`Std.List`), whose own ids `id` is one of: what `meadow-syntax/1`
+--   writes for that module's file. A name in a pattern or a binding of the
+--   file's own, which no top-level declaration makes, is none of them.
+--   `type` is the type the name has where it is written, instantiated, or
+--   `null` where it is no value's -- a type's name -- or is not known.
+-- * `calls`: each application, `f a b` one call however many arguments it
+--   is given: `span` is the whole, `callee` what is applied, and each of
+--   `args` its `position` along the chain from 0, its span and its type. A
+--   chain given fewer arguments than it takes has fewer. An operator is a
+--   call of it, the operator the callee: `a + b`, `-a`, `a :: b`, `a and b`.
+--   `x |> f` is the call `f x`, `x` at 0. A constructor given its fields is
+--   a call. A call's own span is always one of `exprs`, whose type is what
+--   the call answers.
+-- * `exprs`: each expression's type after inference, in the order of where
+--   they start, the outer of two that start together first. Two expressions
+--   over the same bytes are one, the outer: `(e)` is `e`. What the compiler
+--   writes for a source -- a string's interpolation, a vector's literal --
+--   is the expression written.
+-- * A type variable inference left free is named `a`, `b`, ... -- and one
+--   over effects `e`, over rows `r`, over numbers `n` -- afresh in each
+--   top-level declaration, the same variable the same name throughout it.
+--   An effect is written as a signature writes it, `Int ! { Fs | e }`, and
+--   an arrow's effect that nothing else names is left off.
+-- * `errors`: what `meadow-syntax/1` says is wrong, and what resolving and
+--   inferring the file's package found wrong in it, in the order of where
+--   they are. Inference says where a problem is at one byte, so its span is
+--   empty.
+-- * What is wrong takes no more away than it must. A declaration with a
+--   type error in it has its annotation's type, if it is written with one,
+--   and otherwise `null`; nothing in it is in `calls` or `exprs`, and its
+--   `refs` have no `type`. A declaration that does not parse is studied as
+--   if it were not there -- its bytes blanked, so that nothing else moves --
+--   and has no type. The rest of the file is answered as it would be.
+
+use MeadowBoot.Syntax
+use MeadowBoot.Syntax.Surface.*
+use MeadowBoot.Lex (lex, Problem)
+use MeadowBoot.Parse (treeAndProblems)
+use MeadowBoot.Outline (
+  Tree, Ids, declIds, itemOf, kidOf, kidsOf, tokenOf, realTokens, nodeWhere, spelled, roleOf,
+  recordFields, syntaxErrors, byStart, errorText, spanText
+)
+use MeadowBoot.Compiler (Study)
+use MeadowBoot.Scopes (Declared, Item)
+use MeadowBoot.Rename (Binder)
+use MeadowBoot.Solve (Generalized, Entry)
+use MeadowBoot.Infer
+use MeadowBoot.Types (
+  Type, Scheme, VarKind, Namer, namerOf, renderIn, renderResultIn, referencesError, func
+)
+use MeadowBoot.Types.Type.*
+use Lingua.Lang (Meta, metaStart, metaEnd)
+use Lingua.Green as G
+use Std.Json as J
+use Std.Collections.Vector as V
+use Std.Collections.HashMap as H
+use Std.Collections.HashMap (HashMap)
+use Std.String as S
+use Std.Maybe as M
+use Std.Maybe.Maybe.*
+use Std.Sort (sortOn, stableSortBy)
+
+-- The format's name and version. A change to the shape of the output, or to
+-- what a field means, is a new version.
+@pub def typesFormat : String = "meadow-types/1"
+
+-- --- what is studied ---------------------------------------------------------
+
+-- `text` as its package is studied for its types: each top-level part of it
+-- the lexer or the parser finds something wrong in blanked -- every byte a
+-- space but a line's end -- so that the rest parses, and is where it was.
+-- What is still wrong after a few rounds of that is all blanked.
+@pub fun studiedText (text : String) : String = blankedFrom text 0
+
+fun blankedFrom (text : String) (round : Int) : String =
+  match treeAndProblems text with
+  | (g, parsedWrong) ->
+      let wrong = syntaxErrors text parsedWrong in
+      if V.isEmpty wrong then text
+      else if round >= 3 then blanked text [(0, stringByteLength text)]
+      else
+        let parts = V.filter (\c -> G.kindAt g c != Unknown) (G.childSlots g 0) in
+        let spans = V.map (\c -> (G.startAt g c, G.endAt g c)) parts in
+        let hit =
+          V.concatMap
+            (\e ->
+              (match e with
+               | (from, to, _) -> V.pushBack (brokenBy spans from) (from, to)))
+            wrong
+        in blankedFrom (blanked text hit) (round + 1)
+
+-- The parts a problem at `at` is in: the one around it, and -- where it is
+-- at the start of one, or between two -- the one before it, which was being
+-- read when it was found.
+fun brokenBy (spans : [(Int, Int)]) (at : Int) : [(Int, Int)] =
+  let around = V.filter (\s -> fst s < at and at < snd s) spans in
+  if not (V.isEmpty around) then around
+  else
+    let before = V.filter (\s -> fst s < at) spans in
+    let starting = V.filter (\s -> fst s == at) spans in
+    match V.last before with
+    | Just b -> V.pushFront starting b
+    | None -> starting
+
+-- `text` with the bytes of `spans` blanked.
+fun blanked (text : String) (spans : [(Int, Int)]) : String =
+  let n = stringByteLength text in
+  let merged =
+    V.foldl
+      (\acc s ->
+        match V.last acc with
+        | Just (a, b) if fst s <= b -> V.pushBack (V.take acc (V.len acc - 1)) (a, max b (snd s))
+        | _ -> V.pushBack acc s)
+      []
+      (sortOn fst (V.map (\s -> (max 0 (fst s), min n (snd s))) spans))
+  in match V.foldl
+       (\acc s ->
+         match acc with
+         | (out, at) ->
+             (
+               V.append
+                 (V.pushBack out (stringSlice text at (fst s)))
+                 [spaced text (fst s) (snd s)],
+               snd s
+             ))
+       ([], 0)
+       merged with
+     | (out, at) -> S.concatAll (V.pushBack out (stringSlice text at n))
+
+fun spaced (text : String) (from : Int) (to : Int) : String =
+  S.concatAll
+    (V.map
+       (\i ->
+         let b = toInt (stringByteAt text i) in
+         if b == 10 then "\n" else if b == 13 then "\r" else " ")
+       (V.range from (max from to)))
+
+-- --- the answer ----------------------------------------------------------------
+
+-- `text`, the file named `file`, as `meadow-types/1`. `studied` is its
+-- package's study, if it could be made -- of `studiedText text` -- with the
+-- name the study gives the file; `wrong` what the study found wrong in it,
+-- each where and what; and `read` gives the text of another file the study
+-- names, for the ids of what it declares.
+@pub fun typesJson (file : String) (text : String) studied (wrong : [(Int, Int, String)]) read =
+  match treeAndProblems text with
+  | (g, parsedWrong) ->
+      let errors = stableSortBy byStart (V.append (syntaxErrors text parsedWrong) wrong) in
+      let ids = declIds g in
+      let tops = V.filter (\c -> not (G.isTokenAt g c)) (G.childSlots g 0) in
+      let regions = V.map (\c -> (G.startAt g c, G.endAt g c)) tops in
+      let failed =
+        V.foldl
+          (\h e ->
+            match e with
+            | (from, _, _) ->
+                (let r = regionOf regions from in if r >= 0 then H.insert r True h else h))
+          H.empty
+          errors
+      in
+      let derived = V.concatMap (\c -> derivesOf g c) tops in
+      let idSet =
+        V.foldl (\h x -> match x with | (_, (id, _)) -> H.insert id True h) H.empty (H.toVec ids)
+      in
+      let signed =
+        V.foldl
+          (\h x ->
+            match x with
+            | (_, (id, role)) -> if role == "signature" then H.insert id True h else h)
+          H.empty
+          (H.toVec ids)
+      in
+      let fs =
+        FileSyntax { text, g, ids, idSet, signed, names = namesOf g ids, regions, failed, derived }
+      in
+      let answer =
+        match studied with
+        | Just (s, dump) -> answered fs s dump read
+        | None -> unstudied fs
+      in written file fs errors answer
+
+-- The file's syntax, as the answer reads it: its tree and ids, every id,
+-- and those a signature has; where each id's name is written; the span of
+-- each top-level part, the region what is in it is named in; the regions
+-- something is wrong in; and where its `@derive`s are, whose code is no
+-- expression written.
+record FileSyntax = {
+  text : String,
+  g : Tree,
+  ids : Ids,
+  idSet : HashMap String Bool,
+  signed : HashMap String Bool,
+  names : HashMap Int Int,
+  regions : [(Int, Int)],
+  failed : HashMap Int Bool,
+  derived : [(Int, Int)]
+}
+
+-- What is answered, every type still to be written: each a job, by its
+-- index, that `rendered` writes, naming each variable of a kind other than
+-- a plain type's by `classes`.
+record Answer = {
+  decls : [Said],
+  refs : [(Int, Int, String, Maybe String, Int)],
+  calls : [Called],
+  exprs : [(Int, Int, Int)],
+  jobs : [Job],
+  classes : HashMap Int VarKind
+}
+
+-- A declaration, as `decls` has it: its node, its id, and its type -- a
+-- job, or a text written already -- and, for a function, each parameter's
+-- name, span and type, and its result.
+record Said = {
+  slot : Int,
+  id : String,
+  ty : Int,
+  literal : Maybe String,
+  params : Maybe [(Maybe String, Int, Int, Int)],
+  result : Int
+}
+
+-- A call: its span, its callee's, and each argument's span and type's job.
+record Called = {
+  from : Int,
+  to : Int,
+  calleeFrom : Int,
+  calleeTo : Int,
+  args : [(Int, Int, Int)]
+}
+
+-- A type to be written: in which region, in what turn -- a declaration's
+-- before the expressions in it, and those before the names and calls --
+-- from where, and what. A job of `-1` is none: `null`.
+record Job = {
+  region : Int,
+  turn : Int,
+  at : Int,
+  shown : Shown,
+  kinds : [(Int, VarKind)]
+}
+
+-- A type alone, or a function's result: what it answers and the effect of
+-- its last arrow.
+data Shown = Whole Type | Returns Type Type
+
+use Shown.*
+
+-- The one element of `xs`, if it has one and no more.
+fun only (xs : [a]) : Maybe a = if V.len xs == 1 then V.get xs 0 else None
+
+-- What there is to say of a file whose package could not be studied: its
+-- declarations, and what types its syntax declares.
+fun unstudied (fs : FileSyntax) : Answer =
+  let none =
+    Answer { decls = [], refs = [], calls = [], exprs = [], jobs = [], classes = H.empty }
+  in {
+       none
+         | decls =
+           V.concatMap
+             (\slot ->
+               match H.lookup slot fs.ids with
+               | Just (id, role) ->
+                   [Said {
+                      slot,
+                      id,
+                      ty = 0 - 1,
+                      literal = declaredType fs.g slot,
+                      params = untypedParams fs.g slot role,
+                      result = 0 - 1
+                    }]
+               | None -> [])
+             (sortOn (\x -> x) (H.keys fs.ids))
+     }
+
+-- The parameters of a function `slot` defines, none typed.
+fun untypedParams (g : Tree) (slot : Int) (role : String) : Maybe [(Maybe String, Int, Int, Int)] =
+  let item = itemOrMember g slot in
+  let ps = paramsOf g item in
+  let isFun = M.unwrapOr False (M.map (\i -> G.kindAt g i == NodeFunItem) item) in
+  if isFun and role == "definition" and not (V.isEmpty ps) then
+    Just (V.map (\p -> match p with | (name, from, to) -> (name, from, to, 0 - 1)) ps)
+  else None
+
+-- The region a byte is in: which top-level part, `-1` for none.
+fun regionOf (regions : [(Int, Int)]) (at : Int) : Int = regionIn regions at 0 (V.len regions)
+
+fun regionIn (regions : [(Int, Int)]) (at : Int) (lo : Int) (hi : Int) : Int =
+  if lo >= hi then 0 - 1
+  else
+    let mid = (lo + hi) / 2 in
+    match V.get regions mid with
+    | Just (a, b) ->
+        if at < a then regionIn regions at lo mid
+        else if at >= b then regionIn regions at (mid + 1) hi
+        else mid
+    | None -> 0 - 1
+
+-- Where the `@derive`s of top-level part `c` are.
+fun derivesOf (g : Tree) (c : Int) : [(Int, Int)] =
+  V.concatMap
+    (\at ->
+      match kidOf g NodeAttrName at with
+      | Just n ->
+          if spelled g (realTokens g n) == "derive" then [(G.startAt g at, G.endAt g at)] else []
+      | None -> [])
+    (kidsOf g NodeAttr c)
+
+fun inDerive (fs : FileSyntax) (at : Int) : Bool =
+  V.any (\d -> fst d <= at and at < snd d) fs.derived
+
+-- --- where each declaration's name is ------------------------------------------
+
+-- Each byte a name of something with an id starts at, with that thing's
+-- slot.
+fun namesOf (g : Tree) (ids : Ids) : HashMap Int Int =
+  V.foldl
+    (\h slot -> V.foldl (\h2 at -> H.insert at slot h2) h (nameStarts g slot))
+    H.empty
+    (H.keys ids)
+
+-- Where the name of what node `slot` declares is written: where each token
+-- of it starts.
+fun nameStarts (g : Tree) (slot : Int) : [Int] =
+  let k = G.kindAt g slot in
+  if k == NodeDecl then M.unwrapOr [] (M.map (itemNames g) (itemOf g slot))
+  else if k == NodeVariant or k == NodeFieldTy then firstToken g slot
+  else if k == NodeMember then M.unwrapOr [] (M.map (itemNames g) (nodeWhere g (\x -> True) slot))
+  else []
+
+fun itemNames (g : Tree) (it : Int) : [Int] =
+  let k = G.kindAt g it in
+  if k == NodeFunItem then
+    M.unwrapOr [] (M.map (\v -> V.map (\t -> G.startAt g t) (realTokens g v)) (kidOf g NodeVid it))
+  else if k == NodeDefItem then
+    M.unwrapOr
+      []
+      (M.map
+         (\p ->
+           V.map
+             (\t -> G.startAt g t)
+             (V.filter (\t -> G.kindAt g t == TokenLowerIdent) (realTokens g p)))
+         (kidOf g NodePat it))
+  else if k == NodeMacroDecl then firstToken g it
+  else if k == NodeImplDecl or k == NodeUseDecl or k == NodeModDecl or k == NodeFixity then []
+  else if k == NodeMacCall then []
+  else firstToken g it
+
+-- Where the first name token among a node's own children starts.
+fun firstToken (g : Tree) (i : Int) : [Int] =
+  match V.find
+    (\c -> G.isTokenAt g c and (G.kindAt g c == TokenUpperIdent or G.kindAt g c == TokenLowerIdent))
+    (G.childSlots g i) with
+  | Just t -> [G.startAt g t]
+  | None -> []
+
+-- What a type declaration declares, as it is written: its name over its
+-- parameters, `Tree a`. Nothing for what declares no type.
+fun declaredType (g : Tree) (slot : Int) : Maybe String =
+  match itemOf g slot with
+  | Just it ->
+      let k = G.kindAt g it in
+      if k == NodeDataDecl or k == NodeRecordDecl or k == NodeTypeDecl or k == NodeEffectDecl then
+        (let parts =
+           V.filter
+             (\c ->
+               G.isTokenAt g c
+                 and (G.kindAt g c == TokenUpperIdent or G.kindAt g c == TokenLowerIdent))
+             (V.takeWhile
+                (\c -> G.kindAt g c != TokenEq and G.kindAt g c != NodeEffectBody)
+                (G.childSlots g it))
+         in if V.isEmpty parts then None else Just (S.join " " (V.map (\t -> G.textAt g t) parts)))
+      else None
+  | None -> None
+
+-- --- studied ------------------------------------------------------------------
+
+-- What the study says of the file: every type, and every name, as `Answer`
+-- holds them.
+fun answered (fs : FileSyntax) (s : Study) (dump : String) read =
+  let binders = s.renamed.binders in
+  let walked =
+    match herePrograms s dump with
+    | Just (a, root) ->
+        V.foldl
+          (\w d -> walkDecl (Reading { a, text = fs.text, binders }) d w)
+          noWalk
+          (typedModuleDecls a root)
+    | None -> noWalk
+  in
+  -- Each binder this file declares, by where its name starts.
+  let declaredHere =
+    V.foldl
+      (\h id ->
+        match siteOf (V.getOr (emptyBinder ()) binders id) with
+        | Just (f, from) ->
+            if f == dump then H.insert from (V.pushBack (H.getOr [] from h) id) h else h
+        | None -> h)
+      H.empty
+      (V.range 0 (V.len binders))
+  in
+  let items =
+    V.concatMap
+      (\(d : Declared) -> d.items)
+      (V.filter (\(d : Declared) -> d.file == dump) s.renamed.modules)
+  in
+  let others = othersRead s dump walked read in
+  match V.foldl
+    (\acc slot -> saidOf fs s walked declaredHere items slot acc)
+    ([], [])
+    (sortOn (\x -> x) (H.keys fs.ids)) with
+  | (said, jobs1) ->
+      (match exprsOf fs walked jobs1 with
+       | (es, jobs2) ->
+           (match callsOf fs walked es jobs2 with
+            | (cs, jobs3) ->
+                (match refsOf fs s dump walked others jobs3 with
+                 | (rs, jobs4) ->
+                     Answer {
+                       decls = said,
+                       refs = rs,
+                       calls = cs,
+                       exprs = es,
+                       jobs = jobs4,
+                       classes = classesOf s
+                     })))
+
+-- The kind of each variable of the unit's types that is not a plain type's:
+-- each generalized binding's quantifiers', and the numbers'.
+fun classesOf (s : Study) : HashMap Int VarKind =
+  let numbers =
+    V.foldl
+      (\h n ->
+        match n with
+        | (id, frac) -> H.insert id (if frac then VarKind.Frac else VarKind.Num) h)
+      H.empty
+      s.inferred.numbers
+  in V.foldl
+       (\h (g : Generalized) ->
+         V.foldl
+           (\h2 i ->
+             match (V.get g.scheme.quant i, V.get g.vars i) with
+             | (Just k, Just var) -> (match k with | VarKind.Plain -> h2 | _ -> H.insert var k h2)
+             | _ -> h2)
+           h
+           (V.range 0 (V.len g.scheme.quant)))
+       numbers
+       (H.values s.inferred.generics)
+
+fun herePrograms (s : Study) (dump : String) =
+  match V.find
+    (\k -> M.map fst (V.get s.renamed.programs k) == Just dump)
+    (V.range 0 (V.len s.renamed.programs)) with
+  | Just k ->
+      (match V.get s.inferred.typed k with
+       | Just (TypedProgram a root) -> Just (a, root)
+       | None -> None)
+  | None -> None
+
+fun emptyBinder () : Binder = Binder { name = "", kind = "", site = "-", uses = [], until = 0 - 1 }
+
+-- Where binder `b` is declared: the file a dump names, and the byte its name
+-- starts at.
+fun siteOf (b : Binder) : Maybe (String, Int) =
+  match S.indexOf "@" b.site with
+  | None -> None
+  | Just at -> M.map (\from -> (S.take b.site at, from)) (S.toInt (S.drop b.site (at + 1)))
+
+-- A job added: its index, and the jobs with it.
+fun job (jobs : [Job]) (j : Job) : (Int, [Job]) = (V.len jobs, V.pushBack jobs j)
+
+-- --- declarations ---------------------------------------------------------------
+
+-- The declaration with an id at `slot`, after `acc`.
+fun saidOf
+    (fs : FileSyntax)
+    (s : Study)
+    (w : Walk)
+    (declaredHere : HashMap Int [Int])
+    (items : [Item])
+    (slot : Int)
+    (acc : ([Said], [Job]))
+    : ([Said], [Job]) =
+  match (acc, H.lookup slot fs.ids) with
+  | ((out, jobs), Just (id, role)) ->
+      let g = fs.g in
+      let region = regionOf fs.regions (G.startAt g slot) in
+      let failed = H.member region fs.failed in
+      let declared = V.concatMap (\at -> H.getOr [] at declaredHere) (nameStarts g slot) in
+      let binderOf =
+        \kind ->
+          V.find
+            (\b -> M.map (\(x : Binder) -> x.kind) (V.get s.renamed.binders b) == Just kind)
+            declared
+      in
+      let item = itemOrMember g slot in
+      let k = M.unwrapOr NodeDecl (M.map (\i -> G.kindAt g i) item) in
+      let own = G.kindAt g slot in
+      let typed =
+        if own == NodeVariant then M.andThen (\b -> ctorType s items b) (binderOf "c")
+        else if own == NodeFieldTy
+          and G.kindAt g (G.parentAt g (G.parentAt g slot)) == NodeRecordDecl then
+          fieldType fs s items slot
+        else if own == NodeFieldTy or k == NodeFunItem then
+          M.andThen (\b -> valueType s b) (binderOf "v")
+        else if k == NodeDefItem then
+          (match only
+             (V.filter
+                (\b -> M.map (\(x : Binder) -> x.kind) (V.get s.renamed.binders b) == Just "v")
+                declared) with
+           | Just b -> valueType s b
+           | None ->
+               M.andThen
+                 (\p -> M.map (\t -> (t, [])) (H.lookup (G.startAt g p) w.defs))
+                 (M.andThen (\i -> kidOf g NodePat i) item))
+        else None
+      in
+      -- A value whose declaration went wrong has its annotation's type, if
+      -- it has one, and no other.
+      let kept =
+        match typed with
+        | Just (t, kinds) ->
+            if referencesError t then None
+            else if failed and not (annotated fs slot id) then None
+            else Just (t, kinds)
+        | None -> None
+      in
+      let ps = paramsOf g item in
+      let isFun = k == NodeFunItem and role == "definition" and not (V.isEmpty ps) in
+      let start = G.startAt g slot in
+      (match kept with
+       | None ->
+           let literal = if M.isNone typed then declaredType g slot else None in
+           (
+             V.pushBack
+               out
+               (Said {
+                  slot,
+                  id,
+                  ty = 0 - 1,
+                  literal,
+                  params = untypedParams g slot role,
+                  result = 0 - 1
+                }),
+             jobs
+           )
+       | Just (t0, kinds) ->
+           let t = withoutLoneEffects t0 in
+           let withKinds =
+             \js sh -> job js (Job { region, turn = 0, at = start, shown = sh, kinds })
+           in (match withKinds jobs (Whole t) with
+               | (tyJob, jobs2) ->
+                   if not isFun then
+                     (
+                       V.pushBack
+                         out
+                         (Said {
+                            slot,
+                            id,
+                            ty = tyJob,
+                            literal = None,
+                            params = None,
+                            result = 0 - 1
+                          }),
+                       jobs2
+                     )
+                   else
+                     (match peeled t (V.len ps) [] with
+                      | (argTys, rest) ->
+                          (match V.foldl
+                             (\st i ->
+                               match (st, V.get ps i) with
+                               | ((xs, js), Just (name, from, to)) ->
+                                   (match V.get argTys i with
+                                    | Just at ->
+                                        (match withKinds js (Whole at) with
+                                         | (n, js2) -> (V.pushBack xs (name, from, to, n), js2))
+                                    | None -> (V.pushBack xs (name, from, to, 0 - 1), js))
+                               | _ -> st)
+                             ([], jobs2)
+                             (V.range 0 (V.len ps)) with
+                           | (params, js) ->
+                               (match rest with
+                                | Just (ret, eff) ->
+                                    (match withKinds js (Returns ret eff) with
+                                     | (r, js2) ->
+                                         (
+                                           V.pushBack
+                                             out
+                                             (Said {
+                                                slot,
+                                                id,
+                                                ty = tyJob,
+                                                literal = None,
+                                                params = Just params,
+                                                result = r
+                                              }),
+                                           js2
+                                         ))
+                                | None ->
+                                    (
+                                      V.pushBack
+                                        out
+                                        (Said {
+                                           slot,
+                                           id,
+                                           ty = tyJob,
+                                           literal = None,
+                                           params = Just params,
+                                           result = 0 - 1
+                                         }),
+                                      js
+                                    ))))))
+  | _ -> acc
+
+-- The item a node with an id is: a declaration's, a member's, or the
+-- node itself.
+fun itemOrMember (g : Tree) (slot : Int) : Maybe Int =
+  let k = G.kindAt g slot in
+  if k == NodeDecl then itemOf g slot
+  else if k == NodeMember then nodeWhere g (\x -> True) slot
+  else Just slot
+
+-- A function's parameters as written: each one's name, if it is a name --
+-- `x`, or `(x : Int)` -- and its span. A function written in clauses has
+-- its first clause's.
+fun paramsOf (g : Tree) (item : Maybe Int) : [(Maybe String, Int, Int)] =
+  match item with
+  | Just it ->
+      if G.kindAt g it != NodeFunItem then []
+      else
+        let own = kidsOf g NodeParam it in
+        let ps =
+          if V.isEmpty own then
+            M.unwrapOr [] (M.map (\c -> kidsOf g NodeParam c) (kidOf g NodeClause it))
+          else own
+        in V.map (\p -> (paramName g p, G.startAt g p, G.endAt g p)) ps
+  | None -> []
+
+fun paramName (g : Tree) (p : Int) : Maybe String =
+  match kidOf g NodeVid p with
+  | Just v -> Just (spelled g (realTokens g v))
+  | None ->
+      (match kidOf g NodePatParen p with
+       | Just pp ->
+           (match only (kidsOf g NodeElem pp) with
+            | Just e ->
+                (match only (realTokens g e) with
+                 | Just t -> if G.kindAt g t == TokenLowerIdent then Just (G.textAt g t) else None
+                 | None -> None)
+            | None -> None)
+       | None -> None)
+
+-- Whether a declaration says its type: it has a signature, or it is a
+-- binding with an annotation whose every parameter has one too.
+fun annotated (fs : FileSyntax) (slot : Int) (id : String) : Bool =
+  let g = fs.g in
+  H.member id fs.signed
+    or (match itemOrMember g slot with
+     | Just it ->
+         M.isSome (kidOf g NodeAnnot it)
+           and V.all (\p -> paramAnnotated g p) (kidsOf g NodeParam it)
+     | None -> False)
+
+fun paramAnnotated (g : Tree) (p : Int) : Bool =
+  match kidOf g NodePatParen p with
+  | Just pp -> M.isSome (kidOf g NodeParenAnnot pp) or V.isEmpty (kidsOf g NodeElem pp)
+  | None -> False
+
+-- A function type's first `n` parameters, and what it answers after them
+-- with the effect of the last arrow taken.
+fun peeled (t : Type) (n : Int) (acc : [Type]) : ([Type], Maybe (Type, Type)) =
+  if n <= 0 then (acc, None)
+  else
+    match t with
+    | Fun ps r e ->
+        let taken = V.take ps n in
+        let more = V.append acc taken in
+        if V.len ps > n then (more, None)
+        else if V.len ps == n then (more, Just (r, e))
+        else peeled r (n - V.len ps) more
+    | _ -> (acc, None)
+
+-- A value binder's type, over the variables its body's types have, with
+-- the kind of each of its quantifiers that is no plain type's.
+fun valueType (s : Study) (id : Int) : Maybe (Type, [(Int, VarKind)]) =
+  match H.lookup id s.inferred.generics with
+  | Just (g : Generalized) -> Just (overVars g.vars g.scheme.ty, [])
+  | None ->
+      (match M.orElse (H.lookup id s.inferred.general) (H.lookup id s.inferred.schemes) with
+       | Just (sc : Scheme) -> Just (unbound sc.ty, quantKinds sc)
+       | None -> M.map (\t -> (t, [])) (H.lookup id s.inferred.monos))
+
+fun quantKinds (sc : Scheme) : [(Int, VarKind)] =
+  V.concatMap
+    (\i ->
+      match V.getOr VarKind.Plain sc.quant i with
+      | VarKind.Plain -> []
+      | k -> [(1000000000 + i, k)])
+    (V.range 0 (V.len sc.quant))
+
+-- A constructor's type, as a function of its fields.
+fun ctorType (s : Study) (items : [Item]) (b : Int) : Maybe (Type, [(Int, VarKind)]) =
+  let canon =
+    M.map (\(i : Item) -> i.canon) (V.find (\(i : Item) -> i.id == b and i.kind == "c") items)
+  in
+  let name = M.unwrapOr "" (M.map (\(x : Binder) -> x.name) (V.get s.renamed.binders b)) in
+  let found =
+    V.find (\(e : Entry Scheme) -> Just e.key == canon or e.key == name) s.inferred.types.ctors
+  in M.map (\(e : Entry Scheme) -> (unbound e.value.ty, quantKinds e.value)) found
+
+-- A record field's type.
+fun fieldType (fs : FileSyntax) (s : Study) (items : [Item]) (slot : Int)
+    : Maybe (Type, [(Int, VarKind)]) =
+  let g = fs.g in
+  let owner = G.parentAt g (G.parentAt g slot) in
+  let recName = M.map (\t -> G.textAt g t) (tokenOf g TokenUpperIdent owner) in
+  let label = M.map (\t -> G.textAt g t) (tokenOf g TokenLowerIdent slot) in
+  let canon =
+    M.map
+      (\(i : Item) -> i.canon)
+      (V.find (\(i : Item) -> i.kind == "t" and Just i.name == recName) items)
+  in M.andThen
+       (\(e : Entry [Entry Scheme]) ->
+         M.map
+           (\(f : Entry Scheme) -> (ownType (unbound f.value.ty), quantKinds f.value))
+           (V.find (\(f : Entry Scheme) -> Just f.key == label) e.value))
+       (V.find
+          (\(e : Entry [Entry Scheme]) -> Just e.key == canon or Just e.key == recName)
+          s.inferred.types.fields)
+
+-- A field's type, which the study keeps as its reader's: what that answers.
+fun ownType (t : Type) : Type =
+  match t with
+  | Fun ps r _ -> if V.len ps == 1 then r else t
+  | _ -> t
+
+-- A scheme's type with each quantifier a variable again, numbered past any
+-- a type has, so that it is named as a node's type is.
+@pub fun unbound (t : Type) : Type =
+  match t with
+  | Bound i -> Var (1000000000 + i)
+  | Con n args -> Con n (V.map unbound args)
+  | Fun ps r e -> Fun (V.map unbound ps) (unbound r) (unbound e)
+  | Tuple ts -> Tuple (V.map unbound ts)
+  | Record row -> Record (unbound row)
+  | RowExtend l f rest -> RowExtend l (unbound f) (unbound rest)
+  | other -> other
+
+-- A scheme's type with each quantifier the variable behind it, `vars`.
+@pub fun overVars (vars : [Int]) (t : Type) : Type =
+  match t with
+  | Bound i -> Var (V.getOr (1000000000 + i) vars i)
+  | Con n args -> Con n (V.map (overVars vars) args)
+  | Fun ps r e -> Fun (V.map (overVars vars) ps) (overVars vars r) (overVars vars e)
+  | Tuple ts -> Tuple (V.map (overVars vars) ts)
+  | Record row -> Record (overVars vars row)
+  | RowExtend l f rest -> RowExtend l (overVars vars f) (overVars vars rest)
+  | other -> other
+
+-- --- the typed tree -------------------------------------------------------------
+
+-- What the walk of the typed tree reads with: its arena, the text, and the
+-- unit's binders.
+record Reading = {
+  a : TypedArena,
+  text : String,
+  binders : [Binder]
+}
+
+-- What the walk found: each expression's span and type; each call; the
+-- type of each value's and each constructor's mention, by the bytes its
+-- name is written over; each record field written, where, by its record's
+-- canonical name and its own, with its type; and each top-level pattern's
+-- type, by where it starts.
+record Walk = {
+  exprs : [(Int, Int, Type)],
+  calls : [(Int, Int, Int, Int, [(Int, Int, Type)])],
+  values : HashMap (Int, Int) Type,
+  ctors : HashMap (Int, Int) Type,
+  fields : [(Int, Int, String, Type)],
+  defs : HashMap Int Type
+}
+
+def noWalk : Walk =
+  Walk { exprs = [], calls = [], values = H.empty, ctors = H.empty, fields = [], defs = H.empty }
+
+fun noted (w : Walk) (span : (Int, Int)) (t : Type) : Walk =
+  { w | exprs = V.pushBack w.exprs (fst span, snd span, t) }
+
+fun calling (w : Walk) (span : (Int, Int)) (callee : (Int, Int)) (args : [(Int, Int, Type)])
+    : Walk =
+  { w | calls = V.pushBack w.calls (fst span, snd span, fst callee, snd callee, args) }
+
+fun walkDecl (cx : Reading) (d : TypedDecl) (w : Walk) : Walk =
+  match viewTypedDecl cx.a d with
+  | TypedDeclView.Bind r ->
+      (match viewTypedBind cx.a r.bind with
+       | TypedBindView.Pat p ->
+           let at = metaStart (metaTypedPat cx.a p.pat) in
+           walkBind cx r.bind { w | defs = H.insert at (typTypedPat cx.a p.pat) w.defs }
+       | _ -> walkBind cx r.bind w)
+  | TypedDeclView.Attributed r -> walkDecl cx r.decl w
+  | TypedDeclView.Trait r -> V.foldl (\x b -> walkBind cx b x) w r.defaults
+  | TypedDeclView.Impl r -> V.foldl (\x b -> walkBind cx b x) w r.methods
+  | _ -> w
+
+fun walkBind (cx : Reading) (b : TypedBind) (w : Walk) : Walk =
+  match viewTypedBind cx.a b with
+  | TypedBindView.Fun r -> walkExpr cx r.body (V.foldl (\x p -> walkPat cx p x) w r.params)
+  | TypedBindView.Pat r -> walkExpr cx r.value (walkPat cx r.pat w)
+
+-- Where an expression is written: a name's node through its name and not
+-- past it -- a qualified name applied spans its arguments too -- and any
+-- other's its own.
+fun spanOf (cx : Reading) (e : TypedExpr) : (Int, Int) =
+  let m = metaTypedExpr cx.a e in
+  match viewTypedExpr cx.a e with
+  | TypedExprView.Var r -> through m (metaTypedRef cx.a r.ref)
+  | _ -> (metaStart m, metaEnd m)
+
+fun through (m : Meta) (name : Meta) : (Int, Int) =
+  if metaStart name >= metaStart m and metaEnd name <= metaEnd m and metaEnd name > metaStart m then
+    (metaStart m, metaEnd name)
+  else (metaStart m, metaEnd m)
+
+fun sameMeta (x : Meta) (y : Meta) : Bool = metaStart x == metaStart y and metaEnd x == metaEnd y
+
+fun binderName (cx : Reading) (id : Int) : String =
+  M.unwrapOr "" (M.map (\(b : Binder) -> b.name) (V.get cx.binders id))
+
+fun walkExpr (cx : Reading) (e : TypedExpr) (w : Walk) : Walk =
+  let a = cx.a in
+  let ty = typTypedExpr a e in
+  let each = \x es -> V.foldl (\acc c -> walkExpr cx c acc) x es in
+  match viewTypedExpr a e with
+  | TypedExprView.Var r ->
+      let rm = metaTypedRef a r.ref in
+      let here = noted w (spanOf cx e) ty in
+      { here | values = H.insert (metaStart rm, metaEnd rm) ty here.values }
+  | TypedExprView.App r -> applied cx e r.func r.args w
+  | TypedExprView.Cons r -> consed cx e r.ref r.args w
+  | TypedExprView.If r -> branched cx e r.cond r.yes r.no w
+  | TypedExprView.Lam r ->
+      walkExpr cx r.body (V.foldl (\x p -> walkPat cx p x) (noted w (spanOf cx e) ty) r.params)
+  | TypedExprView.Let r ->
+      walkExpr cx r.body (V.foldl (\x b -> walkBind cx b x) (noted w (spanOf cx e) ty) r.binds)
+  | TypedExprView.Match r ->
+      V.foldl
+        (\x arm ->
+          let withPat = walkPat cx (typedArmPat a arm) x in
+          let withGuard =
+            match typedArmGuard a arm with
+            | Just g -> walkExpr cx g withPat
+            | None -> withPat
+          in walkExpr cx (typedArmBody a arm) withGuard)
+        (walkExpr cx r.scrutinee (noted w (spanOf cx e) ty))
+        r.arms
+  | TypedExprView.Tuple r -> each (noted w (spanOf cx e) ty) r.items
+  | TypedExprView.Array r -> each (noted w (spanOf cx e) ty) r.items
+  | TypedExprView.List r -> each (noted w (spanOf cx e) ty) r.items
+  | TypedExprView.Record r ->
+      let here = noted w (spanOf cx e) ty in
+      let fields =
+        V.foldl
+          (\x f ->
+            let value = typedExprFieldValue a f in
+            walkExpr
+              cx
+              value
+              (fieldNoted
+                 x
+                 (metaTypedName a (typedExprFieldName a f))
+                 ty
+                 (typedNameText a (typedExprFieldName a f))
+                 (typTypedExpr a value)))
+          here
+          r.fields
+      in (match r.base with
+          | Just b -> walkExpr cx b fields
+          | None -> fields)
+  | TypedExprView.Update r ->
+      let base = typTypedExpr a r.base in
+      V.foldl
+        (\x f ->
+          let value = typedExprFieldValue a f in
+          walkExpr
+            cx
+            value
+            (fieldNoted
+               x
+               (metaTypedName a (typedExprFieldName a f))
+               base
+               (typedNameText a (typedExprFieldName a f))
+               (typTypedExpr a value)))
+        (walkExpr cx r.base (noted w (spanOf cx e) ty))
+        r.fields
+  | TypedExprView.Proj r ->
+      walkExpr
+        cx
+        r.target
+        (fieldNoted
+           (noted w (spanOf cx e) ty)
+           (metaTypedName a r.label)
+           (typTypedExpr a r.target)
+           (typedNameText a r.label)
+           ty)
+  | TypedExprView.Handle r ->
+      let body = walkExpr cx r.body (noted w (spanOf cx e) ty) in
+      let arms =
+        V.foldl
+          (\x h -> walkExpr cx (typedHArmBody a h) (walkPat cx (typedHArmParam a h) x))
+          body
+          r.arms
+      in (match r.ret with
+          | Just x -> walkExpr cx (typedRetBody a x) (walkPat cx (typedRetPat a x) arms)
+          | None -> arms)
+  | _ -> noted w (spanOf cx e) ty
+
+-- A record field written at `m`, of a record of type `record`, its own type
+-- `t`.
+fun fieldNoted (w : Walk) (m : Meta) (rec0 : Type) (label : String) (t : Type) : Walk =
+  let key =
+    match rec0 with
+    | Con r _ -> "${r}.${label}"
+    | _ -> "*.${label}"
+  in { w | fields = V.pushBack w.fields (metaStart m, metaEnd m, key, t) }
+
+-- An application `e`, of `func` to `args`. What the compiler wrote for the
+-- source -- a string's interpolation, `[a, b]`, `-a` -- is a function it
+-- names spanning the whole: no call, but for `-a`, a call of the minus;
+-- and the part of an interpolation that shows a value is that value. And
+-- `x |> f` where `x` does something is `(\$pipe -> f $pipe) x`: the call is
+-- the `f $pipe` in it, which spans the pipeline, `$pipe` spanning `x`.
+fun applied (cx : Reading) (e : TypedExpr) (func : TypedExpr) (args : [TypedExpr]) (w : Walk)
+    : Walk =
+  let a = cx.a in
+  let m = metaTypedExpr a e in
+  let ty = typTypedExpr a e in
+  let span = (metaStart m, metaEnd m) in
+  let walkArgs = \x -> V.foldl (\acc c -> walkExpr cx c acc) x args in
+  match viewTypedExpr a func with
+  | TypedExprView.Var r if sameMeta (metaTypedRef a r.ref) m ->
+      let name = binderName cx (typedRefId a r.ref) in
+      if name == "neg" and stringSlice cx.text (metaStart m) (metaStart m + 1) == "-" then
+        walkArgs
+          (calling (noted w span ty) span (metaStart m, metaStart m + 1) (V.map (argOf cx) args))
+      else if name == "display" or name == "show" or name == "debug" then walkArgs w
+      else walkArgs (noted w span ty)
+  | TypedExprView.Lam r if isPipe cx r.params -> walkArgs (walkExpr cx r.body (noted w span ty))
+  | _ ->
+      (match chainOf cx e with
+       | (head, chain) ->
+           let called =
+             calling (noted w span ty) span (calleeOf cx head) (V.map (argOf cx) chain)
+           in V.foldl (\acc c -> walkExpr cx c acc) (linksOf cx func called) chain)
+
+fun argOf (cx : Reading) (x : TypedExpr) : (Int, Int, Type) =
+  match spanOf cx x with
+  | (f, t) -> (f, t, typTypedExpr cx.a x)
+
+fun isPipe (cx : Reading) (params : [TypedPat]) : Bool =
+  match only params with
+  | Just p ->
+      (match viewTypedPat cx.a p with
+       | TypedPatView.Var v -> binderName cx v.id == "$pipe"
+       | _ -> False)
+  | None -> False
+
+-- Whether `e` is an application written as one: not one the compiler wrote
+-- (`applied`).
+fun isWritten (cx : Reading) (e : TypedExpr) : Bool =
+  match viewTypedExpr cx.a e with
+  | TypedExprView.App r ->
+      (match viewTypedExpr cx.a r.func with
+       | TypedExprView.Var v -> not (sameMeta (metaTypedRef cx.a v.ref) (metaTypedExpr cx.a e))
+       | TypedExprView.Lam l -> not (isPipe cx l.params)
+       | _ -> True)
+  | _ -> False
+
+-- What an application chain applies, and every argument along it: `f a b`
+-- as `f` and `[a, b]`, however it was grouped.
+fun chainOf (cx : Reading) (e : TypedExpr) : (TypedExpr, [TypedExpr]) =
+  match viewTypedExpr cx.a e with
+  | TypedExprView.App r ->
+      if isWritten cx r.func then
+        (match chainOf cx r.func with
+         | (h, xs) -> (h, V.append xs r.args))
+      else (r.func, r.args)
+  | _ -> (e, [])
+
+-- The applications along a chain and what it applies, each noted; their
+-- arguments are the chain's.
+fun linksOf (cx : Reading) (f : TypedExpr) (w : Walk) : Walk =
+  match viewTypedExpr cx.a f with
+  | TypedExprView.App r ->
+      if isWritten cx f then linksOf cx r.func (noted w (spanOf cx f) (typTypedExpr cx.a f))
+      else walkExpr cx f w
+  | _ -> walkExpr cx f w
+
+-- What a call's callee spans: a name through itself, `V.map`; a
+-- constructor's the same; anything else, itself.
+fun calleeOf (cx : Reading) (head : TypedExpr) : (Int, Int) =
+  match viewTypedExpr cx.a head with
+  | TypedExprView.Cons r -> through (metaTypedExpr cx.a head) (metaTypedRef cx.a r.ref)
+  | _ -> spanOf cx head
+
+-- A constructor `e`, given `args`: its type as a function of them is noted
+-- where its name is, and, given any, it is a call -- of the operator, for
+-- `a :: b`.
+fun consed (cx : Reading) (e : TypedExpr) (ref : TypedRef) (args : [TypedExpr]) (w : Walk) : Walk =
+  let a = cx.a in
+  let m = metaTypedExpr a e in
+  let rm = metaTypedRef a ref in
+  let ty = typTypedExpr a e in
+  let span = (metaStart m, metaEnd m) in
+  let ctor = func (V.map (\x -> typTypedExpr a x) args) ty in
+  let here = { (noted w span ty) | ctors = H.insert (metaStart rm, metaEnd rm) ctor w.ctors } in
+  let isInfix = V.any (\x -> fst (spanOf cx x) < metaStart rm) args in
+  let callee = if isInfix then (metaStart rm, metaEnd rm) else through m rm in
+  let called = if V.isEmpty args then here else calling here span callee (V.map (argOf cx) args) in
+  V.foldl (\acc c -> walkExpr cx c acc) called args
+
+-- An `if` -- or `a and b`, which is `if a then b else False`, and `a or b`,
+-- `if a then True else b`: a call of the operator, written between its
+-- operands.
+fun branched
+    (cx : Reading)
+    (e : TypedExpr)
+    (cond : TypedExpr)
+    (yes : TypedExpr)
+    (no : TypedExpr)
+    (w : Walk)
+    : Walk =
+  let a = cx.a in
+  let m = metaTypedExpr a e in
+  let span = (metaStart m, metaEnd m) in
+  let here = noted w span (typTypedExpr a e) in
+  let made =
+    \x word ->
+      match viewTypedExpr a x with
+      | TypedExprView.Cons c ->
+          V.isEmpty c.args
+            and sameMeta (metaTypedExpr a x) m
+            and binderName cx (typedRefId a c.ref) == word
+      | _ -> False
+  in
+  let op =
+    if made no "False" then Just ("and", yes) else if made yes "True" then Just ("or", no) else None
+  in match op with
+     | Just (word, rhs) ->
+         let callee = keywordIn cx.text (snd (spanOf cx cond)) (fst (spanOf cx rhs)) word in
+         let called =
+           match callee with
+           | Just c -> calling here span c [argOf cx cond, argOf cx rhs]
+           | None -> here
+         in walkExpr cx rhs (walkExpr cx cond called)
+     | None -> walkExpr cx no (walkExpr cx yes (walkExpr cx cond here))
+
+-- Where `word` is written between `from` and `to`, past what is no token --
+-- space, comments, brackets.
+fun keywordIn (text : String) (from : Int) (to : Int) (word : String) : Maybe (Int, Int) =
+  if from >= to then None
+  else
+    let b = toInt (stringByteAt text from) in
+    if b == 32 or b == 9 or b == 10 or b == 13 or b == 40 or b == 41 then
+      keywordIn text (from + 1) to word
+    else if b == 45 and from + 1 < to and toInt (stringByteAt text (from + 1)) == 45 then
+      keywordIn text (lineEnd text from to) to word
+    else
+      let n = stringByteLength word in
+      if from + n <= to and stringSlice text from (from + n) == word then Just (from, from + n)
+      else None
+
+fun lineEnd (text : String) (at : Int) (to : Int) : Int =
+  if at >= to or toInt (stringByteAt text at) == 10 then at else lineEnd text (at + 1) to
+
+fun walkPat (cx : Reading) (p : TypedPat) (w : Walk) : Walk =
+  let a = cx.a in
+  let ty = typTypedPat a p in
+  let each = \x ps -> V.foldl (\acc q -> walkPat cx q acc) x ps in
+  match viewTypedPat a p with
+  | TypedPatView.Cons r ->
+      let rm = metaTypedRef a r.ref in
+      let ctor = func (V.map (\q -> typTypedPat a q) r.args) ty in
+      each { w | ctors = H.insert (metaStart rm, metaEnd rm) ctor w.ctors } r.args
+  | TypedPatView.As r -> walkPat cx r.pat w
+  | TypedPatView.Ann r -> walkPat cx r.pat w
+  | TypedPatView.Tuple r -> each w r.items
+  | TypedPatView.Array r -> each w r.items
+  | TypedPatView.Vector r -> each w r.items
+  | TypedPatView.List r -> each w r.items
+  | TypedPatView.Record r ->
+      V.foldl
+        (\x f ->
+          let q = typedPatFieldPat a f in
+          walkPat
+            cx
+            q
+            (fieldNoted
+               x
+               (metaTypedName a (typedPatFieldName a f))
+               ty
+               (typedNameText a (typedPatFieldName a f))
+               (typTypedPat a q)))
+        w
+        r.fields
+  | TypedPatView.View r -> walkPat cx r.pat (walkExpr cx r.fn w)
+  | _ -> w
+
+-- --- expressions and calls -------------------------------------------------------
+
+-- Whether bytes `from` to `to` are a span of the text: in it, not empty,
+-- and each end where a character starts.
+fun isSpan (text : String) (from : Int) (to : Int) : Bool =
+  0 <= from
+    and from < to
+    and to <= stringByteLength text
+    and startsChar text from
+    and startsChar text to
+
+fun startsChar (text : String) (at : Int) : Bool =
+  at >= stringByteLength text or (let b = toInt (stringByteAt text at) in b < 128 or b >= 192)
+
+-- Whether what is at `from` is answered: in the text, in no `@derive`, and
+-- in nothing that went wrong.
+fun answerable (fs : FileSyntax) (from : Int) (to : Int) : Bool =
+  isSpan fs.text from to
+    and not (inDerive fs from)
+    and not (H.member (regionOf fs.regions from) fs.failed)
+
+-- Each expression, once a span -- the first noted, the outer -- in order,
+-- with its type's job.
+fun exprsOf (fs : FileSyntax) (w : Walk) (jobs : [Job]) : ([(Int, Int, Int)], [Job]) =
+  let kept =
+    V.filter
+      (\x ->
+        match x with
+        | (f, t, ty) -> answerable fs f t and not (referencesError ty))
+      w.exprs
+  in
+  let once =
+    snd
+      (V.foldl
+         (\acc x ->
+           match (acc, x) with
+           | ((seen, out), (f, t, _)) ->
+               if H.member (f, t) seen then acc else (H.insert (f, t) True seen, V.pushBack out x))
+         (H.empty, [])
+         kept)
+  in
+  let ordered =
+    V.map
+      snd
+      (sortOn
+         (\p -> match snd p with | (f, t, _) -> (f, 0 - t, fst p))
+         (V.zip (V.range 0 (V.len once)) once))
+  in V.foldl
+       (\acc x ->
+         match (acc, x) with
+         | ((out, js), (f, t, ty)) ->
+             (match job
+                js
+                (Job {
+                   region = regionOf fs.regions f,
+                   turn = 1,
+                   at = f,
+                   shown = Whole (withoutLoneEffects ty),
+                   kinds = []
+                 }) with
+              | (n, js2) -> (V.pushBack out (f, t, n), js2)))
+       ([], jobs)
+       ordered
+
+-- Each call whose span is one of `exprs`, in order, with its arguments'
+-- types' jobs.
+fun callsOf (fs : FileSyntax) (w : Walk) (exprs : [(Int, Int, Int)]) (jobs : [Job])
+    : ([Called], [Job]) =
+  let spans = V.foldl (\h x -> match x with | (f, t, _) -> H.insert (f, t) True h) H.empty exprs in
+  let kept =
+    V.filter
+      (\c ->
+        match c with
+        | (f, t, cf, ct, args) ->
+            H.member (f, t) spans
+              and isSpan fs.text cf ct
+              and V.all (\x -> match x with | (af, at, _) -> isSpan fs.text af at) args)
+      w.calls
+  in
+  let ordered =
+    V.map
+      snd
+      (sortOn
+         (\p -> match snd p with | (f, t, _, _, _) -> (f, 0 - t, fst p))
+         (V.zip (V.range 0 (V.len kept)) kept))
+  in V.foldl
+       (\acc c ->
+         match (acc, c) with
+         | ((out, js), (f, t, cf, ct, args)) ->
+             let region = regionOf fs.regions f in
+             (match V.foldl
+                (\st x ->
+                  match (st, x) with
+                  | ((xs, js1), (af, at, ty)) ->
+                      if referencesError ty then (V.pushBack xs (af, at, 0 - 1), js1)
+                      else
+                        (match job
+                           js1
+                           (Job {
+                              region,
+                              turn = 3,
+                              at = af,
+                              shown = Whole (withoutLoneEffects ty),
+                              kinds = []
+                            }) with
+                         | (n, js2) -> (V.pushBack xs (af, at, n), js2)))
+                ([], js)
+                args with
+              | (xs, js3) ->
+                  (
+                    V.pushBack
+                      out
+                      (Called { from = f, to = t, calleeFrom = cf, calleeTo = ct, args = xs }),
+                    js3
+                  )))
+       ([], jobs)
+       ordered
+
+-- --- names -------------------------------------------------------------------
+
+-- The text of each other file the file's names are declared in, by the
+-- name the study gives it.
+fun othersRead (s : Study) (dump : String) (w : Walk) read =
+  let mine = \(b : Binder) -> V.any (\u -> match u with | (f, _, _) -> f == dump) b.uses in
+  let files =
+    V.foldl
+      (\acc (b : Binder) ->
+        if not (mine b) then acc
+        else
+          match siteOf b with
+          | Just (f, _) -> if f == dump or V.elem f acc then acc else V.pushBack acc f
+          | None -> acc)
+      []
+      s.renamed.binders
+  in
+  let withFields =
+    V.foldl
+      (\acc f -> if f == dump or V.elem f acc then acc else V.pushBack acc f)
+      files
+      (V.concatMap
+         (\x ->
+           match x with
+           | (_, _, key, _) -> M.unwrapOr [] (M.map (\site -> [fst site]) (recordSite s key)))
+         w.fields)
+  in V.foldl (\h f -> match read f with | Just t -> H.insert f t h | None -> h) H.empty withFields
+
+-- Where the record a field's key is of is declared: its binder's site.
+fun recordSite (s : Study) (key : String) : Maybe (String, Int) =
+  if S.startsWith "*." key then None
+  else
+    let parts = S.split "." key in
+    let canon = S.join "." (V.take parts (V.len parts - 1)) in
+    let all =
+      V.append (V.concatMap (\(d : Declared) -> d.items) s.renamed.modules) s.renamed.depItems
+    in M.andThen
+         (\(i : Item) -> M.andThen siteOf (V.get s.renamed.binders i.id))
+         (V.find (\(i : Item) -> i.kind == "t" and i.canon == canon) all)
+
+-- Each id another file's declarations have, by where its name starts, and
+-- the ids it has at all.
+fun idsIn (text : String) : (HashMap Int String, HashMap String Bool) =
+  match treeAndProblems text with
+  | (g, _) ->
+      let ids = declIds g in
+      let names = namesOf g ids in
+      (
+        V.foldl
+          (\h x ->
+            match x with
+            | (at, slot) ->
+                (match H.lookup slot ids with
+                 | Just (id, _) -> H.insert at id h
+                 | None -> h))
+          H.empty
+          (H.toVec names),
+        V.foldl (\h x -> match x with | (_, (id, _)) -> H.insert id True h) H.empty (H.toVec ids)
+      )
+
+-- The module a file of package `pkg` is, by its dotted path: `Std.Maybe`
+-- for `Std/src/Maybe.mw`, and the package's name for its root.
+@pub fun moduleOfFile (pkg : String) (file : String) : String =
+  let rel = S.drop file (stringByteLength pkg + 5) in
+  let bare = if S.endsWith ".mw" rel then stringSlice rel 0 (stringByteLength rel - 3) else rel in
+  let segs = S.split "/" bare in
+  if segs == ["Main"] or segs == ["Lib"] or (pkg == "Std" and segs == ["Prelude"]) then pkg
+  else S.join "." (V.pushFront segs pkg)
+
+-- Each name written that means a declaration, in order: its span, its id
+-- and module, and its type's job.
+fun refsOf
+    (fs : FileSyntax)
+    (s : Study)
+    (dump : String)
+    (w : Walk)
+    (others : HashMap String String)
+    (jobs : [Job])
+    : ([(Int, Int, String, Maybe String, Int)], [Job]) =
+  let theirs = H.fromVec (V.map (\x -> (fst x, idsIn (snd x))) (H.toVec others)) in
+  let mineAt =
+    \at -> M.andThen (\slot -> M.map fst (H.lookup slot fs.ids)) (H.lookup at fs.names)
+  in
+  -- The declaration a binder declared at byte `at` of `file` is.
+  let declOf =
+    \file at ->
+      if file == dump then M.map (\id -> (id, None)) (mineAt at)
+      else
+        M.andThen
+          (\x ->
+            M.map
+              (\id -> (id, Just (moduleOfFile (M.unwrapOr "" (V.get (S.split "/" file) 0)) file)))
+              (H.lookup at (fst x)))
+          (H.lookup file theirs)
+  in
+  let named =
+    V.concatMap
+      (\(b : Binder) ->
+        let uses = V.filter (\u -> match u with | (f, _, _) -> f == dump) b.uses in
+        if V.isEmpty uses then []
+        else
+          match M.andThen (\site -> declOf (fst site) (snd site)) (siteOf b) with
+          | None -> []
+          | Just (id, module) ->
+              V.concatMap
+                (\u ->
+                  match u with
+                  | (_, from, to) ->
+                      let said =
+                        if isSpan fs.text from to then stringSlice fs.text from to else ""
+                      in if said == b.name or said == "(${b.name})" then
+                           (let ty =
+                              if b.kind == "v" then H.lookup (from, to) w.values
+                              else if b.kind == "c" then H.lookup (from, to) w.ctors
+                              else None
+                            in [(from, to, id, module, ty)])
+                         else [])
+                uses)
+      s.renamed.binders
+  in
+  let fielded =
+    V.concatMap
+      (\x ->
+        match x with
+        | (from, to, key, ty) ->
+            (match recordSite s key with
+             | Just (file, at) ->
+                 let label = M.unwrapOr "" (V.last (S.split "." key)) in
+                 (match declOf file at with
+                  | Just (rid, module) ->
+                      let id = "${rid}/${label}" in
+                      let known =
+                        if file == dump then H.member id fs.idSet
+                        else
+                          M.unwrapOr
+                            False
+                            (M.map (\t -> H.member id (snd t)) (H.lookup file theirs))
+                      in if known and isSpan fs.text from to then [(from, to, id, module, Just ty)]
+                         else []
+                  | None -> [])
+             | None -> []))
+      w.fields
+  in
+  let all =
+    V.filter
+      (\x ->
+        match x with
+        | (from, to, _, _, _) -> isSpan fs.text from to and not (inDerive fs from))
+      (V.append named fielded)
+  in
+  let once =
+    snd
+      (V.foldl
+         (\acc x ->
+           match (acc, x) with
+           | ((seen, out), (f, t, _, _, _)) ->
+               if H.member (f, t) seen then acc else (H.insert (f, t) True seen, V.pushBack out x))
+         (H.empty, [])
+         all)
+  in
+  let ordered =
+    V.map
+      snd
+      (sortOn
+         (\p -> match snd p with | (f, t, _, _, _) -> (f, 0 - t, fst p))
+         (V.zip (V.range 0 (V.len once)) once))
+  in V.foldl
+       (\acc x ->
+         match (acc, x) with
+         | ((out, js), (f, t, id, module, ty)) ->
+             let region = regionOf fs.regions f in
+             (match ty with
+              | Just t1 ->
+                  if H.member region fs.failed or referencesError t1 then
+                    (V.pushBack out (f, t, id, module, 0 - 1), js)
+                  else
+                    (match job
+                       js
+                       (Job {
+                          region,
+                          turn = 2,
+                          at = f,
+                          shown = Whole (withoutLoneEffects t1),
+                          kinds = []
+                        }) with
+                     | (n, js2) -> (V.pushBack out (f, t, id, module, n), js2))
+              | None -> (V.pushBack out (f, t, id, module, 0 - 1), js)))
+       ([], jobs)
+       ordered
+
+-- --- writing types ---------------------------------------------------------------
+
+-- Each job's text, by its index: each region's in turn, its variables named
+-- afresh, each turn's in the order of where they are.
+fun rendered (base : Namer) (jobs : [Job]) : [Maybe String] =
+  let order =
+    sortOn
+      (\i ->
+        match V.get jobs i with
+        | Just (j : Job) -> (j.region, j.turn, j.at, i)
+        | None -> (0, 0, 0, i))
+      (V.range 0 (V.len jobs))
+  in match V.foldl
+       (\acc i ->
+         match acc with
+         | (region, nm, out) ->
+             (match V.get jobs i with
+              | Just (j : Job) ->
+                  let fresh = if j.region == region then nm else base in
+                  let withKinds =
+                    V.foldl (\n k -> match k with | (v, kind) -> withClass n v kind) fresh j.kinds
+                  in (match shownIn withKinds j.shown with
+                      | (text, n2) -> (j.region, n2, H.insert i text out))
+              | None -> acc))
+       (0 - 2, base, H.empty)
+       order with
+     | (_, _, out) -> V.map (\i -> M.andThen (\x -> x) (H.lookup i out)) (V.range 0 (V.len jobs))
+
+fun shownIn (nm : Namer) (shown : Shown) : (Maybe String, Namer) =
+  match shown with
+  | Whole t ->
+      if referencesError t then (None, nm)
+      else
+        (match renderIn (kinded nm t) t with
+         | (s, n2) -> (Just s, n2))
+  | Returns r e ->
+      if referencesError r or referencesError e then (None, nm)
+      else
+        (match renderResultIn (kindedRow VarKind.Effect (kinded nm r) e) r e with
+         | (s, n2) -> (Just s, n2))
+
+-- `nm`, knowing the kind of each variable of `t` that is an effect's or a
+-- record's row: a row's tail.
+fun kinded (nm : Namer) (t : Type) : Namer =
+  match t with
+  | Con _ args -> V.foldl kinded nm args
+  | Tuple ts -> V.foldl kinded nm ts
+  | Fun ps r e -> kindedRow VarKind.Effect (V.foldl kinded (kinded nm r) ps) e
+  | Record row -> kindedRow VarKind.Row nm row
+  | _ -> nm
+
+-- `nm`, naming variable `v` as one of `kind`.
+fun withClass (nm : Namer) (v : Int) (kind : VarKind) : Namer =
+  Namer {
+    names = nm.names,
+    next = nm.next,
+    classes = H.insert v kind nm.classes,
+    classNext = nm.classNext,
+    boundKinds = nm.boundKinds
+  }
+
+fun kindedRow (kind : VarKind) (nm : Namer) (row : Type) : Namer =
+  match row with
+  | RowExtend _ f rest -> kindedRow kind (kinded nm f) rest
+  | Var id -> if H.member id nm.classes then nm else withClass nm id kind
+  | _ -> nm
+
+-- `t` with each arrow's effect that is a variable nothing else in it names
+-- left off, as a signature leaves it.
+fun withoutLoneEffects (t : Type) : Type = droppedLone (counts t H.empty) t
+
+fun counts (t : Type) (h : HashMap Int Int) : HashMap Int Int =
+  match t with
+  | Var id -> H.insert id (H.getOr 0 id h + 1) h
+  | Con _ args -> V.foldl (\x a -> counts a x) h args
+  | Tuple ts -> V.foldl (\x a -> counts a x) h ts
+  | Fun ps r e -> counts e (counts r (V.foldl (\x a -> counts a x) h ps))
+  | Record row -> counts row h
+  | RowExtend _ f rest -> counts rest (counts f h)
+  | _ -> h
+
+fun droppedLone (n : HashMap Int Int) (t : Type) : Type =
+  match t with
+  | Con c args -> Con c (V.map (droppedLone n) args)
+  | Tuple ts -> Tuple (V.map (droppedLone n) ts)
+  | Fun ps r e ->
+      let eff =
+        match e with
+        | Var id -> if H.getOr 0 id n <= 1 then RowEmpty else e
+        | _ -> droppedLone n e
+      in Fun (V.map (droppedLone n) ps) (droppedLone n r) eff
+  | Record row -> Record (droppedLone n row)
+  | RowExtend l f rest -> RowExtend l (droppedLone n f) (droppedLone n rest)
+  | other -> other
+
+-- --- the JSON -----------------------------------------------------------------
+
+fun written (file : String) (fs : FileSyntax) (errors : [(Int, Int, String)]) (answer : Answer)
+    : String =
+  let texts = rendered (namerOf answer.classes) answer.jobs in
+  let typeOf =
+    \n ->
+      if n < 0 then "null"
+      else M.unwrapOr "null" (M.map J.quote (M.andThen (\x -> x) (V.get texts n)))
+  in
+  let g = fs.g in
+  let decls =
+    V.map
+      (\(d : Said) ->
+        let ty =
+          match d.literal with
+          | Just t -> J.quote t
+          | None -> typeOf d.ty
+        in
+        let fn =
+          match d.params with
+          | Just ps ->
+              S.concatAll [
+                ",\"params\":[",
+                S.join
+                  ","
+                  (V.map
+                     (\p ->
+                       match p with
+                       | (name, from, to, n) ->
+                           S.concatAll [
+                             "{\"name\":",
+                             M.unwrapOr "null" (M.map J.quote name),
+                             ",\"span\":",
+                             spanText from to,
+                             ",\"type\":",
+                             typeOf n,
+                             "}"
+                           ])
+                     ps),
+                "],\"result\":",
+                typeOf d.result
+              ]
+          | None -> ""
+        in S.concatAll [
+             "{\"id\":",
+             J.quote d.id,
+             ",\"span\":",
+             spanText (G.startAt g d.slot) (G.endAt g d.slot),
+             ",\"type\":",
+             ty,
+             fn,
+             "}"
+           ])
+      answer.decls
+  in
+  let refs =
+    V.map
+      (\r ->
+        match r with
+        | (from, to, id, module, n) ->
+            S.concatAll [
+              "{\"span\":",
+              spanText from to,
+              ",\"id\":",
+              J.quote id,
+              ",\"module\":",
+              M.unwrapOr "null" (M.map J.quote module),
+              ",\"type\":",
+              typeOf n,
+              "}"
+            ])
+      answer.refs
+  in
+  let calls =
+    V.map
+      (\(c : Called) ->
+        S.concatAll [
+          "{\"span\":",
+          spanText c.from c.to,
+          ",\"callee\":",
+          spanText c.calleeFrom c.calleeTo,
+          ",\"args\":[",
+          S.join
+            ","
+            (V.map
+               (\i ->
+                 match V.get c.args i with
+                 | Just (from, to, n) ->
+                     S.concatAll [
+                       "{\"position\":",
+                       S.fromInt i,
+                       ",\"span\":",
+                       spanText from to,
+                       ",\"type\":",
+                       typeOf n,
+                       "}"
+                     ]
+                 | None -> "")
+               (V.range 0 (V.len c.args))),
+          "]}"
+        ])
+      answer.calls
+  in
+  let exprs =
+    V.concatMap
+      (\x ->
+        match x with
+        | (from, to, n) ->
+            if typeOf n == "null" then []
+            else [S.concatAll ["{\"span\":", spanText from to, ",\"type\":", typeOf n, "}"]])
+      answer.exprs
+  in S.concatAll [
+       "{\"format\":",
+       J.quote typesFormat,
+       ",\"file\":",
+       J.quote file,
+       ",\"bytes\":",
+       S.fromInt (stringByteLength fs.text),
+       ",\"decls\":[",
+       S.join "," decls,
+       "],\"refs\":[",
+       S.join "," refs,
+       "],\"calls\":[",
+       S.join "," calls,
+       "],\"exprs\":[",
+       S.join "," exprs,
+       "],\"errors\":[",
+       S.join "," (V.map errorText errors),
+       "]}"
+     ]
