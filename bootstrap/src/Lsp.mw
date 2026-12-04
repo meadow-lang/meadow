@@ -32,6 +32,7 @@ use Lingua.Lang.Meta.*
 use Lingua.Diagnostic (Diagnostic, Severity, whereAt, message)
 use Lingua.Diagnostic.Diagnostic.*
 use Lingua.Make (Given, unitImports, unitDir, unitSources)
+use Lingua.Make.Given.*
 use MeadowBoot.Compiler (
   Interface, Study, studyUnitOf, studyDatabase, studyCore, hostOs, givenUnits, compilerFiles,
   setCompilerSource
@@ -154,7 +155,11 @@ record Loaded = {
 fun keyOf (path : String) : String = S.toLower (Path.normalize (S.join "/" (S.split "\\" path)))
 
 -- The document the editor opened as `file`, at `uri`: the package around it
--- is loaded, if it is in one that is not yet.
+-- is loaded, if it is in one that is not yet. A document is a module of
+-- its package if the package was built from it, or if it is a source under
+-- the package's `src/` that is not on the disk yet -- a new file the editor
+-- has not saved, studied as the module its path names, with what the
+-- package depends on (`withHeld`).
 fun openedAt (ed : Editor) (file : Int) (uri : String) =
   let path = absolute (pathOf uri) in
   let inPackage =
@@ -165,7 +170,8 @@ fun openedAt (ed : Editor) (file : Int) (uri : String) =
          | Just (l : Loaded) ->
              (match l.given with
               | Ok g ->
-                  if V.any (\x -> keyOf (fst x) == keyOf path) (unitSources g) then Just root
+                  if V.any (\x -> keyOf (fst x) == keyOf path) (unitSources g)
+                    or isSourceIn root path then Just root
                   else None
               | Err _ -> Just root)
          | None -> None)
@@ -323,8 +329,6 @@ fun studied (ed : Editor) (g : Given Interface) = studiedOver ed g None
 
 -- The same, but that the file `over` names, if any, holds the text it gives.
 fun studiedOver (ed : Editor) (g : Given Interface) (over : Maybe (String, String)) =
-  let db = studyDatabase g in
-  let files = compilerFiles db 0 in
   let held = V.map (\(d : Doc) -> (d.known, d.text)) (H.values (getRef ed.docs)) in
   let texts =
     match over with
@@ -332,6 +336,8 @@ fun studiedOver (ed : Editor) (g : Given Interface) (over : Maybe (String, Strin
         V.pushBack (V.filter (\x -> keyOf (fst x) != keyOf known) held) (known, text)
     | None -> held
   in
+  let db = studyDatabase (withHeld g texts) in
+  let files = compilerFiles db 0 in
   let u =
     V.foldl
       (\acc x ->
@@ -341,6 +347,30 @@ fun studiedOver (ed : Editor) (g : Given Interface) (over : Maybe (String, Strin
       ()
       texts
   in studyUnitOf db (V.map snd (unitImports g)) (V.map fst (unitImports g))
+
+-- Whether `path` is a source of the package at `root`: a `.mw` file under
+-- its `src/`, on the disk or not.
+fun isSourceIn (root : String) (path : String) : Bool =
+  S.endsWith ".mw" (keyOf path) and S.startsWith (keyOf (Path.join root "src") ++ "/") (keyOf path)
+
+-- Unit `g` with each of `texts` -- the files the editor holds, by path --
+-- that is a source of it but not one it was built from among its sources:
+-- a file not yet on the disk is a module of its package as one saved is,
+-- named by its path and studied with what the package depends on, not
+-- alone.
+fun withHeld (g : Given Interface) (texts : [(String, String)]) : Given Interface =
+  let built = V.map (\x -> keyOf (fst x)) (unitSources g) in
+  let added =
+    V.foldl
+      (\acc x ->
+        if isSourceIn (unitDir g) (fst x)
+          and not (V.elem (keyOf (fst x)) built)
+          and not (V.any (\y -> keyOf (fst y) == keyOf (fst x)) acc) then V.pushBack acc x
+        else acc)
+      []
+      texts
+  in if V.isEmpty added then g
+     else match g with | Given dir sources imports out -> Given dir (V.append sources added) imports out
 
 -- --- one document, as the requests read it -----------------------------------
 
