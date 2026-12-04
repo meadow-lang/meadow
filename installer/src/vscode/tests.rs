@@ -414,16 +414,21 @@ fn an_extensions_directory_that_is_a_link_is_not_kept_in() {
     let _ = crate::uninstall::remove_link(&link);
 }
 
-/// An editor command that answers nothing for half a minute.
+/// An editor command that answers nothing for half a minute, having made
+/// `started` beside it.
 fn slow_editor(dir: &Path) -> Editor {
     let program = if cfg!(windows) {
         runnable_file(
             dir,
             "code.cmd",
-            "@echo off\r\nping -n 30 127.0.0.1 >nul\r\n",
+            "@echo off\r\necho.>\"%~dp0started\"\r\nping -n 30 127.0.0.1 >nul\r\n",
         )
     } else {
-        runnable_file(dir, "code", "#!/bin/sh\nsleep 30\n")
+        runnable_file(
+            dir,
+            "code",
+            "#!/bin/sh\n: > \"$(dirname \"$0\")/started\"\nsleep 30\n",
+        )
     };
     Editor {
         name: "VS Code",
@@ -926,6 +931,7 @@ fn an_editor_stopped_part_way_is_said_to_be_stopped_and_how() {
         got,
         Err(Failure::Stopped {
             signal: None,
+            installed: Vec::new(),
             kept: Some(kept.clone())
         })
     );
@@ -943,6 +949,7 @@ fn an_editor_stopped_part_way_is_said_to_be_stopped_and_how() {
     for (signal, by) in [(libc::SIGINT, "Ctrl-C"), (libc::SIGTERM, "SIGTERM")] {
         let f = Failure::Stopped {
             signal: Some(signal),
+            installed: Vec::new(),
             kept: None,
         };
         assert_eq!(f.to_string(), format!("stopped by {by}"));
@@ -1042,10 +1049,18 @@ fn ctrl_c_on_the_command_line_stops_the_editor_and_says_so() {
     let home = scratch_dir("meadowup-vscode-ctrl-c").unwrap();
     let editors = scratch_dir("meadowup-vscode-ctrl-c-editor").unwrap();
     let editor = slow_editor(&editors);
-    // Ctrl-C half a second in, while the editor runs, sent to the process
-    // as a terminal sends it.
-    let sender = std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(500));
+    // A handler of the test's own, to see it put back after.
+    let handler: extern "C" fn(libc::c_int) = before;
+    let mine = handler as libc::sighandler_t;
+    let was = set_action(libc::SIGINT, mine);
+    // Ctrl-C once the editor is running, sent to the process as a terminal
+    // sends it.
+    let started_file = editors.join("started");
+    let sender = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !started_file.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // SAFETY: a signal to this process, which is catching it.
         unsafe {
             libc::kill(libc::getpid(), libc::SIGINT);
@@ -1068,15 +1083,184 @@ fn ctrl_c_on_the_command_line_stops_the_editor_and_says_so() {
         f,
         Failure::Stopped {
             signal: Some(libc::SIGINT),
+            installed: Vec::new(),
             kept: Some(home.join(KEPT).join("meadow-0.5.0.vsix"))
         }
     );
     assert!(f.to_string().starts_with("stopped by Ctrl-C"), "{f}");
-    // And Ctrl-C is the system's again once the editor is done.
-    assert_ne!(action_of(libc::SIGINT), {
-        let h: extern "C" fn(libc::c_int) = super::on_signal;
-        h as libc::sighandler_t
-    });
+    // And what took Ctrl-C before the editor ran takes it again.
+    assert_eq!(action_of(libc::SIGINT), mine);
+    // SAFETY: what was there when the test began.
+    unsafe {
+        libc::sigaction(libc::SIGINT, &was, std::ptr::null_mut());
+    }
+}
+
+/// What a test run as a process of its own does, when the test that runs
+/// it says so, with `MEADOWUP_TEST_SIGNALS` naming a directory holding a
+/// fake editor: catch Ctrl-C as the command line does, and run the editor,
+/// until a signal ends this.
+#[cfg(unix)]
+#[test]
+#[ignore = "run by ctrl_c_twice_at_once_still_stops_the_editor_and_what_it_started"]
+fn signalled_child() {
+    let Some(dir) = std::env::var_os("MEADOWUP_TEST_SIGNALS") else {
+        return;
+    };
+    let editor = Editor {
+        name: "VS Code",
+        program: PathBuf::from(dir).join("code"),
+    };
+    let caught = Interrupts::catch();
+    let _ = editor.run(
+        &[OsStr::new("--list-extensions")],
+        Duration::from_secs(30),
+        caught.flag(),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_twice_at_once_still_stops_the_editor_and_what_it_started() {
+    // The second Ctrl-C ends meadowup, as it is caught once only: the
+    // first must have ended the editor's group already, in its handler,
+    // and not left that to the next look at the flag.
+    let dir = scratch_dir("meadowup-vscode-twice").unwrap();
+    runnable_file(
+        &dir,
+        "code",
+        "#!/bin/sh\nd=\"$(dirname \"$0\")\"\n\
+         (sleep 2; echo done > \"$d/marker.txt\") &\n\
+         echo $$ > \"$d/group.tmp\" && mv \"$d/group.tmp\" \"$d/group\"\n\
+         sleep 30\n",
+    );
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "vscode::tests::signalled_child",
+            "--ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("MEADOWUP_TEST_SIGNALS", &*dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let group_file = dir.join("group");
+    let until = Instant::now() + Duration::from_secs(20);
+    while !group_file.exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let group: libc::pid_t = std::fs::read_to_string(&group_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let pid = child.id() as libc::pid_t;
+    // Two, as close together as they can be and still be two: sent at
+    // once, the second may arrive while the first is pending, and the two
+    // are then one. Still far inside the editor's next poll, 50 ms on.
+    // SAFETY: signals to the test's own child.
+    unsafe {
+        libc::kill(pid, libc::SIGINT);
+    }
+    std::thread::sleep(Duration::from_millis(2));
+    // SAFETY: as above.
+    unsafe {
+        libc::kill(pid, libc::SIGINT);
+    }
+    let status = child.wait().unwrap();
+    // The second ended it, as the system ends a program.
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGINT),
+        "{status:?}"
+    );
+    std::thread::sleep(Duration::from_millis(3000));
+    let left = {
+        // SAFETY: a query, sending nothing.
+        unsafe { libc::kill(-group, 0) == 0 }
+    };
+    let mut seen = String::new();
+    if left {
+        if let Ok(out) = Command::new("ps")
+            .args(["-o", "pid,pgid,ppid,stat,args", "-g", &group.to_string()])
+            .output()
+        {
+            seen = String::from_utf8_lossy(&out.stdout).to_string();
+        }
+        // SAFETY: the test's own editor's group, which it must not leave.
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
+    }
+    assert!(!left, "the editor's group was left running:\n{seen}");
+    assert!(!dir.join("marker.txt").exists(), "what it started ran on");
+}
+
+#[test]
+fn an_editor_stopped_as_it_finished_says_what_it_did_install() {
+    // The flag is set as the editor says it is done, which is after the
+    // last look at it: the extension is installed, and the theme is not
+    // started.
+    let fake = fake();
+    let releases = WithVsix::new(&fake);
+    let home = scratch_dir("meadowup-vscode-stopped-late").unwrap();
+    let editors = scratch_dir("meadowup-vscode-stopped-late-editor").unwrap();
+    fake_editor(&editors, "code", false);
+    let editor = Editors::In(editors.to_path_buf()).find().unwrap();
+    let flag = AtomicBool::new(false);
+    let got = install(
+        &home,
+        &releases,
+        Lang::Meadow,
+        true,
+        Some(&editor),
+        Stop::When(&flag),
+        &mut |n| {
+            if matches!(&n, Note::Info(s) if s.contains("successfully installed")) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        },
+    );
+    let f = got.unwrap_err();
+    assert_eq!(
+        f,
+        Failure::Stopped {
+            signal: None,
+            installed: vec!["the Meadow extension 0.5.0 installed in VS Code".to_string()],
+            kept: None,
+        }
+    );
+    assert_eq!(
+        f.to_string(),
+        "the Meadow extension 0.5.0 installed in VS Code; then stopped"
+    );
+    assert_eq!(releases.downloaded.borrow().len(), 1);
+    assert_eq!(calls(&editors).len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "a known limit: without a job, what a command that has exited started is not found"]
+fn without_a_job_what_an_exited_editor_started_is_left() {
+    // `taskkill /T` finds a process's children by its id, which once it
+    // has exited names nothing. Only a job reaches them, and a job is made
+    // wherever the system allows one.
+    super::NO_JOB.with(|n| n.set(true));
+    let dir = scratch_dir("meadowup-vscode-no-job-exited").unwrap();
+    let editor = editor_that_starts_another(&dir, false);
+    let got = editor.run(
+        &[OsStr::new("--list-extensions")],
+        Duration::from_secs(1),
+        None,
+    );
+    super::NO_JOB.with(|n| n.set(false));
+    assert!(got.is_err());
+    std::thread::sleep(Duration::from_millis(3500));
+    assert!(!dir.join("marker.txt").exists(), "what it started was left");
 }
 
 #[cfg(windows)]

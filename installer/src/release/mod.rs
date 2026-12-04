@@ -548,7 +548,7 @@ pub fn download(
             let _ = err.read_to_string(&mut said);
         }
         let said = redact(said.trim(), None);
-        return Err(failed_download(signal_of(&status), &said, repo, tag, asset));
+        return Err(curl_failed(&status, &said, repo, tag, asset));
     }
     // Once more now it is done: what arrived between the last look and the
     // end, from a `curl` that did not know the length ahead, and so could
@@ -579,6 +579,17 @@ fn failed_download(signal: Option<i32>, said: &str, repo: &str, tag: &str, asset
         );
     }
     format!("could not download {asset} of the {tag} release of {repo}: {said}")
+}
+
+/// What a download whose `curl` ended as `status` says: by what ended it.
+fn curl_failed(
+    status: &std::process::ExitStatus,
+    said: &str,
+    repo: &str,
+    tag: &str,
+    asset: &str,
+) -> String {
+    failed_download(signal_of(status), said, repo, tag, asset)
 }
 
 /// The signal that ended a program, where one did.
@@ -1319,6 +1330,30 @@ mod tests {
         assert!(said.contains("no build of v0.4.0"), "{said}");
         let said = failed_download(None, "curl: (6) Could not resolve host", repo, tag, asset);
         assert!(said.contains("could not download"), "{said}");
+    }
+
+    #[test]
+    fn how_curl_ended_is_what_a_failed_download_says() {
+        let (repo, tag, asset) = ("meadow-lang/meadow", "v0.4.0", "meadow-0.4.0.vsix");
+        // A program that exits with an error says nothing of a signal.
+        let failed = if cfg!(windows) {
+            Command::new("cmd").args(["/C", "exit 22"]).status()
+        } else {
+            Command::new("sh").args(["-c", "exit 22"]).status()
+        }
+        .unwrap();
+        assert!(curl_failed(&failed, "", repo, tag, asset).contains("no build"));
+        // One ended by Ctrl-C was stopped, whatever it said.
+        #[cfg(unix)]
+        {
+            let interrupted = Command::new("sh")
+                .args(["-c", "kill -INT $$"])
+                .status()
+                .unwrap();
+            assert_eq!(signal_of(&interrupted), Some(2));
+            let said = curl_failed(&interrupted, "", repo, tag, asset);
+            assert!(said.contains("was stopped"), "{said}");
+        }
     }
 
     #[test]

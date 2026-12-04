@@ -273,10 +273,12 @@ pub enum Stop<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
     /// Stopped while the editor ran: by the TUI, or on the command line by
-    /// the signal `signal`. `kept`, where the extension was kept to install
-    /// by hand, if it could be.
+    /// the signal `signal`. `installed`, what was installed before it was
+    /// stopped, as it is said; `kept`, where the extension it was stopped
+    /// installing was kept to install by hand, if it could be.
     Stopped {
         signal: Option<i32>,
+        installed: Vec<String>,
         kept: Option<PathBuf>,
     },
     Failed(String),
@@ -292,7 +294,14 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Failure::Failed(said) => f.write_str(said),
-            Failure::Stopped { signal, kept } => {
+            Failure::Stopped {
+                signal,
+                installed,
+                kept,
+            } => {
+                for done in installed {
+                    write!(f, "{done}; then ")?;
+                }
                 match signal {
                     Some(s) => write!(f, "stopped by {}", signal_name(*s))?,
                     None => f.write_str("stopped")?,
@@ -366,16 +375,30 @@ pub fn install(
                     _ => caught.flag(),
                 };
                 let done = ed.install(&file, flag, say);
-                let signal = caught.caught();
-                drop(caught);
+                // Read once what was there is back, so that a signal that
+                // came in between is not lost.
+                let signal = caught.finish();
                 let stopped = signal.is_some() || flag.is_some_and(|f| f.load(Ordering::SeqCst));
+                let this = format!("{} {version} installed in {}", ext.what, ed.name);
                 match done {
-                    // Stopped as it finished: nothing more is done.
-                    Ok(()) if stopped => return Err(Failure::Stopped { signal, kept: None }),
+                    // Stopped as it finished: this one is installed, and
+                    // nothing more is done.
+                    Ok(()) if stopped => {
+                        said.push(this);
+                        return Err(Failure::Stopped {
+                            signal,
+                            installed: said,
+                            kept: None,
+                        });
+                    }
                     Ok(()) => {}
                     Err(_) if stopped => {
                         let kept = keep(home, ext, &file).ok();
-                        return Err(Failure::Stopped { signal, kept });
+                        return Err(Failure::Stopped {
+                            signal,
+                            installed: said,
+                            kept,
+                        });
                     }
                     // The editor's failure is said whether or not the file
                     // could be kept.
@@ -393,7 +416,7 @@ pub fn install(
                         }));
                     }
                 }
-                said.push(format!("{} {version} installed in {}", ext.what, ed.name));
+                said.push(this);
             }
             None => {
                 kept.push(keep(home, ext, &file)?);
@@ -627,6 +650,9 @@ impl Editor {
         // moment after it starts, in which what it starts is not caught: a
         // `.cmd` starts nothing that soon.
         let tree = Tree::of(&child);
+        // Caught by the command line's Ctrl-C, its group is ended by the
+        // signal itself, at once ([`Interrupts`]).
+        let _ended_by_signal = SignalEnds::group_of(&child, cancel);
         // What it writes, read as it is written, and handed over when each
         // pipe closes: when it, and everything it started, has let go of it.
         let (tx, rx) = mpsc::channel::<(usize, Vec<u8>)>();
@@ -805,7 +831,9 @@ impl Tree {
     /// Stop it all, and wait for the command itself.
     fn stop(&self, child: &mut std::process::Child) {
         // Without a job, what it started while it still runs, with the
-        // system's own `taskkill`, by its whole path.
+        // system's own `taskkill`, by its whole path. A known limit: once
+        // the command itself has exited, `taskkill /T` no longer finds
+        // what it started, which is then left; only a job reaches that.
         #[cfg(windows)]
         match &self.job {
             Some(job) => job.terminate(),
@@ -887,9 +915,13 @@ mod job {
 /// it, and all it started, is stopped ([`Editor::run`]) before meadowup
 /// ends.
 ///
-/// Caught once only: the second of either is the system's to act on, and
-/// ends meadowup. What was there before is put back when this is dropped;
-/// a signal that was being ignored is left ignored, and not caught. On
+/// Each signal is caught once only (`SA_RESETHAND`, which is per signal):
+/// the second Ctrl-C, or the second `SIGTERM`, is the system's to act on,
+/// and ends meadowup. So the first ends the editor's process group itself,
+/// in the handler, at once ([`SignalEnds`]): a second close behind it
+/// would otherwise end meadowup before it had. What was there before is
+/// put back when this is dropped or [finished](Interrupts::finish); a
+/// signal that was being ignored is left ignored, and not caught. On
 /// Windows nothing is caught: Ctrl-C reaches every program at the console.
 pub struct Interrupts {
     #[cfg(unix)]
@@ -900,12 +932,57 @@ pub struct Interrupts {
 static CAUGHT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 #[cfg(unix)]
 static STOP: AtomicBool = AtomicBool::new(false);
+/// The process group of the editor's command running under [`Interrupts`],
+/// or 0: what a signal caught ends.
+#[cfg(unix)]
+static EDITOR_GROUP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 #[cfg(unix)]
 extern "C" fn on_signal(signal: libc::c_int) {
-    // Atomic stores are all a signal handler may safely do here.
+    // Atomic loads and stores, and `kill`, are all async-signal-safe.
     CAUGHT.store(signal, Ordering::SeqCst);
     STOP.store(true, Ordering::SeqCst);
+    let group = EDITOR_GROUP.load(Ordering::SeqCst);
+    if group > 0 {
+        // SAFETY: a signal to a process group.
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
+    }
+}
+
+/// While held, the editor's command's process group is the one a signal
+/// caught by [`Interrupts`] ends -- where `cancel` is their flag, so that
+/// only the command line's run is, and never a TUI's or a test's.
+struct SignalEnds {
+    #[cfg(unix)]
+    registered: bool,
+}
+
+impl SignalEnds {
+    #[cfg(unix)]
+    fn group_of(child: &std::process::Child, cancel: Option<&AtomicBool>) -> SignalEnds {
+        let registered = cancel.is_some_and(|c| std::ptr::eq(c, &STOP));
+        if registered {
+            // Its group's id is its own ([`Editor::run`]).
+            EDITOR_GROUP.store(child.id() as i32, Ordering::SeqCst);
+        }
+        SignalEnds { registered }
+    }
+
+    #[cfg(not(unix))]
+    fn group_of(_child: &std::process::Child, _cancel: Option<&AtomicBool>) -> SignalEnds {
+        SignalEnds {}
+    }
+}
+
+impl Drop for SignalEnds {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.registered {
+            EDITOR_GROUP.store(0, Ordering::SeqCst);
+        }
+    }
 }
 
 impl Interrupts {
@@ -960,10 +1037,23 @@ impl Interrupts {
         None
     }
 
-    /// The signal caught, if one was.
+    /// The signal caught so far, if one was.
     pub fn caught(&self) -> Option<i32> {
         #[cfg(unix)]
         if !self.previous.is_empty() {
+            return Some(CAUGHT.load(Ordering::SeqCst)).filter(|&s| s != 0);
+        }
+        None
+    }
+
+    /// Put back what was there, and then answer the signal caught, if one
+    /// was: read after, so that none caught in between is missed.
+    pub fn finish(self) -> Option<i32> {
+        #[cfg(unix)]
+        let caught_any = !self.previous.is_empty();
+        drop(self);
+        #[cfg(unix)]
+        if caught_any {
             return Some(CAUGHT.load(Ordering::SeqCst)).filter(|&s| s != 0);
         }
         None
