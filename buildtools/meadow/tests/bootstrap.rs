@@ -6256,10 +6256,14 @@ pattern Zero = 0
         std::fs::create_dir_all(&dir).expect("a directory");
         let deep_text = format!("def x = {}\n", "[".repeat(20000));
         let small_text = "-- hi\nfun f x = x\n";
+        // A document formatting changes, so that formatting is seen to run.
+        let messy_text = "fun   g x =   x\n";
         let deep = dir.join("Deep.mw");
         let small = dir.join("Small.mw");
+        let messy = dir.join("Messy.mw");
         std::fs::write(&deep, &deep_text).expect("a file");
         std::fs::write(&small, small_text).expect("a file");
+        std::fs::write(&messy, messy_text).expect("a file");
         // The server's scratch is the user's own, never the directory it is
         // run in nor one every user shares: with no temporary directory named,
         // it is in the user's cache directory, which it makes.
@@ -6267,6 +6271,14 @@ pattern Zero = 0
         let scratch = cache.join("meadowboot");
         let run_in = dir.join("cwd");
         std::fs::create_dir_all(&run_in).expect("a directory");
+        // Where Unix can say so, the server cannot write where it is run: a
+        // server that formats there formats nothing.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&run_in, std::fs::Permissions::from_mode(0o555))
+                .expect("a read-only directory");
+        }
         let uri = |p: &Path| {
             let s = p.display().to_string();
             let s = s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/");
@@ -6315,7 +6327,11 @@ pattern Zero = 0
             "params": {"processId": null, "rootUri": null, "capabilities": {}}}),
         );
         send(serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}));
-        for (path, text) in [(&deep, deep_text.as_str()), (&small, small_text)] {
+        for (path, text) in [
+            (&deep, deep_text.as_str()),
+            (&small, small_text),
+            (&messy, messy_text),
+        ] {
             send(
                 serde_json::json!({"jsonrpc": "2.0", "method": "textDocument/didOpen",
                 "params": {"textDocument": {"uri": uri(path), "languageId": "meadow",
@@ -6332,7 +6348,7 @@ pattern Zero = 0
         );
         send(
             serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "textDocument/formatting",
-            "params": {"textDocument": {"uri": uri(&small)},
+            "params": {"textDocument": {"uri": uri(&messy)},
                 "options": {"tabSize": 2, "insertSpaces": true}}}),
         );
         let mut answers = std::collections::HashMap::new();
@@ -6388,7 +6404,12 @@ pattern Zero = 0
             [("value:f".to_string(), "definition".to_string())]
         );
         let formatted = answers.get(&5).expect("formatting is answered");
-        assert!(formatted["result"].is_array(), "{formatted}");
+        assert!(
+            formatted["result"]
+                .as_array()
+                .is_some_and(|edits| !edits.is_empty()),
+            "formatting changed nothing: {formatted}"
+        );
         let made = |d: &Path| -> Vec<String> {
             std::fs::read_dir(d)
                 .map(|es| {

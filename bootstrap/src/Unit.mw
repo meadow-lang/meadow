@@ -225,7 +225,8 @@ fun selfKeyFile (exe : String) : String ! { Fs, Process | e } =
 -- own), and otherwise `meadowboot` in the user's cache directory,
 -- `XDG_CACHE_HOME` or `~/.cache`, made if it is not there: not `/tmp`,
 -- which is shared. A variable set to nothing is not set. `/tmp` is the
--- last resort, for a process with no home at all.
+-- last resort, for a process with no home at all, or one it cannot write
+-- (a service's or a container's), as it was before.
 @pub fun scratchDir () : String ! { Fs, Process | e } =
   let first =
     (if onWindows then
@@ -250,10 +251,11 @@ fun envSet (name : String) : Maybe String ! { Process | e } =
   | Just v -> (if S.isEmpty v then None else Just v)
   | None -> None
 
--- `dir`, made if it is not there.
+-- `dir`, made if it is not there; `/tmp` if it cannot be.
 fun madeDir (dir : String) : String ! { Fs | e } =
-  let u = createDirAll dir in
-  dir
+  match createDirAll dir with
+  | Ok _ -> dir
+  | Err _ -> "/tmp"
 
 -- Whether this compiler was built for Windows, whose temporary directory is
 -- named by other variables. (`Compiler.hostOs` says the same, but this
