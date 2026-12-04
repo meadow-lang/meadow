@@ -240,13 +240,17 @@ impl Pair {
 }
 
 /// `c`, without what the runtimes would read from the environment of the
-/// test: what a package's profile tells them is what is compared.
+/// test: what a package's profile tells them is what is compared. Nor what
+/// colours output: a developer's `CLICOLOR_FORCE` colours MeadowBoot's and
+/// not the Rust compiler's.
 fn untold(c: &mut Command) -> &mut Command {
     for name in [
         "MEADOW_THREADS",
         "MEADOW_GC_NURSERY",
         "MEADOW_SILO_LEAKS",
         "MEADOW_CYCLES",
+        "CLICOLOR_FORCE",
+        "NO_COLOR",
     ] {
         c.env_remove(name);
     }

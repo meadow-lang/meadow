@@ -30,6 +30,17 @@ fn meadow() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_meadow")))
 }
 
+/// A command running `exe` -- either compiler, or what one built -- whose
+/// colour nothing in the test's own environment decides: a developer's
+/// `CLICOLOR_FORCE` would colour MeadowBoot's output and not the Rust
+/// compiler's, and their `NO_COLOR` the other way about, and the two would
+/// differ by that alone.
+fn plain_command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut c = Command::new(exe);
+    c.env_remove("CLICOLOR_FORCE").env_remove("NO_COLOR");
+    c
+}
+
 /// How the Rust compiler is asked to build what MeadowBoot's answer is
 /// compared with: for the one platform MeadowBoot decides a `@cfg` for --
 /// Windows on x86-64, a debug build (`Scopes.enabled`, `Infer.metaHolds`) --
@@ -54,7 +65,7 @@ fn meadowboot_exe() -> PathBuf {
         .get_or_init(|| {
             let dir = repo().join("bootstrap");
             let build = |offline: bool| {
-                let mut c = Command::new(meadow());
+                let mut c = plain_command(meadow());
                 c.arg("build").arg("--release");
                 if offline {
                     c.arg("--offline");
@@ -82,7 +93,7 @@ fn meadowboot_exe() -> PathBuf {
 
 /// What MeadowBoot prints for `args`.
 fn meadowboot(args: &[String]) -> String {
-    let mut c = Command::new(meadowboot_exe());
+    let mut c = plain_command(meadowboot_exe());
     c.args(args);
     // Where the standard library's sources are, for the passes that build a
     // file's unit and the units it depends on.
@@ -2601,7 +2612,7 @@ fn a_program_with_the_standard_library_lowered_by_meadowboot_answers_as_the_rust
     .expect("a manifest");
     let main = dir.join("src").join("Main.mw");
     std::fs::write(&main, WITH_STD).expect("a source file");
-    let out = Command::new(meadowboot_exe())
+    let out = plain_command(meadowboot_exe())
         .arg("lower")
         .arg(&main)
         .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
@@ -2669,7 +2680,7 @@ fn the_impls_of_two_packages_that_do_not_know_each_other_are_told_apart() {
          fun shown x = display x\n\n\
          def result = (shown (apple 1), display (banana 2), display (apple 3), shown (banana 4))\n",
     );
-    let out = Command::new(meadowboot_exe())
+    let out = plain_command(meadowboot_exe())
         .arg("lower")
         .arg(&main)
         .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
@@ -2818,7 +2829,7 @@ version = \"0.1.0\"
     .expect("a manifest");
     let main = dir.join("src").join("Main.mw");
     std::fs::write(&main, source).expect("a source file");
-    let out = Command::new(meadowboot_exe())
+    let out = plain_command(meadowboot_exe())
         .arg("lower")
         .args(args)
         .arg(&main)
@@ -2968,7 +2979,7 @@ fn cfg_answer(name: &str, args: &[&str]) -> String {
     .expect("a manifest");
     let main = dir.join("src").join("Main.mw");
     std::fs::write(&main, WITH_CFG).expect("a source file");
-    let out = Command::new(meadowboot_exe())
+    let out = plain_command(meadowboot_exe())
         .arg("lower")
         .args(args)
         .arg(&main)
@@ -3102,7 +3113,7 @@ fn macros_answer(engine: &str) -> String {
         std::fs::write(dir.join(pkg).join("Meadow.toml"), manifest).expect("a manifest");
         std::fs::write(dir.join(pkg).join("src").join(file), text).expect("a source file");
     }
-    let out = Command::new(meadowboot_exe())
+    let out = plain_command(meadowboot_exe())
         .arg("lower")
         .arg("--set")
         .arg(format!("macros={engine}"))
@@ -3156,7 +3167,7 @@ fn the_built_in_macros_answer_in_meadowboot() {
         "def first = line!()\n\ndef result =\n  (first, line!(), stringify!(a + (b), [1, 2]), concat!(\"a\", 1, \"c\"))\n",
     )
     .expect("a source file");
-    let out = Command::new(meadowboot_exe())
+    let out = plain_command(meadowboot_exe())
         .arg("lower")
         .arg(&main)
         .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
@@ -3195,7 +3206,7 @@ fn a_cfg_that_could_never_hold_is_refused_by_meadowboot() {
         "@cfg(os = \"linx\")\ndef only = 1\n\ndef result = 2\n",
     )
     .expect("a source file");
-    let out = Command::new(meadowboot_exe())
+    let out = plain_command(meadowboot_exe())
         .arg("lower")
         .arg(&main)
         .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
@@ -3317,7 +3328,7 @@ fn a_package_s_tests_are_run_by_meadowboot_as_meadow_test_runs_them() {
     )
     .expect("a module");
     let run = |more: &[&str]| {
-        let out = Command::new(meadowboot_exe())
+        let out = plain_command(meadowboot_exe())
             .arg("test")
             .arg(&dir)
             .args(more)
@@ -3395,7 +3406,7 @@ fn a_test_that_performs_st_runs_as_meadow_test_runs_it() {
         (boot_code, test_report(&boot)),
         "on Glade"
     );
-    let silo = Command::new(meadowboot_exe())
+    let silo = plain_command(meadowboot_exe())
         .args(["test".as_ref(), "--runtime".as_ref(), "silo".as_ref(), path])
         .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
         .env("MEADOW_HOST", meadow_host())
@@ -3451,7 +3462,7 @@ fn a_build_while_the_tests_run_leaves_their_program_alone() {
                 @test fun doubles () = assert (double 4 == 8) \"doubles\"\n";
     std::fs::write(dir.join("src").join("Sums.mw"), sums).expect("a module");
     let boot = |args: &[&str]| {
-        let mut c = Command::new(meadowboot_exe());
+        let mut c = plain_command(meadowboot_exe());
         c.args(args)
             .arg(&dir)
             .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
@@ -3620,11 +3631,11 @@ fn tested_package(name: &str) -> meadow_scratch::Scratch {
 /// `args` run by the Rust `meadow`, and by MeadowBoot with the Rust `meadow`
 /// in its own process as its back end: each one's status and standard output.
 fn both_say(args: &[&std::ffi::OsStr]) -> ((Option<i32>, String), (Option<i32>, String)) {
-    let rust = Command::new(meadow())
+    let rust = plain_command(meadow())
         .args(args)
         .output()
         .expect("meadow runs");
-    let boot = Command::new(meadowboot_exe())
+    let boot = plain_command(meadowboot_exe())
         .args(args)
         .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
         .env("MEADOW_HOST", meadow_host())
@@ -3716,7 +3727,7 @@ fn meadowboot_runs_the_standard_library_s_tests() {
     let elsewhere = meadow_scratch::scratch!("meadowboot-test-std-cwd-{}", std::process::id());
     std::fs::create_dir_all(&elsewhere).expect("a directory that is no package");
     let alone = |exe: PathBuf, boot: bool| {
-        let mut c = Command::new(exe);
+        let mut c = plain_command(exe);
         c.args(["test", "--std"]).current_dir(&elsewhere);
         if boot {
             c.env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
@@ -3755,7 +3766,7 @@ fn meadowboot_runs_the_standard_library_s_tests() {
 /// `meadowboot __precompile-std` of the standard library at `library`, into
 /// `out`.
 fn precompile_std(library: &Path, out: &Path) {
-    let made = Command::new(meadowboot_exe())
+    let made = plain_command(meadowboot_exe())
         .arg("__precompile-std")
         .arg(out)
         .env("MEADOWBOOT_STD", library)
@@ -3804,7 +3815,7 @@ fn summed_package(dir: &Path) {
 /// says: from nothing, its `target/` gone first.
 fn summed_run(dir: &Path, library: &Path, precompiled: Precompiled, args: &[&str]) {
     let _ = std::fs::remove_dir_all(dir.join("target"));
-    let mut c = Command::new(meadowboot_exe());
+    let mut c = plain_command(meadowboot_exe());
     c.arg("run")
         .args(args)
         .arg(dir)
@@ -4097,7 +4108,7 @@ fn meadowboot_calls_the_back_end_in_its_own_process() {
     .expect("the root module");
     let host = meadow_host();
     let run = |args: &[&std::ffi::OsStr]| {
-        let out = Command::new(meadowboot_exe())
+        let out = plain_command(meadowboot_exe())
             .args(args)
             .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
             .env("MEADOW_HOST", &host)
@@ -4134,11 +4145,11 @@ fn meadowboot_calls_the_back_end_in_its_own_process() {
 /// `args` run by the Rust `meadow` and by MeadowBoot, as [`both_say`] runs
 /// them: each one's status, standard output and standard error.
 fn both_said(args: &[&std::ffi::OsStr]) -> [(Option<i32>, String, String); 2] {
-    let rust = Command::new(meadow())
+    let rust = plain_command(meadow())
         .args(args)
         .output()
         .expect("meadow runs");
-    let boot = Command::new(meadowboot_exe())
+    let boot = plain_command(meadowboot_exe())
         .args(args)
         .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
         .env("MEADOW_HOST", meadow_host())
@@ -4271,7 +4282,7 @@ fn a_program_meadowboot_builds_is_where_meadow_puts_it() {
     for (flags, profile, native) in modes {
         let run = |boot: bool, root: &Path| {
             let _ = std::fs::remove_dir_all(root.join("target"));
-            let mut c = Command::new(if boot { meadowboot_exe() } else { meadow() });
+            let mut c = plain_command(if boot { meadowboot_exe() } else { meadow() });
             c.arg("build").arg("--offline").args(flags).arg(root);
             if boot {
                 c.env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
@@ -4371,7 +4382,7 @@ fn a_constructor_is_written_through_the_module_an_alias_names() {
     )
     .expect("the root module");
     let run = |exe: &Path| {
-        let out = Command::new(exe)
+        let out = plain_command(exe)
             .args(["run", "--offline"])
             .arg(&root)
             .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
@@ -4463,7 +4474,7 @@ fn exports_are_called_from_c(runtime: &str, hosts: &[&[&str]]) {
          match Ffi.failure () with | Just _ -> 1 | None -> 2))\n",
     )
     .expect("the library's source");
-    let built = Command::new(meadowboot_exe())
+    let built = plain_command(meadowboot_exe())
         .arg("build")
         .args(["--runtime", runtime])
         .arg(&lib)
@@ -4528,7 +4539,7 @@ fn exports_are_called_from_c(runtime: &str, hosts: &[&[&str]]) {
     )
     .expect("the host's source");
     for args in hosts {
-        let out = Command::new(meadow())
+        let out = plain_command(meadow())
             .args(*args)
             .arg(&host)
             .output()
@@ -4553,7 +4564,7 @@ fn exports_are_called_from_c(runtime: &str, hosts: &[&[&str]]) {
 
 /// What a program prints when it is asked for help, on either stream.
 fn help_of(exe: &Path, args: &[&str]) -> String {
-    let out = Command::new(exe)
+    let out = plain_command(exe)
         .args(args)
         .output()
         .expect("the program runs");
@@ -4660,10 +4671,10 @@ fn meadowboot_says_the_version_its_back_end_was_built_to() {
         assert!(out.status.success(), "{out:?}");
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    let theirs = stdout(Command::new(meadow()).arg("--version"));
+    let theirs = stdout(plain_command(meadow()).arg("--version"));
     for flag in ["--version", "-V"] {
         let said = stdout(
-            Command::new(meadowboot_exe())
+            plain_command(meadowboot_exe())
                 .arg(flag)
                 .env("MEADOW_HOST", meadow_host())
                 .env_remove("MEADOW"),
@@ -4689,7 +4700,7 @@ fn said_of_with(name: &str, source: &str, args: &[&str]) -> String {
     .expect("a manifest");
     let main = dir.join("src").join("Main.mw");
     std::fs::write(&main, source).expect("a source file");
-    let out = Command::new(meadowboot_exe())
+    let out = plain_command(meadowboot_exe())
         .arg("lower")
         .args(args)
         .arg(&main)
@@ -4838,7 +4849,7 @@ fn rust_embedding(root: &Path) -> Result<String, Vec<String>> {
 /// What MeadowBoot answers of the package at `root`, lowered to Cut and run
 /// by the AxCut machine -- or, where it compiled nothing, all it said.
 fn boot_embedding(root: &Path) -> Result<String, String> {
-    let out = Command::new(meadowboot_exe())
+    let out = plain_command(meadowboot_exe())
         .arg("lower")
         .arg(root.join("src").join("Main.mw"))
         .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
@@ -5174,6 +5185,367 @@ fn every_glade_case_evaluates_as_the_cek_machine_evaluates_it() {
     );
 }
 
+// --- colour ----------------------------------------------------------------------
+
+/// How a colour test runs MeadowBoot: into a pipe, as every other test here
+/// does; told to colour anyway, with `CLICOLOR_FORCE`, which stands in for a
+/// terminal a test does not have; or told so and told `NO_COLOR` as well,
+/// which wins.
+#[derive(Clone, Copy, Debug)]
+enum Colour {
+    Piped,
+    Forced,
+    Refused,
+}
+
+/// `s` without its colour: every escape `ESC [ … m` taken out.
+fn uncoloured(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(at) = rest.find("\x1b[") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        match after.find('m') {
+            Some(end) => rest = &after[end + 1..],
+            None => {
+                rest = after;
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// MeadowBoot, to run on `args`, coloured as `colour` says.
+fn coloured_command(args: &[&str], colour: Colour) -> Command {
+    let mut c = plain_command(meadowboot_exe());
+    c.args(args)
+        .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
+        .env("MEADOW", meadow())
+        .env_remove("MEADOWBOOT_EXPANSIONS")
+        .env_remove("CLICOLOR");
+    match colour {
+        Colour::Piped => {}
+        Colour::Forced => {
+            c.env("CLICOLOR_FORCE", "1");
+        }
+        Colour::Refused => {
+            c.env("CLICOLOR_FORCE", "1").env("NO_COLOR", "1");
+        }
+    }
+    c
+}
+
+/// MeadowBoot run on `args`, coloured as `colour` says, with `input` for its
+/// standard input where there is any: how it ended, its standard output and
+/// its standard error.
+fn coloured_run(
+    args: &[&str],
+    colour: Colour,
+    input: Option<&Path>,
+) -> (Option<i32>, String, String) {
+    let mut c = coloured_command(args, colour);
+    match input {
+        Some(file) => {
+            c.stdin(std::fs::File::open(file).expect("the input"));
+        }
+        None => {
+            c.stdin(std::process::Stdio::null());
+        }
+    }
+    let out = c.output().expect("MeadowBoot runs");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n"),
+    )
+}
+
+/// A package at `dir`, named `name`, whose root module is `main`.
+fn colour_package(dir: &Path, name: &str, main: &str) {
+    std::fs::create_dir_all(dir.join("src")).expect("a package directory");
+    std::fs::write(
+        dir.join("Meadow.toml"),
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+    )
+    .expect("a manifest");
+    std::fs::write(dir.join("src").join("Main.mw"), main).expect("the root module");
+}
+
+/// What `meadow test` coloured, MeadowBoot's `test` colours as it did: each
+/// test's `ok` green and `FAILED` red on standard output, and its `Finished`
+/// and `Running` lines' verbs bold green on standard error -- the same text
+/// under the colour. Into a pipe, or with `NO_COLOR`, there is none, which is
+/// what every test comparing MeadowBoot's output with the Rust compiler's
+/// relies on.
+#[test]
+fn meadowboot_s_tests_are_coloured_where_meadow_s_were() {
+    let dir = meadow_scratch::scratch!("meadowboot-colour-tests-{}", std::process::id());
+    colour_package(
+        &dir,
+        "Tc",
+        "use Std.Test (assert)\n\n@test fun addsUp () = assert (1 + 1 == 2) \"sums\"\n\n\
+         @test fun isWrong () = assert (1 > 2) \"one is not more than two\"\n\n\
+         fun main () = println \"hi\"\n",
+    );
+    let at = dir.to_string_lossy().into_owned();
+    // What the tests said, in whatever order they finished in, without what
+    // the build said of itself on the way (`Compiled`, then `Fresh`).
+    let lines = |s: &str| {
+        let mut v: Vec<String> = s
+            .lines()
+            .filter(|l| !l.starts_with("   ") && !l.starts_with("meadow: "))
+            .map(str::to_string)
+            .collect();
+        v.sort();
+        v
+    };
+    let (code, out, err) = coloured_run(&["test", &at], Colour::Forced, None);
+    assert_eq!(code, Some(1), "{out}{err}");
+    for want in [
+        "test addsUp ... \x1b[32mok\x1b[0m",
+        "test isWrong ... \x1b[31mFAILED\x1b[0m",
+        "test result: \x1b[31mFAILED\x1b[0m. 1 passed; 1 failed",
+    ] {
+        assert!(out.contains(want), "no {want:?} in:\n{out:?}");
+    }
+    for want in [
+        "\x1b[1;32m    Finished\x1b[0m `test` profile",
+        "\x1b[1;32m     Running\x1b[0m 2 tests",
+    ] {
+        assert!(err.contains(want), "no {want:?} in:\n{err:?}");
+    }
+    let (_, plain_out, plain_err) = coloured_run(&["test", &at], Colour::Piped, None);
+    assert!(
+        !plain_out.contains('\x1b') && !plain_err.contains('\x1b'),
+        "{plain_out:?}{plain_err:?}"
+    );
+    assert_eq!(lines(&uncoloured(&out)), lines(&plain_out));
+    let (_, refused_out, refused_err) = coloured_run(&["test", &at], Colour::Refused, None);
+    assert!(
+        !refused_out.contains('\x1b') && !refused_err.contains('\x1b'),
+        "{refused_out:?}{refused_err:?}"
+    );
+}
+
+/// An error a build draws under its source is drawn in the colours the Rust
+/// compiler drew one in -- `Error:` and the span it is about in red, as
+/// ariadne has them -- and is otherwise the drawing a pipe gets, which has
+/// none. A mistake on the command line is said as clap said it: `error:`
+/// bold red, the value yellow and the flag bold.
+#[test]
+fn meadowboot_s_errors_are_coloured_where_meadow_s_were() {
+    let dir = meadow_scratch::scratch!("meadowboot-colour-errors-{}", std::process::id());
+    // `==` takes no side, so two of them in a row cannot be grouped.
+    colour_package(
+        &dir,
+        "Te",
+        "fun main () = println (show (1 == 1 == True))\n",
+    );
+    let at = dir.to_string_lossy().into_owned();
+    // The drawing alone: from its `Error:` to the corner that closes it.
+    let drawing = |err: &str| {
+        let plain = uncoloured(err);
+        let from = plain
+            .find("Error:")
+            .unwrap_or_else(|| panic!("no drawing in:\n{plain}"));
+        let to = plain[from..].find('╯').map_or(plain.len(), |k| from + k);
+        plain[from..to].to_string()
+    };
+    let (code, _, err) = coloured_run(&["build", &at], Colour::Forced, None);
+    assert_ne!(code, Some(0), "{err}");
+    assert!(
+        err.contains("\x1b[31mError:\x1b[0m"),
+        "no red `Error:` in:\n{err:?}"
+    );
+    let (_, _, plain) = coloured_run(&["build", &at], Colour::Piped, None);
+    assert!(!plain.contains('\x1b'), "{plain:?}");
+    assert_eq!(drawing(&err), drawing(&plain));
+    let (_, _, refused) = coloured_run(&["build", &at], Colour::Refused, None);
+    assert!(!refused.contains('\x1b'), "{refused:?}");
+
+    let (code, _, err) = coloured_run(&["build", &at, "--emit", "nonsense"], Colour::Forced, None);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains(
+            "\x1b[1;31merror:\x1b[0m invalid value '\x1b[33mnonsense\x1b[0m' for '\x1b[1m--emit <KIND>\x1b[0m'"
+        ),
+        "{err:?}"
+    );
+    let (_, _, plain) = coloured_run(&["build", &at, "--emit", "nonsense"], Colour::Piped, None);
+    assert!(
+        plain.contains("error: invalid value 'nonsense' for '--emit <KIND>'"),
+        "{plain:?}"
+    );
+    assert_eq!(uncoloured(&err), plain);
+}
+
+/// MeadowBoot's prompt colours what the Rust prompt coloured: the banner's
+/// logo bold green and its commands bold cyan, what an entry binds with its
+/// name bold and its type cyan, `:help`'s commands, `:time`'s total bold and
+/// its parts dim, and what is wrong drawn in red. Into a pipe, or with
+/// `NO_COLOR`, none of it.
+#[test]
+fn meadowboot_s_prompt_is_coloured_where_meadow_s_was() {
+    let dir = meadow_scratch::scratch!("meadowboot-colour-prompt-{}", std::process::id());
+    std::fs::create_dir_all(&dir).expect("a directory");
+    let typed = dir.join("typed.txt");
+    std::fs::write(
+        &typed,
+        "def answer = 41\nanswer + \"one\"\n:help\n:time answer + 1\n:q\n",
+    )
+    .expect("the input");
+    // The prompt is what runs with no command.
+    let (_, out, err) = coloured_run(&[], Colour::Forced, Some(&typed));
+    for want in [
+        "\x1b[1;32m      __",
+        "\x1b[1;36m:help\x1b[0m commands and keys",
+        "\x1b[1manswer\x1b[0m : \x1b[36mInt\x1b[0m",
+        "\x1b[1;36m:help            \x1b[0m  this",
+        "\x1b[1mtime: ",
+        "\x1b[0m \x1b[2m(check ",
+    ] {
+        assert!(out.contains(want), "no {want:?} in:\n{out:?}");
+    }
+    assert!(
+        err.contains("\x1b[31mError:\x1b[0m"),
+        "no red `Error:` in:\n{err:?}"
+    );
+    for colour in [Colour::Piped, Colour::Refused] {
+        let (_, out, err) = coloured_run(&[], colour, Some(&typed));
+        assert!(out.contains("answer : Int"), "{colour:?}: {out:?}");
+        assert!(out.contains("time: "), "{colour:?}: {out:?}");
+        assert!(
+            !out.contains('\x1b') && !err.contains('\x1b'),
+            "{colour:?}: {out:?}{err:?}"
+        );
+    }
+}
+
+/// What `meadowboot dap`, told `CLICOLOR_FORCE`, writes for a session that
+/// launches the package at `root` -- initialized, launched and, unless the
+/// launch is refused, run to its end -- before it is told to disconnect.
+fn dap_session(root: &Path) -> String {
+    use std::io::{Read, Write};
+    let message = |seq: u32, command: &str, arguments: serde_json::Value| {
+        let body = serde_json::json!({
+            "seq": seq,
+            "type": "request",
+            "command": command,
+            "arguments": arguments,
+        })
+        .to_string();
+        format!("Content-Length: {}\r\n\r\n{body}", body.len())
+    };
+    // The program runs on Glade, through `meadow-host`, as an editor's
+    // session runs it: the CEK machine's debugger has no `Process` to ask.
+    let mut child = coloured_command(&["dap"], Colour::Forced)
+        .env("MEADOW_HOST", meadow_host())
+        .env_remove("MEADOW")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the adapter starts");
+    let mut stdout = child.stdout.take().expect("its output");
+    let (tx, said) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0
+                || tx
+                    .send(String::from_utf8_lossy(&buf[..n]).into_owned())
+                    .is_err()
+            {
+                return;
+            }
+        }
+    });
+    let mut stdin = child.stdin.take().expect("its input");
+    let requests = [
+        message(
+            1,
+            "initialize",
+            serde_json::json!({ "adapterID": "meadow", "linesStartAt1": true }),
+        ),
+        message(
+            2,
+            "launch",
+            serde_json::json!({ "program": root.display().to_string(), "stopOnEntry": false }),
+        ),
+        message(3, "configurationDone", serde_json::json!({})),
+    ]
+    .concat();
+    stdin.write_all(requests.as_bytes()).expect("the requests");
+    stdin.flush().expect("the requests");
+    // Until the program ends, stops or is refused a launch: the input stays
+    // open meanwhile, since an adapter whose input ends stops what it runs.
+    let mut out = String::new();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(900);
+    while !(out.contains("\"terminated\"")
+        || out.contains("\"stopped\"")
+        || out.contains("\"success\":false"))
+    {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        match said.recv_timeout(left) {
+            Ok(text) => out.push_str(&text),
+            Err(_) => break,
+        }
+    }
+    let _ = stdin.write_all(message(4, "disconnect", serde_json::json!({})).as_bytes());
+    drop(stdin);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let _ = child.kill();
+    let _ = child.wait();
+    while let Ok(text) = said.try_recv() {
+        out.push_str(&text);
+    }
+    out
+}
+
+/// A debug adapter writes for an editor, which draws no escapes: under
+/// `CLICOLOR_FORCE` too, what it says -- here the error a launch is refused
+/// with, which is the build's own drawing, made by another run of MeadowBoot
+/// -- has no colour in it, raw or escaped as JSON writes it. And that is the
+/// run's to be told, not the program's: what is debugged runs in the
+/// adapter's process, and sees the environment it was started with, as it
+/// does under `meadow run`.
+#[test]
+fn a_debug_adapter_says_nothing_coloured_whatever_it_is_told() {
+    let dir = meadow_scratch::scratch!("meadowboot-colour-dap-{}", std::process::id());
+    let refused = dir.join("Td");
+    colour_package(
+        &refused,
+        "Td",
+        "fun main () = println (show (1 == 1 == True))\n",
+    );
+    let out = dap_session(&refused);
+    assert!(out.contains("did not compile"), "no refusal in:\n{out}");
+    assert!(out.contains("does not group"), "no drawing in:\n{out}");
+    assert!(
+        !out.contains('\x1b') && !out.to_lowercase().contains("\\u001b"),
+        "colour in what the adapter said:\n{out:?}"
+    );
+
+    let told = dir.join("Tv");
+    colour_package(
+        &told,
+        "Tv",
+        "use Std.Process (getEnv)\n\n\
+         fun main () = println \"force=${show (getEnv \"CLICOLOR_FORCE\")} no=${show (getEnv \"NO_COLOR\")}\"\n",
+    );
+    let out = dap_session(&told);
+    assert!(
+        out.contains(r#"force=Just(\"1\")"#),
+        "the program was not told CLICOLOR_FORCE:\n{out}"
+    );
+    assert!(
+        out.contains("no=None"),
+        "the program was told NO_COLOR:\n{out}"
+    );
+}
+
 // --- the syntax tree, as JSON ---------------------------------------------------
 
 /// `meadowboot syntax --json`: one source's lossless syntax tree, as the
@@ -5184,13 +5556,13 @@ fn every_glade_case_evaluates_as_the_cek_machine_evaluates_it() {
 /// top-level declarations are what their syntax says; and what is wrong in a
 /// source is said, the tree still written.
 mod syntax_json {
-    use super::{meadow, meadowboot_exe, repo};
+    use super::{meadow, meadowboot_exe, plain_command, repo};
     use serde_json::Value;
     use std::collections::{BTreeSet, HashSet};
     use std::ffi::OsStr;
     use std::io::{BufRead, BufReader, Write};
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Output, Stdio};
+    use std::process::{Output, Stdio};
 
     /// The kinds the format has besides the grammar's rules and tokens.
     const OWN_KINDS: &[&str] = &["whitespace", "comment", "Unknown", "ErrorNode"];
@@ -5347,7 +5719,7 @@ Where Wildcard With";
 
     /// `meadowboot syntax` with `args`, `input` on its standard input.
     fn run(args: &[&OsStr], input: Option<&[u8]>) -> Output {
-        let mut c = Command::new(meadowboot_exe());
+        let mut c = plain_command(meadowboot_exe());
         c.arg("syntax").args(args);
         c.stdin(if input.is_some() {
             Stdio::piped()
@@ -6289,7 +6661,7 @@ pattern Zero = 0
                 format!("file:///{s}")
             }
         };
-        let mut child = Command::new(meadowboot_exe())
+        let mut child = plain_command(meadowboot_exe())
             .arg("lsp")
             .current_dir(&run_in)
             .env_remove("TEMP")
@@ -6440,7 +6812,7 @@ pattern Zero = 0
 /// a file's declarations, names, calls and expressions with their types, by
 /// the spans and ids `meadow-syntax/1` gives them.
 mod types_json {
-    use super::{meadow, meadowboot_exe, repo};
+    use super::{meadow, meadowboot_exe, plain_command, repo};
     use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::ffi::OsStr;
@@ -6487,7 +6859,7 @@ fun main () =
     /// sources and `meadow` where the other bootstrap tests have them, and
     /// its scratch files -- a package made for a file of none -- in `dir`.
     fn command(sub: &str, dir: &Path) -> Command {
-        let mut c = Command::new(meadowboot_exe());
+        let mut c = plain_command(meadowboot_exe());
         c.arg(sub)
             .current_dir(dir)
             .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))

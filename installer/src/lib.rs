@@ -2355,7 +2355,8 @@ mod unix_path_tests {
         let ro = shell_home.join(".profile");
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444)).unwrap();
         if std::fs::OpenOptions::new().append(true).open(&ro).is_ok() {
-            return; // run as root
+            crate::skipped("no permission stops what runs as root");
+            return;
         }
         let err = remove_for(&bin, &profiles).unwrap_err();
         assert!(err.contains(".profile"), "{err}");
@@ -2383,7 +2384,8 @@ mod unix_path_tests {
         let hidden = shell_home.join(".zshenv");
         std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::read(&hidden).is_ok() {
-            return; // run as root
+            crate::skipped("no permission stops what runs as root");
+            return;
         }
         let err = remove_for(&bin, &profiles).unwrap_err();
         std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -2513,4 +2515,18 @@ mod windows_path_tests {
             assert!(fits(bad).is_err(), "{bad}");
         }
     }
+}
+
+/// Say, where whoever runs the tests sees it even with the output of passing
+/// tests hidden, that a test checked nothing: what it needs cannot be made
+/// here (`why`), as when it is run as root, which no permission stops.
+#[cfg(test)]
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn skipped(why: &str) {
+    use std::io::Write;
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("a test")
+        .to_string();
+    let _ = writeln!(std::io::stderr(), "note: {test} checked nothing: {why}");
 }

@@ -241,11 +241,19 @@ fn installed(
         note(Note::Info(n.clone()));
     }
     let bin = crate::bin_dir(home);
-    if !out.changed {
+    if !out.changed || out.repaired {
         // Nothing to put in place, but `bin` still goes on the PATH where it
         // is not, as the command line's install does -- not an update's,
-        // which leaves the PATH as the person left it (`changes_path`).
-        let mut said = format!("{name} unchanged - {}", out.build.describe());
+        // which leaves the PATH as the person left it (`changes_path`). Or
+        // only the default put in `bin`, which held another build.
+        let mut said = if out.repaired {
+            format!(
+                "{name} {} put in bin, which held another build",
+                out.build.describe()
+            )
+        } else {
+            format!("{name} unchanged - {}", out.build.describe())
+        };
         if crate::changes_path(updating, false)
             && crate::put_on_path(&bin, finish.modify_path, note) == OnPath::Added
         {
