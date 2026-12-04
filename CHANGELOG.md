@@ -526,11 +526,14 @@ last release is under _Unreleased_.
   and `warning:` bold yellow; an error drawn under its source with `Error:`
   and its span red and every other label yellow; and a test's `ok` green and
   `FAILED` red. The prompt colours its banner, `:help`, the tour, what an
-  entry binds (the name bold, its type cyan), what `:module` says was
-  shadowed (dim) and the errors it draws, by the rule the Rust prompt
-  followed: standard output a terminal, `NO_COLOR` and `CLICOLOR` heeded.
-  `CLICOLOR_FORCE` colours all of it wherever it goes, and `NO_COLOR` still
-  wins. Into a pipe or a file it is plain text, as before.
+  entry binds (the name bold, its type cyan, a keyword bold magenta), `:time`
+  (the total bold, its parts dim), what `:module` says was shadowed (dim) and
+  the errors it draws, by the rule the Rust prompt followed: standard output
+  a terminal, `NO_COLOR` and `CLICOLOR` heeded. Into a pipe or a file it is
+  plain text, as before, unless `CLICOLOR_FORCE` is set: that colours all of
+  it wherever it goes, and `NO_COLOR` still wins over it. The language server
+  and the debug adapter never colour what they write, nor do the runs they
+  start, whatever the environment says.
 
 - `meadowup`, since it installs Idyll and keeps toolchains side by side:
   - Making an installed meadow the default (`meadowup install <version>`

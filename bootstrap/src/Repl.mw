@@ -843,7 +843,10 @@ fun runOn (s : Session) (h : Host) (program : String) (t0 : Int) (checked : Int)
        [
          said,
          Spoken.ToOut
-           "time: ${duration (checked + compiled + run)} (check ${duration checked}, compile ${duration compiled}, run ${duration run})"
+           (timing
+              s.colour
+              (duration (checked + compiled + run))
+              "check ${duration checked}, compile ${duration compiled}, run ${duration run}")
        ]
 
 -- The back end, loaded the first time it is wanted: `meadow-host`'s
@@ -991,8 +994,17 @@ fun onCek (s : Session) (k : Kept) (e : Export) (checked : Int) (timed : Bool) =
            [
              said,
              Spoken.ToOut
-               "time: ${duration (checked + t2 - t0)} (check ${duration checked}${if getRef s.engine == "cek" then "" else ", compile ${duration (t1 - t0)}"}, run ${duration (t2 - t1)})"
+               (timing
+                  s.colour
+                  (duration (checked + t2 - t0))
+                  "check ${duration checked}${if getRef s.engine == "cek" then "" else ", compile ${duration (t1 - t0)}"}, run ${duration (t2 - t1)}")
            ]
+
+-- `time: 12.3ms (check 1.20ms, compile 3.45ms, run 7.65ms)`: the whole
+-- entry, then its parts -- coloured where `on` as the Rust prompt's
+-- `timing_line` is, the total bold and the parts dim.
+fun timing (on : Bool) (total : String) (parts : String) : String =
+  "${paint on "1" "time: ${total}"} ${paint on "2" "(${parts})"}"
 
 -- A time in nanoseconds as the Rust prompt writes one: three figures and
 -- its unit, `3.36ms`, `268µs` (`runtime::format_duration`).

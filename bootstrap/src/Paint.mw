@@ -29,7 +29,7 @@ use Std.Collections.Vector as V
 use Std.String as S
 use Std.Char as C
 use Std.Maybe.Maybe.*
-use Std.Process (Process, isTerminal, getEnv)
+use Std.Process (Process, isTerminal, getEnv, setEnv, removeEnv)
 
 -- --- whether there is colour -----------------------------------------------------
 
@@ -51,6 +51,14 @@ use Std.Process (Process, isTerminal, getEnv)
       and (match getEnv "CLICOLOR" with
        | Just v -> v != "0"
        | None -> True)
+
+-- No colour from here on, for this process and for every run it starts:
+-- what a language server or a debug adapter writes goes to an editor, and
+-- so does what the runs it starts write -- a build's error, drawn, becomes
+-- a message the editor shows -- and an editor draws no escapes.
+@pub fun noColourFromHere () : () ! { Process | e } =
+  let a = removeEnv "CLICOLOR_FORCE" in
+  setEnv ("NO_COLOR", "1")
 
 -- A variable set as such a flag is: to something, and not to `0`.
 fun envFlag (name : String) : Bool ! { Process | e } =
@@ -143,8 +151,9 @@ fun kindOf (s : Severity) : ReportKind =
 -- --- a type, as the prompt shows one ---------------------------------------------
 
 -- `name : scheme`, as the Rust prompt says what an entry bound: the name
--- bold, and every capitalised word of the type -- a type's name, whatever
--- else is spelled so -- in cyan.
+-- bold, every capitalised word of the type -- a type's name, whatever else
+-- is spelled so -- in cyan, and a keyword bold magenta. `forall` is no
+-- keyword to the lexer, and stays as it is, as it did.
 @pub fun signature (on : Bool) (name : String) (scheme : String) : String =
   if not on then "${name} : ${scheme}" else "${paint on "1" name} : ${typeColoured scheme}"
 
@@ -161,9 +170,24 @@ fun typeColoured (scheme : String) : String =
         (let rec stop j = if j < n and word (V.getOr ' ' cs j) then stop (j + 1) else j in
          let k = stop (i + 1) in
          let w = S.fromChars (V.drop (V.take cs k) i) in
-         go k (V.pushBack acc (if C.isUpper c then paint True "36" w else w)))
+         go
+           k
+           (V.pushBack
+              acc
+              (if C.isUpper c then paint True "36" w
+               else if V.elem w keywords then paint True "1;35" w
+               else w)))
       else go (i + 1) (V.pushBack acc (C.toString c))
   in go 0 []
+
+-- What the language server calls a keyword (`meadow-lsp`'s `tokens.rs`), and
+-- so the Rust prompt coloured as one.
+def keywords : [String] =
+  [
+    "mod", "use", "def", "fun", "let", "in", "match", "with", "if", "then", "else", "data",
+    "record", "effect", "handle", "type", "trait", "impl", "where", "infix", "infixl", "infixr",
+    "as", "and", "or"
+  ]
 
 -- --- tests -----------------------------------------------------------------------
 
@@ -179,6 +203,12 @@ use Std.Test (assertEq)
   let a = assertEq (drawn False "m.mw" t ds) (renderAll "m.mw" t ds) "the same drawing" in
   let b = assertEq (S.contains "\u{1b}[31m" (drawn True "m.mw" t ds)) True "the span red" in
   assertEq (S.contains "\u{1b}[33m" (drawn True "m.mw" t ds)) True "the other label yellow"
+
+@test fun aSignatureColoursItsKeywordsAsKeywords () =
+  assertEq
+    (signature True "f" "forall a. a -> a ! { e }")
+    "\u{1b}[1mf\u{1b}[0m : forall a. a -> a ! { e }"
+    "`forall` is a name to the lexer"
 
 @test fun aSignatureColoursItsTypes () =
   let a =

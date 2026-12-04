@@ -88,7 +88,7 @@ use Std.Console (writeOutput, writeError)
 use Std.Exn (catch)
 use Lingua.Query (QueryError)
 use Std.Process (exit, getEnv)
-use MeadowBoot.Paint (status, note, errorLine, warningLine, invalidValue)
+use MeadowBoot.Paint (status, note, errorLine, warningLine, invalidValue, noColourFromHere)
 use Std.Process as Proc
 use Std.Ffi as Ffi
 use Std.Ffi (Arg)
@@ -601,10 +601,12 @@ fun run (every : CliOptions) (cli : Cli) =
   -- `--check`, and for the server where `--fetch` says so.
   | Cli.Lsp r ->
       let fetching = fetchingTold resolving (r.fetch or not (V.isEmpty r.check)) in
-      if V.isEmpty r.check then serveServer () else exit (checkPaths (V.append r.check r.more))
+      if V.isEmpty r.check then (let quiet = noColourFromHere () in serveServer ())
+      else exit (checkPaths (V.append r.check r.more))
   -- And so is the debug adapter (`Dap`), whose builds fetch as a build does.
   | Cli.Dap ->
       let fetching = fetchingTold resolving True in
+      let quiet = noColourFromHere () in
       debugAdapter ()
   | Cli.Units r -> finish (V.foldl (\ok root -> unitsBuilt root and ok) True r.roots)
   -- `dis` is this compiler's build, listed by the back end.
@@ -1084,9 +1086,7 @@ fun runtimeTold (b : CliBuild) =
         (match nurseryBytes size with
          | Ok bytes -> Proc.setEnv ("MEADOW_GC_NURSERY", show (bytes / 8))
          | Err why ->
-             (let u =
-                writeError (invalidValue size "--nursery <SIZE>" ": ${why}")
-              in exit 2))
+             (let u = writeError (invalidValue size "--nursery <SIZE>" ": ${why}") in exit 2))
   in if b.leaks then Proc.setEnv ("MEADOW_SILO_LEAKS", "1") else ()
 
 -- `--nursery`'s size in bytes: `8M`, `512K`, `1G`, or bytes, from 256K to
