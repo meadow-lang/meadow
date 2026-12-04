@@ -65,7 +65,10 @@
 --   `-a`, `a :: b`, `a and b` -- but `-5` is a literal, and no call. `x |> f`
 --   is the call `f x`, `x` at 0. A constructor given its fields is a call. A
 --   call's own span is always one of `exprs`, whose type is what the call
---   answers.
+--   answers; no two calls have one span; and a call's callee and arguments
+--   are inside its span, none of them all of it -- what a macro writes over
+--   one span of the source is the first call there, and what is no call as
+--   written is left out.
 -- * `exprs`: each expression's type after inference, in the order of where
 --   they start, the outer of two that start together first. Two expressions
 --   over the same bytes are one, the outer: `(e)` is `e`. What the compiler
@@ -90,7 +93,11 @@
 --   over effects `e`, over rows `r`, over numbers `n` -- afresh in each
 --   top-level declaration, the same variable the same name throughout it.
 --   The members of a `trait` or an `impl` are each named on their own: one
---   letter in two of them need not be one variable. An effect is written as
+--   letter in two of them need not be one variable. So are the two halves of
+--   a `pattern` synonym's own declaration, which the compiler makes two
+--   bindings of -- its matcher and its builder -- and where one is used, as
+--   a pattern, what is typed is the pattern, not the matcher the compiler
+--   applies. An effect is written as
 --   a signature writes it, `Int ! { Fs | e }`; an arrow's effect that
 --   nothing else names is left off; and an arrow whose result is an arrow
 --   with an effect, and which has an effect itself, brackets its result,
@@ -149,41 +156,71 @@ use Std.Sort (sortOn, stableSortBy)
 @pub fun studiedText (text : String) : String = fst (studiedParts text)
 
 -- `text` as its package is studied for its types, and the bytes of it that
--- were blanked: each top-level part of it that the lexer or the parser finds
--- something wrong in blanked -- every byte a space but a line's end -- so
--- that the rest parses, and is where it was.
+-- were blanked: each top-level part of it that something is wrong in
+-- blanked -- every byte a space but a line's end -- so that the rest
+-- parses, and is where it was.
 --
--- A part is blanked for what is wrong inside it. A problem said where a part
--- begins -- or between two -- may be the part before's, which the parser
--- found was not done only there, or the part's own, which begins wrong: the
--- part before is blanked on trial, and if the problem is still there in the
--- next round, that part is given back and the part that begins there is
--- blanked instead. So a part ends up blanked only where blanking it was
--- what put the text right. What is still wrong after a few rounds is all
--- blanked. Each round is one parse and one walk along the parts and the
--- problems, both in order: however many problems there are, the time is
--- the parse's.
-@pub fun studiedParts (text : String) : (String, [(Int, Int)]) = blankedFrom text 0 [] H.empty
+-- Which part a problem is in is asked of each part alone: a declaration
+-- parses as itself whatever is around it, so a part that does not parse on
+-- its own is a broken one, and one that does is not -- however far from it
+-- the parser said what was wrong, which is often where the part after
+-- begins, or the end of the text. Blanking each broken part, and what is no
+-- declaration at all, puts the text right; each part is parsed once, so the
+-- time is about that of a parse of the whole.
+--
+-- Should something still be wrong, rounds follow, as a fallback: a part is
+-- blanked for what is wrong inside it; for a problem said where a part
+-- begins, or between two, the part before is blanked on trial, and given
+-- back -- the part beginning there blanked instead -- if the problem is
+-- still there in the next round, or once everything is right, if it is
+-- right without it (`restored`). What is still wrong after a few rounds is
+-- all blanked.
+@pub fun studiedParts (text : String) : (String, [(Int, Int)]) =
+  match treeAndProblems text with
+  | (g, parsedWrong) ->
+      if V.isEmpty (syntaxErrors text parsedWrong) then (text, [])
+      else
+        let parts = partsOf g in
+        let broken =
+          V.concatMap
+            (\p ->
+              match p with
+              | (a, b, decl) ->
+                  if decl and parsesAlone (stringSlice text a b) then [] else [(a, b)])
+            parts
+        in blankedFrom text parts 0 broken H.empty
 
--- Round `round` of `studiedParts` on `text`: `firm` the parts blanked for
--- good so far, and `tried` those blanked on trial, by where the problem
--- that they were blanked for was said.
-fun blankedFrom (text : String) (round : Int) (firm : [(Int, Int)]) (tried : HashMap Int (Int, Int))
+-- Whether a part's text parses with nothing wrong, on its own.
+fun parsesAlone (part : String) : Bool =
+  match treeAndProblems part with
+  | (_, wrong) -> V.isEmpty (syntaxErrors part wrong)
+
+-- Round `round` of `studiedParts` on `text`, whose top-level parts are
+-- `parts`: `firm` the parts blanked for good so far, and `tried` those
+-- blanked on trial, by where the problem that they were blanked for was
+-- said. The parts are the text's own, as its tree has them, whatever
+-- blanking does to how the rest parses: blanking the part between an
+-- attribute and a declaration can make one part of the two, and blanking
+-- that would blank the declaration with the attribute.
+fun blankedFrom
+    (text : String)
+    (parts : [(Int, Int, Bool)])
+    (round : Int)
+    (firm : [(Int, Int)])
+    (tried : HashMap Int (Int, Int))
     : (String, [(Int, Int)]) =
   let n = stringByteLength text in
   let spans = merged n (V.append firm (H.values tried)) in
   let now = if V.isEmpty spans then text else blanked text spans in
   match treeAndProblems now with
-  | (g, parsedWrong) ->
+  | (_, parsedWrong) ->
       let wrong = syntaxErrors now parsedWrong in
-      if V.isEmpty wrong then (now, spans)
+      if V.isEmpty wrong then
+        (let trials = distinct (H.values tried) in restored text firm trials trials 0)
       else if round >= 5 then (let all = [(0, n)] in (blanked text all, all))
       else
-        let parts =
-          V.map
-            (\c -> (G.startAt g c, G.endAt g c, G.kindAt g c == NodeDecl))
-            (V.filter (\c -> G.kindAt g c != Unknown) (G.childSlots g 0))
-        in
+        let out = V.foldl (\h x -> H.insert x True h) H.empty (V.append firm (H.values tried)) in
+        let live = V.filter (\p -> match p with | (a, b, _) -> not (H.member (a, b) out)) parts in
         let own =
           V.concatMap
             (\e ->
@@ -191,10 +228,80 @@ fun blankedFrom (text : String) (round : Int) (firm : [(Int, Int)]) (tried : Has
                | (from, to, _) -> if to > from then [(from, to)] else []))
             wrong
         in (match brokenParts
-              parts
+              live
               (V.map (\e -> match e with | (from, _, _) -> from) wrong)
               tried with
-            | (hit, tried2) -> blankedFrom text (round + 1) (V.concat [firm, own, hit]) tried2)
+            | (hit, tried2) ->
+                blankedFrom text parts (round + 1) (V.concat [firm, own, hit]) tried2)
+
+-- The top-level parts of a tree: each one's span, and whether it is a
+-- declaration.
+fun partsOf (g : Tree) : [(Int, Int, Bool)] =
+  V.map
+    (\c -> (G.startAt g c, G.endAt g c, G.kindAt g c == NodeDecl))
+    (V.filter (\c -> G.kindAt g c != Unknown) (G.childSlots g 0))
+
+-- `spans` in order, each once.
+fun distinct (spans : [(Int, Int)]) : [(Int, Int)] =
+  snd
+    (V.foldl
+       (\acc x ->
+         match acc with
+         | (seen, out) -> if H.member x seen then acc else (H.insert x True seen, V.pushBack out x))
+       (H.empty, [])
+       (sortOn (\x -> x) spans))
+
+-- The text put right, its trials given back where they need not have been
+-- made: a trial is made for a problem said where a part begins, and the
+-- part blanked for good after it -- a bare `fun`, say -- can be what put
+-- that problem right too, as well as its own. So once nothing is wrong, the
+-- parts blanked on trial, `back`, are given back all at once, and each
+-- problem that brings is laid to the part given back that it is in, or
+-- else the last before it, which is blanked again; a few rounds, each one
+-- parse and one walk. A problem no part given back can answer for leaves
+-- every trial as it was.
+fun restored
+    (text : String)
+    (firm : [(Int, Int)])
+    (trials : [(Int, Int)])
+    (back : [(Int, Int)])
+    (round : Int)
+    : (String, [(Int, Int)]) =
+  let n = stringByteLength text in
+  let returned = V.foldl (\h x -> H.insert x True h) H.empty back in
+  let kept = V.filter (\x -> not (H.member x returned)) trials in
+  let spans = merged n (V.append firm kept) in
+  let now = if V.isEmpty spans then text else blanked text spans in
+  if V.isEmpty back then (now, spans)
+  else
+    let all = merged n (V.append firm trials) in
+    let asBefore = (blanked text all, all) in
+    match treeAndProblems now with
+    | (_, parsedWrong) ->
+        let wrong = syntaxErrors now parsedWrong in
+        if V.isEmpty wrong then (now, spans)
+        else if round >= 4 then asBefore
+        else
+          let starts = V.map fst back in
+          let blamed =
+            V.map
+              (\e ->
+                match e with
+                | (from, _, _) -> firstAtLeast starts (from + 1) 0 (V.len starts) - 1)
+              wrong
+          in if V.any (\k -> k < 0) blamed then asBefore
+             else
+               let again = V.foldl (\h k -> H.insert k True h) H.empty blamed in
+               restored
+                 text
+                 firm
+                 trials
+                 (V.map
+                    snd
+                    (V.filter
+                       (\x -> not (H.member (fst x) again))
+                       (V.zip (V.range 0 (V.len back)) back)))
+                 (round + 1)
 
 -- What each problem, the problems at `starts` in order, blanks for good,
 -- and what is blanked on trial after it: the part around a problem, for
@@ -1321,6 +1428,12 @@ fun through (text : String) (m : Meta) (name : Meta) : (Int, Int) =
       or (metaStart name > 0 and stringSlice text (metaStart name - 1) (metaStart name) == ".")
   in if inside and qualified then (metaStart m, metaEnd name) else (metaStart m, metaEnd m)
 
+-- Whether bytes `a` to `b` are inside a call's, `f` to `t`, and not all of
+-- it: what a macro wrote can make a call whose callee or argument is the
+-- whole of what it spans, which is no call written.
+fun strictlyIn (f : Int) (t : Int) (a : Int) (b : Int) : Bool =
+  f <= a and b <= t and not (a == f and b == t)
+
 fun spanned (span : (Int, Int)) (t : Type) : (Int, Int, Type) = (fst span, snd span, t)
 
 fun sameMeta (x : Meta) (y : Meta) : Bool = metaStart x == metaStart y and metaEnd x == metaEnd y
@@ -1471,6 +1584,11 @@ fun argOf (cx : Reading) (x : TypedExpr) : (Int, Int, Type) =
   match spanOf cx x with
   | (f, t) -> (f, t, typTypedExpr cx.a x)
 
+fun isMatcher (cx : Reading) (e : TypedExpr) : Bool =
+  match viewTypedExpr cx.a e with
+  | TypedExprView.Var v -> S.startsWith "$m" (binderName cx (typedRefId cx.a v.ref))
+  | _ -> False
+
 fun isPipe (cx : Reading) (params : [TypedPat]) : Bool =
   match only params with
   | Just p ->
@@ -1617,7 +1735,9 @@ fun walkPat (cx : Reading) (p : TypedPat) (w : Walk) : Walk =
                (typTypedPat a q)))
         w
         r.fields
-  | TypedPatView.View r -> walkPat cx r.pat (walkExpr cx r.fn w)
+  -- A pattern synonym used is a view of its matcher, `$m…`: the compiler's,
+  -- not an expression written, and not answered.
+  | TypedPatView.View r -> walkPat cx r.pat (if isMatcher cx r.fn then w else walkExpr cx r.fn w)
   | _ -> w
 
 -- --- expressions and calls -------------------------------------------------------
@@ -1698,10 +1818,12 @@ fun callsOf (fs : FileSyntax) (w : Walk) (exprs : [(Int, Int, Int)]) (jobs : [Jo
             H.member (f, t) spans
               and isSpan fs.text cf ct
               and shaped fs cf ct
+              and strictlyIn f t cf ct
               and V.all
                 (\x ->
                   match x with
-                  | (af, at, _) -> isSpan fs.text af at and shaped fs af at)
+                  | (af, at, _) ->
+                      isSpan fs.text af at and shaped fs af at and strictlyIn f t af at)
                 args)
       (V.map
          (\c ->
@@ -1722,12 +1844,24 @@ fun callsOf (fs : FileSyntax) (w : Walk) (exprs : [(Int, Int, Int)]) (jobs : [Jo
                     )))
          w.calls)
   in
+  -- One call a span: what a macro wrote can apply several things over the
+  -- one span of its call; the first, the outermost, stands for them.
+  let once =
+    snd
+      (V.foldl
+         (\acc c ->
+           match (acc, c) with
+           | ((seen, out), (f, t, _, _, _)) ->
+               if H.member (f, t) seen then acc else (H.insert (f, t) True seen, V.pushBack out c))
+         (H.empty, [])
+         kept)
+  in
   let ordered =
     V.map
       snd
       (sortOn
          (\p -> match snd p with | (f, t, _, _, _) -> (f, 0 - t, fst p))
-         (V.zip (V.range 0 (V.len kept)) kept))
+         (V.zip (V.range 0 (V.len once)) once))
   in V.foldl
        (\acc c ->
          match (acc, c) with

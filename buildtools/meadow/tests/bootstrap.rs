@@ -6832,11 +6832,33 @@ fun main () =
                 problems.push(format!("an expression with no type: {e}"));
             }
         }
+        let mut calls = HashSet::new();
         for c in arr("calls") {
             if span_ok("a call", &c["span"], false, &mut problems)
                 && !exprs.contains(&span_of(&c["span"]).unwrap())
             {
                 problems.push(format!("a call that is no expression: {c}"));
+            }
+            // One call a span; what it applies and to what inside it, and
+            // none of them all of it.
+            let whole = span_of(&c["span"]);
+            if let Some(w) = whole
+                && !calls.insert(w)
+            {
+                problems.push(format!("two calls over one span: {c}"));
+            }
+            let inside = |x: &Value| {
+                matches!((whole, span_of(x)), (Some(w), Some(p))
+                    if w.0 <= p.0 && p.1 <= w.1 && p != w)
+            };
+            if !inside(&c["callee"])
+                || c["args"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|a| !inside(&a["span"]))
+            {
+                problems.push(format!("a call whose parts are not inside it: {c}"));
             }
             node_ok("a call", &c["span"], &mut problems);
             if span_ok("a callee", &c["callee"], false, &mut problems) {
@@ -7407,6 +7429,186 @@ fun answered = handle asked () with { ask u k -> k 1 }
                 .all(|r| !(ask.0..ask.1).contains(&span_of(&r["span"]).unwrap().0)),
             "a declaration's own name among the uses: {refs:?}"
         );
+    }
+
+    /// Broken lines, for the declarations around them: a bare keyword, an
+    /// unfinished binding, a `match` with no arms, brackets left open.
+    const BROKEN: &[&str] = &[
+        "fun typing",
+        "fun t x =",
+        "fun t x = (1 +",
+        ")",
+        "]",
+        "}",
+        "data T =",
+        "fun t : Int ->",
+        "= 3",
+        "| x -> y",
+        "in",
+        "else 2",
+        "fun t x = [1, 2",
+        "record R = { a : Int,",
+        "fun t = if True then 1",
+        "fun t = match 1 with",
+        "@derive(",
+        "use Std.",
+        "fun",
+        "fun t x = x +\n  ",
+        "effect E {",
+        "trait Tr a {",
+        "def",
+        "fun t = \"unterminated",
+        "fun t = (",
+        "fun t = 1 2 )",
+        "$$",
+        "fun t = \\x ->",
+        "let x = 1",
+    ];
+
+    /// A source of good declarations, `okN`, and broken lines between them,
+    /// from `seed`: always ending in a good one.
+    fn mixed(seed: &mut u64) -> String {
+        let mut next = |n: u64| {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed % n
+        };
+        let mut parts = Vec::new();
+        let mut k = 0;
+        for _ in 0..3 + next(7) {
+            if next(2) == 0 {
+                parts.push(format!("fun ok{k} = {k}"));
+                k += 1;
+            } else {
+                parts.push(BROKEN[next(BROKEN.len() as u64) as usize].to_string());
+            }
+        }
+        parts.push(format!("fun ok{k} = {k}"));
+        parts.join("\n\n") + "\n"
+    }
+
+    /// Each good declaration of `source` -- `okN`, a node of its own with no
+    /// node the parser skipped in it and nothing said wrong in it, nor where
+    /// it ends, which is where the parser finds a declaration unfinished --
+    /// that has no type.
+    fn untyped_good(dir: &Path, path: &Path) -> Vec<String> {
+        fn skipped(v: &Value) -> bool {
+            v["kind"] == "ErrorNode" || v["children"].as_array().into_iter().flatten().any(skipped)
+        }
+        let v = types_of(dir, path);
+        let tree = syntax_of(dir, path);
+        let errors: Vec<usize> = v["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| span_of(&e["span"]).map(|s| s.0))
+            .collect();
+        let mut bad = Vec::new();
+        for c in tree["tree"]["children"].as_array().into_iter().flatten() {
+            let id = c["id"].as_str().unwrap_or("");
+            let Some((a, b)) = span_of(&c["span"]) else {
+                continue;
+            };
+            if !id.starts_with("value:ok")
+                || skipped(c)
+                || errors.iter().any(|e| a <= *e && *e <= b)
+            {
+                continue;
+            }
+            let typed = v["decls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| span_of(&d["span"]) == Some((a, b)) && d["type"].is_string());
+            if !typed {
+                bad.push(id.to_string());
+            }
+        }
+        bad
+    }
+
+    /// Whatever is broken around them, the declarations that parse are
+    /// typed: a trial blanking of the part before a problem is given back
+    /// where blanking something else put it right. Over sources made from
+    /// fixed seeds, and those that once lost a good declaration.
+    #[test]
+    fn every_good_declaration_around_broken_lines_is_typed() {
+        let dir = meadow_scratch::scratch!("meadowboot-types-mixed-{}", std::process::id());
+        let mut sources: Vec<String> = vec![
+            "fun ok0 = 1\n\nfun ok1 = ok0\n\nfun\n".to_string(),
+            "fun ok0 x = x + 1\n\nfun ok1 = ok0 2\n\ndef\n\nfun ok2 = ok1 + 1\n".to_string(),
+            "fun ok0 = 1\n\nfun\n\nfun ok1 = ok0\n".to_string(),
+            "fun ok0 = 0\n\nfun t = match 1 with\n\nin\n\nfun\n\nfun ok2 = 2\n".to_string(),
+            (0..12)
+                .map(|n| format!("fun ok{n} = {n}\n\nfun\n\n"))
+                .collect::<String>()
+                + "fun ok12 = 12\n",
+        ];
+        for mut seed in [1u64, 2, 3] {
+            seed = seed.wrapping_mul(0x9E3779B97F4A7C15) | 1;
+            for _ in 0..20 {
+                sources.push(mixed(&mut seed));
+            }
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let found = std::sync::Mutex::new(Vec::<String>::new());
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(src) = sources.get(i) else { break };
+                        let path = dir.join(format!("Mixed{i}.mw"));
+                        std::fs::write(&path, src).expect("a file");
+                        let bad = untyped_good(&dir, &path);
+                        if !bad.is_empty() {
+                            found
+                                .lock()
+                                .unwrap()
+                                .push(format!("{bad:?} untyped in:\n{src}"));
+                        }
+                    }
+                });
+            }
+        });
+        let found = found.into_inner().unwrap();
+        assert!(
+            found.is_empty(),
+            "{} of {} sources:\n\n{}",
+            found.len(),
+            sources.len(),
+            found.join("\n")
+        );
+    }
+
+    /// What a macro writes over one span is one call there, its callee and
+    /// arguments inside it; and a pattern synonym used is no expression of
+    /// its matcher's.
+    #[test]
+    fn a_macro_s_calls_and_a_synonym_s_matcher_are_not_written_ones() {
+        let dir = meadow_scratch::scratch!("meadowboot-types-macro-{}", std::process::id());
+        let src = "\
+macro twice
+  | ($f : expr, $x : expr) -> { let go n = $f ($f n) in go $x }
+
+pattern Pair x y = (x, y)
+
+fun inc x = x + 1
+
+fun s3 = twice!(inc, (5))
+
+fun s5 p = match p with | Pair a b -> a + b
+";
+        let path = package(&dir, "mac", src);
+        let v = types_of(&dir, &path);
+        let pair = src.rfind("Pair").unwrap();
+        for e in v["exprs"].as_array().unwrap() {
+            assert!(
+                span_of(&e["span"]) != Some((pair, pair + 4)),
+                "the matcher as an expression: {e}"
+            );
+        }
     }
 
     /// A part that does not parse is blanked, and only it: the declaration
