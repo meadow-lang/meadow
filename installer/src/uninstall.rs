@@ -226,7 +226,9 @@ fn clear_bin(home: &Path, out: &mut Cleared) -> Result<(), String> {
                 unlink(&path, &shown, out)?;
             } else if meta.is_file() {
                 if aside {
-                    crate::toolchain::remove(&path);
+                    // What could not be taken away is still in `bin`, and
+                    // named with what the home is left holding.
+                    let _ = crate::toolchain::remove(&path);
                 } else {
                     let _ = std::fs::remove_file(&path);
                 }
