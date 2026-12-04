@@ -7614,7 +7614,8 @@ fun s5 p = match p with | Pair a b -> a + b
     /// A part that does not parse is blanked, and only it: the declaration
     /// after a problem said where it begins is typed, and what used the part
     /// blanked is not said to use what is not there. And a source of many
-    /// problems is answered about as fast as its tree is.
+    /// problems is answered in time proportional to its tree, not to the
+    /// square of its problems.
     #[test]
     fn a_parse_error_blanks_only_its_own_part() {
         let dir = meadow_scratch::scratch!("meadowboot-types-blank-{}", std::process::id());
@@ -7670,8 +7671,13 @@ fun usesBroken = broken 1
         let w = json_of(&out, "many problems");
         assert_eq!(w["errors"].as_array().unwrap().len(), 20000);
         assert_eq!(decl(&w, "value:ok")["type"], "n");
+        // Recovery that went back over the parts already read would take
+        // minutes here; a loaded runner only stretches every run alike, and
+        // once took 33s for what the bound before this one allowed 32s, with
+        // a one-line file taking 22s of it. So the bound is twice the work
+        // of a small file and the tree, with room besides.
         assert!(
-            typed < small + syntax * 5 + Duration::from_secs(5),
+            typed < (small + syntax * 5) * 2 + Duration::from_secs(20),
             "{typed:?} to type, where the tree took {syntax:?} and a small file {small:?}"
         );
     }
