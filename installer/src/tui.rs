@@ -6,15 +6,24 @@
 //! │ meadow  follows stable                                            │
 //! │ > * stable-0.5.0                          0.5.0                   │
 //! │     nightly-2026-11-28-84c9bd8            nightly 2026-11-28 84c… │
+//! │     language server: meadow lsp   VS Code: extension 0.5.0        │
 //! │ idyll  follows stable                                             │
 //! │     nothing installed: press i                                    │
+//! │     no language server: press e   VS Code: no extension: press e  │
 //! └───────────────────────────────────────────────────────────────────┘
 //! ┌ installing idyll stable ──────────────────────────────────────────┐
 //! │ info: latest release is 0.1.0-alpha                               │
 //! │ [██████████████████████            ]   9.1 MiB / 12.4 MiB  73 %   │
 //! └───────────────────────────────────────────────────────────────────┘
-//!  ↑↓ move  i install  u update  d default  x remove  r refresh  ? help  q quit
+//!  ↑↓ move  i install  u update  d default  x remove  e VS Code  r refresh  ? help  q quit
 //! ```
+//!
+//! Each language's last line says whether its language server is there
+//! (`meadow lsp`, `idyll lsp`: it comes with the toolchain in `bin`) and
+//! which version of its VS Code extension the editor has, as `code
+//! --list-extensions` says, asked once the window is open. `e` installs the
+//! extension, and Meadow's theme if chosen, as `meadowup vscode` does --
+//! the toolchain first, where it is not installed, for its server.
 //!
 //! What it changes it changes through [`Manager`], exactly as the command
 //! line does, on a thread of its own so that the window keeps drawing while
@@ -30,6 +39,7 @@
 use crate::lang::Lang;
 use crate::release::{Download, GitHub, Releases};
 use crate::toolchains::{self, Build, Manager, Note, Request};
+use crate::vscode::{self, Editors};
 use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -53,6 +63,8 @@ pub enum Op {
     Default { lang: Lang, name: String },
     /// `meadowup remove <lang> <name>`.
     Remove { lang: Lang, name: String },
+    /// `meadowup vscode <lang> [--theme]`.
+    Vscode { lang: Lang, theme: bool },
 }
 
 impl Op {
@@ -66,21 +78,33 @@ impl Op {
             Op::Update { lang } => format!("updating {}", lang.name()),
             Op::Default { lang, name } => format!("making {name} the default {}", lang.name()),
             Op::Remove { lang, name } => format!("removing {} {name}", lang.name()),
+            Op::Vscode { lang, theme } => format!(
+                "installing the VS Code extension for {}{}",
+                lang.name(),
+                if *theme { ", and the theme" } else { "" }
+            ),
         }
     }
 
+    /// Whether it may install a toolchain: `vscode` does, where the
+    /// language's is not there to run its server.
     fn installs(&self) -> bool {
-        matches!(self, Op::Install { .. } | Op::Update { .. })
+        matches!(
+            self,
+            Op::Install { .. } | Op::Update { .. } | Op::Vscode { .. }
+        )
     }
 }
 
 /// What an install does beyond the toolchain, as the command line's does:
 /// put this meadowup in `bin` where the release brought none, and `bin` on
-/// the PATH. Neither, in a test.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// the PATH. Neither, in a test. And where a VS Code extension is handed to
+/// an editor's command line: in a test, never the machine's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finish {
     pub place_self: bool,
     pub modify_path: bool,
+    pub editors: Editors,
 }
 
 /// Make the change `op` to `home`, for `target`, telling `say` what is
@@ -117,7 +141,7 @@ pub fn perform(
                     let was_first = first(*lang);
                     let out = m.install(&req)?;
                     drop(m);
-                    installed(home, *lang, out, false, was_first, finish, &mut note)
+                    installed(home, *lang, out, false, was_first, &finish, &mut note)
                 }
                 Op::Update { lang } => {
                     let req = Request {
@@ -127,7 +151,7 @@ pub fn perform(
                     let was_first = first(*lang);
                     let out = m.install(&req)?;
                     drop(m);
-                    installed(home, *lang, out, true, was_first, finish, &mut note)
+                    installed(home, *lang, out, true, was_first, &finish, &mut note)
                 }
                 Op::Default { lang, name } => {
                     m.set_default(*lang, name)?;
@@ -136,6 +160,35 @@ pub fn perform(
                 Op::Remove { lang, name } => {
                     m.remove(*lang, name, false)?;
                     Ok(format!("removed {} {name}", lang.name()))
+                }
+                Op::Vscode { lang, theme } => {
+                    // The extension runs the language's server, which comes
+                    // with its toolchain: installed first, where it is not.
+                    let mut said = Vec::new();
+                    drop(m);
+                    if first(*lang) {
+                        note(Note::Info(format!(
+                            "{0} is not installed: installing it first, for `{0} lsp`, \
+                             the language server",
+                            lang.name()
+                        )));
+                        let mut m = Manager::new(home.to_path_buf(), target, releases, &mut note);
+                        let out = m.install(&Request::new(*lang))?;
+                        drop(m);
+                        said.push(installed(
+                            home, *lang, out, false, true, &finish, &mut note,
+                        )?);
+                    }
+                    let editor = finish.editors.find();
+                    said.push(vscode::install(
+                        home,
+                        releases,
+                        *lang,
+                        *theme,
+                        editor.as_ref(),
+                        &mut note,
+                    )?);
+                    Ok(said.join("\n"))
                 }
             }
         },
@@ -151,7 +204,7 @@ fn installed(
     out: toolchains::Outcome,
     updating: bool,
     first: bool,
-    finish: Finish,
+    finish: &Finish,
     note: &mut dyn FnMut(Note),
 ) -> Result<String, String> {
     let name = lang.name();
@@ -222,15 +275,36 @@ enum Row {
     Build(Build),
     /// A language with nothing installed.
     Nothing(Lang),
+    /// A language's last line: whether its language server is in `bin`,
+    /// and what of its VS Code extension the editor has.
+    Editor {
+        lang: Lang,
+        server: bool,
+    },
 }
 
 impl Row {
     fn lang(&self) -> Lang {
         match self {
-            Row::Lang { lang, .. } | Row::Nothing(lang) => *lang,
+            Row::Lang { lang, .. } | Row::Nothing(lang) | Row::Editor { lang, .. } => *lang,
             Row::Build(b) => b.lang,
         }
     }
+}
+
+/// What the editor has of the extensions, as far as is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Extensions {
+    /// Not known yet: the editor is being asked.
+    Asking,
+    /// No editor command was found.
+    NoEditor,
+    /// What the editor called `editor` has installed: each extension and
+    /// its version; `None` where it would not say.
+    Listed {
+        editor: &'static str,
+        list: Option<Vec<(String, String)>>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,9 +332,16 @@ enum Mode {
     },
     /// Asking before a change that takes something away.
     Confirm(Op),
+    /// Choosing what of VS Code's to install for `lang`: [`VSCODE_CHOICES`].
+    Vscode {
+        lang: Lang,
+        choice: usize,
+    },
 }
 
 const CHOICES: [&str; 3] = ["stable", "nightly", "a version or tag: "];
+
+const VSCODE_CHOICES: [&str; 2] = ["the extension", "the extension and the Meadow theme"];
 
 /// The most of the log kept.
 const LOG: usize = 500;
@@ -281,6 +362,10 @@ pub struct App {
     /// Asked twice: quit now, leaving it part way.
     stopped: bool,
     quit: bool,
+    /// What the editor has of the extensions.
+    extensions: Extensions,
+    /// A change to the extensions is over: the editor is to be asked again.
+    relist: bool,
 }
 
 impl App {
@@ -297,6 +382,8 @@ impl App {
             quitting: false,
             stopped: false,
             quit: false,
+            extensions: Extensions::Asking,
+            relist: false,
         };
         app.refresh();
         app.at = app.first_build().unwrap_or(0);
@@ -323,11 +410,17 @@ impl App {
                 self.rows.push(Row::Nothing(lang));
             }
             self.rows.extend(builds.into_iter().map(Row::Build));
+            self.rows.push(Row::Editor {
+                lang,
+                server: crate::bin_dir(&self.home).join(lang.exe()).is_file(),
+            });
         }
         let same = |r: &Row| match (&was, r) {
             (Some(Row::Build(a)), Row::Build(b)) => a.lang == b.lang && a.name == b.name,
             // A language's line, whatever channel it follows now.
             (Some(Row::Lang { lang: a, .. }), Row::Lang { lang: b, .. }) => a == b,
+            // And its editor's, whatever is installed now.
+            (Some(Row::Editor { lang: a, .. }), Row::Editor { lang: b, .. }) => a == b,
             (Some(a), b) => a == b,
             (None, _) => false,
         };
@@ -390,10 +483,24 @@ impl App {
         }
     }
 
+    /// What the editor has of the extensions, now it has said.
+    pub fn listed(&mut self, extensions: Extensions) {
+        self.extensions = extensions;
+    }
+
+    /// Whether the editor is to be asked again what it has, a change to the
+    /// extensions being over; asking only once.
+    pub fn take_relist(&mut self) -> bool {
+        std::mem::take(&mut self.relist)
+    }
+
     /// The running change is over.
     pub fn finished(&mut self, done: Result<String, String>) {
         self.download = None;
         let op = self.running.take();
+        if matches!(op, Some(Op::Vscode { .. })) {
+            self.relist = true;
+        }
         match done {
             // Not twice, where the change said it last already: `removed
             // meadow X`.
@@ -449,6 +556,7 @@ impl App {
                 KeyCode::Char('y' | 'Y') | KeyCode::Enter => self.start(op),
                 _ => None,
             },
+            Mode::Vscode { lang, choice } => self.choose_vscode(key, lang, choice),
         }
     }
 
@@ -544,6 +652,17 @@ impl App {
                 };
                 return self.start(op);
             }
+            KeyCode::Char('e') => {
+                let lang = self.selected()?.lang();
+                // Its server comes with its toolchain, which is installed
+                // first where it is not: not where it is not built.
+                let server = crate::bin_dir(&self.home).join(lang.exe()).is_file();
+                if !server && let Some(why) = self.target.and_then(|t| lang.unsupported(t)) {
+                    self.say(Level::Error, why);
+                    return None;
+                }
+                self.mode = Mode::Vscode { lang, choice: 0 };
+            }
             KeyCode::Char('x') | KeyCode::Delete => {
                 let Some(Row::Build(b)) = self.selected() else {
                     return None;
@@ -608,6 +727,24 @@ impl App {
         None
     }
 
+    fn choose_vscode(&mut self, key: KeyEvent, lang: Lang, choice: usize) -> Option<Op> {
+        let mut choice = choice;
+        match key.code {
+            KeyCode::Esc => return None,
+            KeyCode::Up => choice = choice.saturating_sub(1),
+            KeyCode::Down | KeyCode::Tab => choice = (choice + 1).min(VSCODE_CHOICES.len() - 1),
+            KeyCode::Enter => {
+                return self.start(Op::Vscode {
+                    lang,
+                    theme: choice == 1,
+                });
+            }
+            _ => {}
+        }
+        self.mode = Mode::Vscode { lang, choice };
+        None
+    }
+
     /// Draw it all.
     pub fn draw(&self, f: &mut Frame) {
         let log_height = 9.min(f.area().height / 2).max(3);
@@ -628,6 +765,7 @@ impl App {
                 choice,
                 typed,
             } => self.draw_install(f, *lang, *choice, typed),
+            Mode::Vscode { lang, choice } => self.draw_vscode(f, *lang, *choice),
             Mode::Confirm(op) => {
                 let area = centred(f.area(), 60, 5);
                 f.render_widget(Clear, area);
@@ -679,6 +817,15 @@ impl App {
                 Row::Nothing(_) => {
                     ListItem::new(Line::from("    nothing installed: press i").dim())
                 }
+                Row::Editor { lang, server } => {
+                    let server = if *server {
+                        format!("language server: {} lsp", lang.name())
+                    } else {
+                        "no language server: press e".to_string()
+                    };
+                    let line = format!("    {server}   {}", self.editor_said(*lang));
+                    ListItem::new(Line::from(line).dim())
+                }
                 Row::Build(b) => {
                     let mark = if b.default { "* " } else { "  " };
                     let mut said = b.describe();
@@ -706,6 +853,34 @@ impl App {
             .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
         let mut state = ListState::default().with_selected(Some(self.at));
         f.render_stateful_widget(list, area, &mut state);
+    }
+
+    /// What the editor has of `lang`'s extension, for its line.
+    fn editor_said(&self, lang: Lang) -> String {
+        match &self.extensions {
+            Extensions::Asking => "VS Code: asking...".to_string(),
+            Extensions::NoEditor => {
+                "no VS Code command found: e downloads the extension".to_string()
+            }
+            Extensions::Listed { editor, list: None } => {
+                format!("{editor}: would not list its extensions")
+            }
+            Extensions::Listed {
+                editor,
+                list: Some(list),
+            } => {
+                let mut has = vec![match vscode::version_installed(list, &vscode::of(lang)) {
+                    Some(v) => format!("extension {v}"),
+                    None => "no extension: press e".to_string(),
+                }];
+                if lang == Lang::Meadow
+                    && let Some(v) = vscode::version_installed(list, &vscode::THEME)
+                {
+                    has.push(format!("theme {v}"));
+                }
+                format!("{editor}: {}", has.join(", "))
+            }
+        }
     }
 
     fn draw_log(&self, f: &mut Frame, area: Rect) {
@@ -770,6 +945,10 @@ impl App {
                 "make this toolchain the default, the one on the PATH",
             ),
             ("x  Delete", "remove this toolchain"),
+            (
+                "e",
+                "install this language's VS Code extension, and its language server",
+            ),
             ("r", "read what is installed again"),
             ("q  Esc", "close"),
         ];
@@ -820,13 +999,43 @@ impl App {
         );
     }
 
+    fn draw_vscode(&self, f: &mut Frame, lang: Lang, choice: usize) {
+        let mut text: Vec<Line> = VSCODE_CHOICES
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let pointer = if i == choice { "> " } else { "  " };
+                let line = Line::from(vec![Span::raw(pointer), Span::raw(*c)]);
+                if i == choice { line.reversed() } else { line }
+            })
+            .collect();
+        text.push(Line::from(""));
+        if !crate::bin_dir(&self.home).join(lang.exe()).is_file() {
+            let first = format!(
+                "{} is installed first, for `{} lsp`",
+                lang.name(),
+                lang.name()
+            );
+            text.push(Line::from(first).dim());
+        }
+        text.push(Line::from("Enter  install     Esc  back").dim());
+        let area = centred(f.area(), 54, text.len() as u16 + 2);
+        f.render_widget(Clear, area);
+        f.render_widget(
+            Paragraph::new(text)
+                .block(Block::bordered().title(format!(" VS Code for {} ", lang.name()))),
+            area,
+        );
+    }
+
     fn hints(&self) -> &'static str {
         match self.mode {
             Mode::Browse => {
-                " ↑↓ move  i install  u update  d default  x remove  r refresh  ? help  q quit"
+                " ↑↓ move  i install  u update  d default  x remove  e VS Code  r refresh  ? help  q quit"
             }
             Mode::Help => " any key: back",
             Mode::Install { .. } => " ↑↓ choose  type a version  Enter install  Esc back",
+            Mode::Vscode { .. } => " ↑↓ choose  Enter install  Esc back",
             Mode::Confirm(_) => " y yes  any other key: no",
         }
     }
@@ -879,6 +1088,7 @@ fn spawn(home: &Path, op: Op, modify_path: bool) -> Working {
         let finish = Finish {
             place_self: true,
             modify_path,
+            editors: Editors::System,
         };
         let done = match crate::target_triple() {
             Err(e) if op.installs() => Err(e),
@@ -897,6 +1107,22 @@ fn spawn(home: &Path, op: Op, modify_path: bool) -> Working {
         let _ = tx.send(Msg::Done(done));
     });
     Working { rx, cancel }
+}
+
+/// Ask the editor, on a thread of its own, which extensions it has.
+fn list_extensions() -> mpsc::Receiver<Extensions> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let said = match vscode::editor() {
+            None => Extensions::NoEditor,
+            Some(e) => Extensions::Listed {
+                editor: e.name,
+                list: e.list().ok(),
+            },
+        };
+        let _ = tx.send(said);
+    });
+    rx
 }
 
 /// How long [`drain`] waits for the change to be over.
@@ -967,12 +1193,28 @@ pub fn run(home: &Path, modify_path: bool) -> Result<(), String> {
         format!("could not take over this terminal to draw in: {e}")
     })?;
     let mut working: Option<Working> = None;
+    // What the editor has of the extensions, asked while the window draws:
+    // its command line takes a second or so to say.
+    let mut listing = Some(list_extensions());
     let outcome = loop {
         // What has happened first, so that a key acts on what was drawn.
         if let Some(w) = &working
             && drain(&mut app, &w.rx, Wait::No)
         {
             working = None;
+        }
+        if app.take_relist() {
+            listing = Some(list_extensions());
+        }
+        if let Some(rx) = &listing {
+            match rx.try_recv() {
+                Ok(said) => {
+                    app.listed(said);
+                    listing = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => listing = None,
+            }
         }
         if app.stopped() {
             let doing = app.running.as_ref().map(Op::doing);

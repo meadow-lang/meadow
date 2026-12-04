@@ -204,6 +204,15 @@ last release is under _Unreleased_.
 
 ### Added
 
+- `meadowup vscode [meadow|idyll] [--theme]` sets up VS Code for a language:
+  its toolchain, which has the language server in it, if it is not installed,
+  then the extension from the release that toolchain came from (or the
+  channel's newest, if that release has none), installed with `code
+  --install-extension`. `--theme` adds the Meadow theme. If there is no `code`
+  (or `code-insiders`, `codium`, `cursor`), the `.vsix` is kept in
+  `~/.meadow/extensions` and meadowup says how to install it by hand. In
+  `meadowup tui`, each language says whether its language server and its
+  extension are installed, and `e` does the same.
 - `meadowup tui` shows the toolchains installed, each language's default
   marked, and installs, updates, sets the default and removes with a key:
   `i`, `u`, `d` and `x` (which asks first). It changes them as the

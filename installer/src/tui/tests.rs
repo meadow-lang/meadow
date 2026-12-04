@@ -11,6 +11,7 @@ const NIGHTLY: &str = "nightly 2026-11-28 84c9bd8";
 const NO_FINISH: Finish = Finish {
     place_self: false,
     modify_path: false,
+    editors: Editors::Nowhere,
 };
 
 fn fake() -> Fake {
@@ -563,4 +564,223 @@ fn a_wait_for_a_change_ends_when_its_time_is_up() {
         "{took:?}"
     );
     assert!(app.running.is_some());
+}
+
+#[test]
+fn e_offers_the_extension_or_the_theme_too_as_meadowup_vscode_does() {
+    let fake = fake();
+    let home = home_with_two(&fake);
+    let mut app = App::new(&home, Some(TARGET));
+    assert_eq!(press(&mut app, KeyCode::Char('e')), None);
+    assert_eq!(
+        app.mode,
+        Mode::Vscode {
+            lang: Lang::Meadow,
+            choice: 0
+        }
+    );
+    let text = screen(&app);
+    assert!(text.contains("VS Code for meadow"), "{text}");
+    assert!(
+        text.contains("the extension and the Meadow theme"),
+        "{text}"
+    );
+    assert!(text.contains("Enter install  Esc back"), "{text}");
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Some(Op::Vscode {
+            lang: Lang::Meadow,
+            theme: false
+        })
+    );
+    app.finished(Ok(String::new()));
+
+    press(&mut app, KeyCode::Char('e'));
+    press(&mut app, KeyCode::Down);
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Some(Op::Vscode {
+            lang: Lang::Meadow,
+            theme: true
+        })
+    );
+    assert_eq!(
+        app.running.as_ref().unwrap().doing(),
+        "installing the VS Code extension for meadow, and the theme"
+    );
+    app.finished(Ok(String::new()));
+
+    // On Idyll's lines, Idyll's; and Esc goes back.
+    app.at = app
+        .rows
+        .iter()
+        .position(|r| matches!(r, Row::Nothing(Lang::Idyll)))
+        .unwrap();
+    press(&mut app, KeyCode::Char('e'));
+    let text = screen(&app);
+    assert!(
+        text.contains("idyll is installed first, for `idyll lsp`"),
+        "{text}"
+    );
+    assert_eq!(press(&mut app, KeyCode::Esc), None);
+    assert_eq!(app.mode, Mode::Browse);
+    press(&mut app, KeyCode::Char('e'));
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Some(Op::Vscode {
+            lang: Lang::Idyll,
+            theme: false
+        })
+    );
+}
+
+#[test]
+fn each_language_says_whether_its_server_and_extension_are_there() {
+    let fake = fake();
+    let home = home_with_two(&fake);
+    let mut app = App::new(&home, Some(TARGET));
+    // Last of each language's lines.
+    let editor_rows: Vec<&Row> = app
+        .rows
+        .iter()
+        .filter(|r| matches!(r, Row::Editor { .. }))
+        .collect();
+    assert_eq!(
+        editor_rows,
+        [
+            &Row::Editor {
+                lang: Lang::Meadow,
+                server: true
+            },
+            &Row::Editor {
+                lang: Lang::Idyll,
+                server: false
+            }
+        ]
+    );
+    let text = screen(&app);
+    assert!(
+        text.contains("language server: meadow lsp   VS Code: asking..."),
+        "{text}"
+    );
+    assert!(text.contains("no language server: press e"), "{text}");
+
+    app.listed(Extensions::NoEditor);
+    assert!(screen(&app).contains("no VS Code command found: e downloads the extension"));
+
+    app.listed(Extensions::Listed {
+        editor: "VS Code",
+        list: Some(vec![
+            ("chrismcdearman.meadow".to_string(), "0.5.0".to_string()),
+            (
+                "ChrisMcDearman.meadow-theme".to_string(),
+                "0.5.0".to_string(),
+            ),
+        ]),
+    });
+    let text = screen(&app);
+    assert!(
+        text.contains("language server: meadow lsp   VS Code: extension 0.5.0, theme 0.5.0"),
+        "{text}"
+    );
+    assert!(text.contains("VS Code: no extension: press e"), "{text}");
+
+    app.listed(Extensions::Listed {
+        editor: "Cursor",
+        list: None,
+    });
+    assert!(screen(&app).contains("Cursor: would not list its extensions"));
+}
+
+#[test]
+fn the_keys_say_e_installs_the_extension() {
+    let home = scratch_dir("meadowup-tui-keys").unwrap();
+    let mut app = App::new(&home, Some(TARGET));
+    assert!(screen(&app).contains("e VS Code"));
+    press(&mut app, KeyCode::Char('?'));
+    let text = screen(&app);
+    assert!(
+        text.contains("install this language's VS Code extension, and its language server"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_editor_is_asked_again_once_the_extensions_have_changed() {
+    let home = scratch_dir("meadowup-tui-relist").unwrap();
+    let mut app = App::new(&home, Some(TARGET));
+    app.running = Some(Op::Update { lang: Lang::Meadow });
+    app.finished(Ok(String::new()));
+    assert!(!app.take_relist());
+    app.running = Some(Op::Vscode {
+        lang: Lang::Meadow,
+        theme: false,
+    });
+    app.finished(Err("no editor".to_string()));
+    assert!(app.take_relist());
+    assert!(!app.take_relist());
+}
+
+#[test]
+fn e_on_a_language_not_built_here_and_not_installed_is_refused() {
+    let home = scratch_dir("meadowup-tui-vscode-unsupported").unwrap();
+    let mut app = App::new(&home, Some("aarch64-pc-windows-msvc"));
+    app.at = app
+        .rows
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                Row::Editor {
+                    lang: Lang::Idyll,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert_eq!(press(&mut app, KeyCode::Char('e')), None);
+    assert_eq!(app.mode, Mode::Browse);
+    assert_eq!(app.log.last().unwrap().0, Level::Error);
+}
+
+#[test]
+fn an_editors_line_stays_selected_when_what_it_says_changes() {
+    let fake = fake();
+    let home = home_with_two(&fake);
+    let mut app = App::new(&home, Some(TARGET));
+    let at = app
+        .rows
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                Row::Editor {
+                    lang: Lang::Idyll,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    app.at = at;
+    // Idyll installed: its server is there now, and its toolchain's line
+    // takes the place of `nothing installed`.
+    let fake_idyll = Fake::new();
+    fake_idyll.idyll(
+        "v0.1.0-alpha",
+        "stable 0.1.0-alpha 2026-12-03 e680379",
+        None,
+    );
+    let op = Op::Install {
+        lang: Lang::Idyll,
+        wanted: None,
+    };
+    run(&home, &fake_idyll, op).0.unwrap();
+    app.refresh();
+    assert_eq!(
+        app.rows[app.at],
+        Row::Editor {
+            lang: Lang::Idyll,
+            server: true
+        }
+    );
 }

@@ -116,6 +116,8 @@ meadowup default meadow stable-0.4.0      # the meadow on the PATH
 meadowup remove meadow nightly-2026-11-28-84c9bd8
 meadowup update idyll                     # just Idyll
 meadowup show                             # what is installed, and where
+meadowup vscode                           # the VS Code extension, and its server
+meadowup vscode idyll                     # Idyll's; --theme adds Meadow's theme
 meadowup tui                              # the toolchains, in a window
 meadowup uninstall
 ```
@@ -124,8 +126,21 @@ meadowup uninstall
 of each marked, and changes them with a key: `i` installs a toolchain of the
 language selected (stable, nightly, or a version typed in), `u` updates it,
 `d` makes the toolchain selected the default and `x` removes it, after
-asking. It does what the commands above do, and draws a download's progress
-in its window.
+asking. Each language's last line says whether its language server is
+installed and which version of its VS Code extension the editor has, and `e`
+installs the extension, with Meadow's theme if you choose it. It does what
+the commands above do, and draws a download's progress in its window.
+
+`meadowup vscode [language]` sets up VS Code for a language. The language
+server is part of the toolchain (`meadow lsp`, `idyll lsp`), so if the
+language is not installed it is installed first, as `meadowup install` would.
+Then the extension is downloaded from the release the default toolchain came
+from, so the extension and the server it runs match (or, if that release has
+no extension, from the newest release of the channel followed), and handed to
+`code --install-extension`. `code-insiders`, `codium` and `cursor` are used if
+`code` is not found. If no editor command is found, the `.vsix` is kept in
+`~/.meadow/extensions` and meadowup says how to install it with *Extensions:
+Install from VSIX…*.
 
 **Toolchains side by side.** Each toolchain installed is kept in
 `~/.meadow/toolchains/<language>/<name>`, and the default one of each
@@ -598,6 +613,8 @@ code --install-extension editors/vscode-theme/meadow-theme-*.vsix
 
 Each release also attaches both `.vsix` files, and
 `scripts/install.sh --with-extension` builds and installs the two together.
+With Meadow installed by meadowup, `meadowup vscode --theme` installs the
+release's two (or press `e` in `meadowup tui`).
 
 The extension runs `meadow lsp`, and finds it on your `PATH`, then in
 `$MEADOW_HOME/bin`, `~/.cargo/bin` and `~/.meadow/bin` — the last three because

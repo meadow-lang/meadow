@@ -21,6 +21,8 @@
 //! meadowup show                 what is installed, and where
 //! meadowup which                the path to the meadow binary
 //! meadowup uninstall            remove it all and undo the PATH entry
+//! meadowup vscode               the VS Code extension, and the server it runs
+//! meadowup vscode idyll         Idyll's; `--theme` adds Meadow's theme
 //! meadowup tui                  install, update, default and remove, in a window
 //! ```
 //!
@@ -101,6 +103,12 @@ enum Command {
         lang: Lang,
     },
     Uninstall,
+    /// `vscode [lang] [--theme]`: the language's VS Code extension, and its
+    /// toolchain first if it is not installed, for the server it runs.
+    Vscode {
+        lang: Lang,
+        theme: bool,
+    },
     /// `tui`: the toolchains in a window, and keys to change them.
     Tui,
     Help,
@@ -122,6 +130,8 @@ struct Options {
     /// Take the binaries from this directory instead of fetching a release:
     /// what `scripts/install.sh` passes after building them from source.
     from: Option<PathBuf>,
+    /// `vscode --theme`: Meadow's theme too.
+    theme: bool,
 }
 
 fn run(argv: &[String]) -> Result<(), String> {
@@ -134,7 +144,8 @@ fn run(argv: &[String]) -> Result<(), String> {
     // takes the lock itself, as it takes the lock file away. Only an
     // install makes a home that is not there.
     let (changes, installs) = match &command {
-        Command::Install { .. } | Command::Update { .. } => (true, true),
+        // `vscode` installs the language's toolchain, where it is not.
+        Command::Install { .. } | Command::Update { .. } | Command::Vscode { .. } => (true, true),
         Command::Remove { .. } => (true, false),
         Command::Default { which, .. } => (which.is_some(), false),
         _ => (false, false),
@@ -158,6 +169,7 @@ fn run_in(command: Command, opts: &Options) -> Result<(), String> {
         Command::Show => show(opts),
         Command::Which { lang } => which(lang, opts),
         Command::Uninstall => uninstall(opts),
+        Command::Vscode { lang, theme } => vscode(lang, theme, opts),
         // It locks the home for each change it makes, not while it is open.
         Command::Tui => meadowup::tui::run(&opts.home, opts.modify_path),
         Command::Help => {
@@ -179,6 +191,7 @@ fn parse(argv: &[String]) -> Result<(Command, Options), String> {
         modify_path: true,
         home: PathBuf::new(),
         from: None,
+        theme: false,
     };
     let Some((command, rest)) = argv.split_first() else {
         return Ok((Command::Help, opts));
@@ -196,6 +209,7 @@ fn parse(argv: &[String]) -> Result<(Command, Options), String> {
             }
             "--force" => opts.force = true,
             "--no-modify-path" => opts.modify_path = false,
+            "--theme" if command == "vscode" => opts.theme = true,
             "--from" => {
                 opts.from = Some(PathBuf::from(
                     it.next()
@@ -246,6 +260,13 @@ fn parse(argv: &[String]) -> Result<(Command, Options), String> {
                 )
             })?;
             Command::Remove { lang, name }
+        }
+        "vscode" => {
+            at_most(0)?;
+            Command::Vscode {
+                lang: lang.unwrap_or(Lang::Meadow),
+                theme: opts.theme,
+            }
         }
         "which" => {
             at_most(0)?;
@@ -469,6 +490,31 @@ fn install(
             )
         );
     }
+    Ok(())
+}
+
+/// `meadowup vscode [lang] [--theme]`: the extension that runs `lang`'s
+/// language server, put in VS Code -- and `lang`'s toolchain installed
+/// first, as `meadowup install` installs it, where it is not in `bin`, for
+/// that server is part of it.
+fn vscode(lang: Lang, theme: bool, opts: &Options) -> Result<(), String> {
+    if !bin_dir(&opts.home).join(lang.exe()).is_file() {
+        ui::info(format!(
+            "{0} is not installed: installing it first, for `{0} lsp`, the language server",
+            lang.name()
+        ));
+        install(lang, None, false, opts)?;
+    }
+    let github = GitHub::new(&opts.home);
+    let editor = meadowup::vscode::editor();
+    let mut note = sayer();
+    let said =
+        meadowup::vscode::install(&opts.home, &github, lang, theme, editor.as_ref(), &mut note)?;
+    println!();
+    for line in said.lines() {
+        println!("  {line}");
+    }
+    println!();
     Ok(())
 }
 
@@ -779,8 +825,11 @@ fn help() {
     println!("  show         what is installed, and where");
     println!("  which        the path to the meadow binary, or `which idyll`");
     println!("  uninstall    remove everything and undo the PATH entry");
+    println!("  vscode       put a language's VS Code extension in VS Code, and the");
+    println!("               language's toolchain first, for the server it runs:");
+    println!("               `vscode`, `vscode idyll`; `--theme` adds Meadow's theme");
     println!("  tui          the toolchains in a window: install, update, set the");
-    println!("               default and remove with a key");
+    println!("               default and remove with a key, and the VS Code extensions");
     println!();
     println!("LANGUAGES");
     println!("  meadow       the default when none is named");
@@ -792,6 +841,7 @@ fn help() {
     println!("  --force              install again even if it is already here, or");
     println!("                       remove a meadow an installed Idyll needs");
     println!("  --no-modify-path     leave shell profiles and the registry alone");
+    println!("  --theme              with `vscode`: Meadow's colour theme too");
     println!();
     println!("`meadow` itself is the build system: `meadow build`, `meadow run`,");
     println!("`meadow add`, `meadow update`. This program only looks after which");
@@ -961,6 +1011,25 @@ mod tests {
     }
 
     #[test]
+    fn vscode_names_a_language_or_is_meadows_and_takes_the_theme() {
+        let vscode = |lang, theme| Ok(Command::Vscode { lang, theme });
+        assert_eq!(cmd(&["vscode"]), vscode(Lang::Meadow, false));
+        assert_eq!(cmd(&["vscode", "idyll"]), vscode(Lang::Idyll, false));
+        assert_eq!(
+            cmd(&["vscode", "meadow", "--theme"]),
+            vscode(Lang::Meadow, true)
+        );
+        assert_eq!(
+            cmd(&["vscode", "--theme", "idyll"]),
+            vscode(Lang::Idyll, true)
+        );
+        // Nothing after the language, and the theme only here.
+        assert!(cmd(&["vscode", "idyll", "nightly"]).is_err());
+        assert!(cmd(&["vscode", "emacs"]).is_err());
+        assert!(cmd(&["install", "--theme"]).is_err());
+    }
+
+    #[test]
     fn uninstall_leaves_a_home_holding_what_meadowup_did_not_put_there() {
         let home = meadowup::scratch_dir("meadowup-uninstall").unwrap();
         let opts = options(&home);
@@ -995,6 +1064,7 @@ mod tests {
             modify_path: false,
             home: home.to_path_buf(),
             from: None,
+            theme: false,
         }
     }
 

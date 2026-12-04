@@ -1,0 +1,579 @@
+//! The extensions' files picked out of a release, the editor's command line
+//! found, and an extension put in place -- through a fake `code` on a PATH
+//! of the test's own, never the VS Code of the machine the tests run on.
+
+use super::*;
+use crate::release::Download;
+use crate::toolchains::tests::{Fake, TARGET};
+use crate::tui::{Finish, Op, perform};
+use crate::{Scratch, scratch_dir};
+use std::cell::RefCell;
+
+const NIGHTLY: &str = "nightly 2026-11-28 84c9bd8";
+
+fn names(all: &[&str]) -> Vec<String> {
+    all.iter().map(|s| s.to_string()).collect()
+}
+
+/// A [`Fake`]'s releases, carrying VS Code extensions too.
+pub(crate) struct WithVsix<'a> {
+    pub inner: &'a Fake,
+    /// Each release's extensions: its repository, its tag, its files.
+    pub vsix: Vec<(&'static str, &'static str, Vec<&'static str>)>,
+    /// What every file downloaded holds.
+    pub content: &'static [u8],
+    /// What was downloaded: `repo tag file`.
+    pub downloaded: RefCell<Vec<String>>,
+}
+
+impl<'a> WithVsix<'a> {
+    /// Meadow's v0.5.0 and nightly, each with its extension and theme;
+    /// Idyll's v0.1.0-alpha, with its extension.
+    pub(crate) fn new(inner: &'a Fake) -> WithVsix<'a> {
+        WithVsix {
+            inner,
+            vsix: vec![
+                (
+                    crate::REPO,
+                    "v0.5.0",
+                    vec!["meadow-0.5.0.vsix", "meadow-theme-0.5.0.vsix"],
+                ),
+                (
+                    crate::REPO,
+                    "nightly",
+                    vec!["meadow-0.6.0.vsix", "meadow-theme-0.6.0.vsix"],
+                ),
+                (
+                    "meadow-lang/idyll",
+                    "v0.1.0-alpha",
+                    vec!["idyll-0.1.0.vsix"],
+                ),
+            ],
+            content: b"PK\x03\x04 a vsix",
+            downloaded: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl Releases for WithVsix<'_> {
+    fn lookup(&self, repo: &str, tag: Option<&str>) -> Result<Release, LookupError> {
+        let mut r = self.inner.lookup(repo, tag)?;
+        if let Some((_, _, files)) = self
+            .vsix
+            .iter()
+            .find(|(rp, t, _)| *rp == repo && *t == r.tag)
+        {
+            r.assets
+                .get_or_insert_with(Vec::new)
+                .extend(files.iter().map(|f| f.to_string()));
+        }
+        Ok(r)
+    }
+
+    fn fetch(
+        &self,
+        repo: &str,
+        tag: &str,
+        asset: &str,
+        progress: &mut dyn FnMut(Download),
+    ) -> Result<Scratch, String> {
+        self.inner.fetch(repo, tag, asset, progress)
+    }
+
+    fn download(
+        &self,
+        repo: &str,
+        tag: &str,
+        asset: &str,
+        progress: &mut dyn FnMut(Download),
+    ) -> Result<(Scratch, PathBuf), String> {
+        let listed = self
+            .vsix
+            .iter()
+            .any(|(r, t, files)| *r == repo && *t == tag && files.contains(&asset));
+        if !listed {
+            return Err(format!("no {asset} in {repo} {tag}"));
+        }
+        self.downloaded
+            .borrow_mut()
+            .push(format!("{repo} {tag} {asset}"));
+        progress(Download::Started(Some(self.content.len() as u64)));
+        let dir = scratch_dir("meadowup-vsix").unwrap();
+        let file = dir.join(asset);
+        std::fs::write(&file, self.content).unwrap();
+        progress(Download::Finished(self.content.len() as u64));
+        Ok((dir, file))
+    }
+}
+
+fn fake() -> Fake {
+    let fake = Fake::new();
+    fake.meadow("v0.5.0", None, true);
+    fake.meadow("nightly", Some(NIGHTLY), false);
+    fake.idyll(
+        "v0.1.0-alpha",
+        "stable 0.1.0-alpha 2026-12-03 e680379",
+        None,
+    );
+    fake
+}
+
+pub(crate) const NO_FINISH: Finish = Finish {
+    place_self: false,
+    modify_path: false,
+    editors: Editors::Nowhere,
+};
+
+/// Install `wanted` of `lang` into `home`, as the command line would.
+fn install_toolchain(home: &Path, releases: &dyn Releases, lang: Lang, wanted: &str) {
+    let op = Op::Install {
+        lang,
+        wanted: Some(wanted.to_string()),
+    };
+    perform(home, TARGET, releases, &op, NO_FINISH, &mut |_| {}).unwrap();
+}
+
+/// What a fake editor command does: write each command line it was given
+/// to `calls.txt` beside it, answer `--list-extensions` with Meadow's
+/// extension, and anything else as an install that worked -- or with
+/// `fails`, fail.
+fn fake_editor(dir: &Path, command: &str, fails: bool) -> PathBuf {
+    if cfg!(windows) {
+        let file = dir.join(format!("{command}.cmd"));
+        let body = if fails {
+            "@echo off\r\necho %*>>\"%~dp0calls.txt\"\r\necho it went wrong 1>&2\r\nexit /b 3\r\n"
+                .to_string()
+        } else {
+            "@echo off\r\n\
+             echo %*>>\"%~dp0calls.txt\"\r\n\
+             if \"%~1\"==\"--list-extensions\" (\r\n\
+             echo ChrisMcDearman.Meadow@0.4.0\r\n\
+             echo someone.else@1.0.0\r\n\
+             exit /b 0\r\n\
+             )\r\n\
+             echo Extension was successfully installed.\r\n"
+                .to_string()
+        };
+        std::fs::write(&file, body).unwrap();
+        file
+    } else {
+        let file = dir.join(command);
+        let body = if fails {
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/calls.txt\"\n\
+             echo it went wrong >&2\nexit 3\n"
+        } else {
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/calls.txt\"\n\
+             if [ \"$1\" = --list-extensions ]; then\n\
+             echo ChrisMcDearman.Meadow@0.4.0\necho someone.else@1.0.0\nexit 0\nfi\n\
+             echo Extension was successfully installed.\n"
+        };
+        std::fs::write(&file, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        file
+    }
+}
+
+fn calls(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("calls.txt"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .collect()
+}
+
+#[test]
+fn each_extension_is_told_from_the_others_by_its_files_name() {
+    let assets = names(&[
+        "meadow-x86_64-pc-windows-msvc.zip",
+        "meadow-theme-0.5.0.vsix",
+        "meadow-0.5.0.vsix",
+        "meadowup-x86_64.exe",
+    ]);
+    assert_eq!(
+        asset_in(&MEADOW, &assets).as_deref(),
+        Some("meadow-0.5.0.vsix")
+    );
+    assert_eq!(
+        asset_in(&THEME, &assets).as_deref(),
+        Some("meadow-theme-0.5.0.vsix")
+    );
+    assert_eq!(asset_in(&IDYLL, &assets), None);
+    assert_eq!(
+        asset_in(
+            &IDYLL,
+            &names(&["idyll-0.1.0.vsix", "idyll-x86_64-pc-windows-msvc.zip"])
+        )
+        .as_deref(),
+        Some("idyll-0.1.0.vsix")
+    );
+    // The newest of several, by number and not by text.
+    let several = names(&[
+        "meadow-0.9.1.vsix",
+        "meadow-0.10.0.vsix",
+        "meadow-0.2.0.vsix",
+    ]);
+    assert_eq!(
+        asset_in(&MEADOW, &several).as_deref(),
+        Some("meadow-0.10.0.vsix")
+    );
+    // Nothing without a version, or named to reach elsewhere.
+    for odd in [
+        "meadow.vsix",
+        "meadow-.vsix",
+        "meadow-x.vsix",
+        "meadow-0..1.vsix",
+    ] {
+        assert_eq!(asset_in(&MEADOW, &names(&[odd])), None, "{odd}");
+    }
+}
+
+#[test]
+fn an_extension_comes_from_its_toolchains_release_then_its_channels() {
+    let fake = fake();
+    let home = scratch_dir("meadowup-vscode-sources").unwrap();
+    // Nothing installed: the newest release.
+    assert_eq!(sources(&home, Lang::Meadow), [None]);
+    install_toolchain(&home, &fake, Lang::Meadow, "nightly");
+    // The nightly installed, and followed.
+    assert_eq!(sources(&home, Lang::Meadow), [Some("nightly".to_string())]);
+    install_toolchain(&home, &fake, Lang::Meadow, "stable");
+    // A stable, and the channel's newest after it.
+    assert_eq!(
+        sources(&home, Lang::Meadow),
+        [Some("v0.5.0".to_string()), None]
+    );
+    assert_eq!(sources(&home, Lang::Idyll), [None]);
+}
+
+#[test]
+fn the_editor_is_found_on_the_path_by_its_whole_path_and_never_relative() {
+    let dir = scratch_dir("meadowup-vscode-path").unwrap();
+    let bin = dir.join("bin");
+    let other = dir.join("other");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let path = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+
+    assert_eq!(find(Some(&path(&[&bin])), &[], cfg!(windows)), None);
+    let cursor = fake_editor(&other, "cursor", false);
+    let found = find(Some(&path(&[&bin, &other])), &[], cfg!(windows)).unwrap();
+    assert_eq!((found.name, &found.program), ("Cursor", &cursor));
+    // `code` before any other, wherever it is on the PATH.
+    let code = fake_editor(&bin, "code", false);
+    let found = find(Some(&path(&[&other, &bin])), &[], cfg!(windows)).unwrap();
+    assert_eq!((found.name, &found.program), ("VS Code", &code));
+    // A relative directory is wherever meadowup was run from: not looked in.
+    let relative = std::env::join_paths([Path::new("bin")]).unwrap();
+    assert_eq!(find(Some(&relative), &[], cfg!(windows)), None);
+    // Where it is usually installed, when the PATH has none.
+    let found = find(None, std::slice::from_ref(&code), cfg!(windows)).unwrap();
+    assert_eq!(found.program, code);
+    assert_eq!(find(None, &[dir.join("missing").join("code")], false), None);
+}
+
+#[test]
+fn on_windows_the_editor_is_its_cmd_and_never_the_shell_script_beside_it() {
+    let dir = scratch_dir("meadowup-vscode-windows").unwrap();
+    // VS Code's bin holds both: `code`, for a Unix shell, and `code.cmd`.
+    // Each runnable, as a file must be on Unix to be found at all.
+    let make = |name: &str, text: &str| {
+        std::fs::write(dir.join(name), text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(dir.join(name), mode).unwrap();
+        }
+    };
+    make("code", "#!/usr/bin/env sh\n");
+    let path = std::env::join_paths([&*dir]).unwrap();
+    assert_eq!(find(Some(&path), &[], true), None);
+    make("code.cmd", "@echo off\r\n");
+    let found = find(Some(&path), &[], true).unwrap();
+    assert_eq!(found.program, dir.join("code.cmd"));
+    assert!(found.is_batch());
+    assert_eq!(file_names("codium", true), ["codium.cmd", "codium.exe"]);
+    assert_eq!(file_names("codium", false), ["codium"]);
+}
+
+#[test]
+fn nothing_cmd_exe_would_read_as_its_own_is_handed_to_a_batch_file() {
+    for ok in [
+        r"C:\Users\a b\.meadow\.tmp\x\meadow-0.5.0.vsix",
+        "/home/x/y.vsix",
+        "--force",
+    ] {
+        assert!(safe_for_batch(OsStr::new(ok)), "{ok}");
+    }
+    for bad in [r"C:\Users\%PATH%\x.vsix", "a\"b", "a!b", "a^b", "a\r\nb"] {
+        assert!(!safe_for_batch(OsStr::new(bad)), "{bad:?}");
+    }
+    let batch = Editor {
+        name: "VS Code",
+        program: PathBuf::from("C:/x/code.cmd"),
+    };
+    let e = batch
+        .install(Path::new("C:/100%/x.vsix"), &mut |_| {})
+        .unwrap_err();
+    assert!(e.contains("cmd.exe would read"), "{e}");
+}
+
+#[test]
+fn what_the_editor_lists_is_read_by_id_whatever_its_case() {
+    let list = listed("ChrisMcDearman.Meadow@0.4.0\r\nsomeone.else@1.0.0\n\nnot a line\n");
+    assert_eq!(
+        list,
+        [
+            ("ChrisMcDearman.Meadow".to_string(), "0.4.0".to_string()),
+            ("someone.else".to_string(), "1.0.0".to_string())
+        ]
+    );
+    assert_eq!(version_installed(&list, &MEADOW), Some("0.4.0"));
+    assert_eq!(version_installed(&list, &THEME), None);
+}
+
+#[test]
+fn the_extension_is_handed_to_the_editors_command_line() {
+    let fake = fake();
+    let releases = WithVsix::new(&fake);
+    let home = scratch_dir("meadowup-vscode-install").unwrap();
+    install_toolchain(&home, &fake, Lang::Meadow, "nightly");
+    let editors = scratch_dir("meadowup-vscode-editor").unwrap();
+    let program = fake_editor(&editors, "code", false);
+    let editor = Editors::In(editors.to_path_buf()).find().unwrap();
+    assert_eq!(editor.program, program);
+
+    let mut notes = Vec::new();
+    let said = install(
+        &home,
+        &releases,
+        Lang::Meadow,
+        true,
+        Some(&editor),
+        &mut |n| notes.push(n),
+    )
+    .unwrap();
+    // The nightly's, as the toolchain is.
+    assert_eq!(
+        *releases.downloaded.borrow(),
+        [
+            "meadow-lang/meadow nightly meadow-0.6.0.vsix",
+            "meadow-lang/meadow nightly meadow-theme-0.6.0.vsix"
+        ]
+    );
+    assert!(
+        said.contains("the Meadow extension 0.6.0 installed in VS Code"),
+        "{said}"
+    );
+    assert!(
+        said.contains("the Meadow theme 0.6.0 installed in VS Code"),
+        "{said}"
+    );
+    assert!(said.contains("it runs `meadow lsp`"), "{said}");
+    let ran = calls(&editors);
+    assert_eq!(ran.len(), 2, "{ran:?}");
+    for (call, file) in ran
+        .iter()
+        .zip(["meadow-0.6.0.vsix", "meadow-theme-0.6.0.vsix"])
+    {
+        assert!(call.starts_with("--install-extension "), "{call}");
+        assert!(call.ends_with(&format!("{file} --force")), "{call}");
+    }
+    assert!(
+        notes.contains(&Note::Info(
+            "Extension was successfully installed.".to_string()
+        )),
+        "{notes:?}"
+    );
+    // Nothing kept, and nothing left of the download.
+    assert!(!home.join(KEPT).exists());
+    assert_eq!(
+        std::fs::read_dir(home.join(crate::SCRATCH))
+            .map(|d| d.count())
+            .unwrap_or(0),
+        0
+    );
+    assert_eq!(
+        editor.list().unwrap()[0],
+        ("ChrisMcDearman.Meadow".to_string(), "0.4.0".to_string())
+    );
+}
+
+#[test]
+fn with_no_editor_the_extension_is_kept_and_how_to_install_it_said() {
+    let fake = fake();
+    let releases = WithVsix::new(&fake);
+    let home = scratch_dir("meadowup-vscode-kept").unwrap();
+    install_toolchain(&home, &fake, Lang::Meadow, "stable");
+    // One kept before, of an older release, is replaced.
+    std::fs::create_dir_all(home.join(KEPT)).unwrap();
+    std::fs::write(home.join(KEPT).join("meadow-0.4.0.vsix"), "old").unwrap();
+    std::fs::write(home.join(KEPT).join("meadow-theme-0.4.0.vsix"), "theirs").unwrap();
+
+    let said = install(&home, &releases, Lang::Meadow, false, None, &mut |_| {}).unwrap();
+    let kept = home.join(KEPT).join("meadow-0.5.0.vsix");
+    assert_eq!(std::fs::read(&kept).unwrap(), releases.content);
+    assert!(!home.join(KEPT).join("meadow-0.4.0.vsix").exists());
+    assert!(home.join(KEPT).join("meadow-theme-0.4.0.vsix").exists());
+    assert!(said.contains("Found no VS Code command line"), "{said}");
+    assert!(said.contains("Extensions: Install from VSIX..."), "{said}");
+    assert!(said.contains(&kept.display().to_string()), "{said}");
+
+    // And uninstall takes it away with the rest.
+    let cleared = crate::uninstall::clear(&home).unwrap();
+    assert!(cleared.removed.iter().any(|r| r == KEPT), "{cleared:?}");
+    assert!(!home.join(KEPT).exists());
+}
+
+#[test]
+fn a_release_without_an_extension_gives_way_to_the_channels_newest() {
+    let fake = fake();
+    // MeadowBoot's prereleases carry the toolchain and no extension.
+    fake.meadow("meadowboot-v0.1.0-pre.6", None, false);
+    let releases = WithVsix::new(&fake);
+    let home = scratch_dir("meadowup-vscode-fallback").unwrap();
+    install_toolchain(&home, &fake, Lang::Meadow, "meadowboot-v0.1.0-pre.6");
+    assert_eq!(
+        sources(&home, Lang::Meadow),
+        [Some("meadowboot-v0.1.0-pre.6".to_string()), None]
+    );
+    let mut notes = Vec::new();
+    install(&home, &releases, Lang::Meadow, false, None, &mut |n| {
+        notes.push(n)
+    })
+    .unwrap();
+    assert_eq!(
+        *releases.downloaded.borrow(),
+        ["meadow-lang/meadow v0.5.0 meadow-0.5.0.vsix"]
+    );
+    assert!(
+        notes.iter().any(|n| matches!(n, Note::Info(s)
+            if s.contains("meadowboot-v0.1.0-pre.6 release of meadow-lang/meadow carries no meadow-<version>.vsix")
+            && s.contains("taken from the v0.5.0 release"))),
+        "{notes:?}"
+    );
+
+    // With none anywhere, it says where it looked.
+    let bare = Fake::new();
+    bare.meadow("v0.5.0", None, true);
+    let none = WithVsix {
+        vsix: Vec::new(),
+        ..WithVsix::new(&bare)
+    };
+    let home = scratch_dir("meadowup-vscode-none").unwrap();
+    let e = install(&home, &none, Lang::Meadow, false, None, &mut |_| {}).unwrap_err();
+    assert!(e.contains("could not find the Meadow extension"), "{e}");
+    assert!(e.contains("v0.5.0 release"), "{e}");
+}
+
+#[test]
+fn what_is_not_a_vsix_is_not_handed_to_the_editor() {
+    let fake = fake();
+    let releases = WithVsix {
+        content: b"<html>Not Found</html>",
+        ..WithVsix::new(&fake)
+    };
+    let home = scratch_dir("meadowup-vscode-html").unwrap();
+    let editors = scratch_dir("meadowup-vscode-html-editor").unwrap();
+    fake_editor(&editors, "code", false);
+    let editor = Editors::In(editors.to_path_buf()).find().unwrap();
+    let e = install(
+        &home,
+        &releases,
+        Lang::Meadow,
+        false,
+        Some(&editor),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(e.contains("not a VS Code extension"), "{e}");
+    assert!(calls(&editors).is_empty());
+}
+
+#[test]
+fn an_editor_that_fails_leaves_the_extension_where_it_can_be_installed_by_hand() {
+    let fake = fake();
+    let releases = WithVsix::new(&fake);
+    let home = scratch_dir("meadowup-vscode-fails").unwrap();
+    let editors = scratch_dir("meadowup-vscode-fails-editor").unwrap();
+    fake_editor(&editors, "code", true);
+    let editor = Editors::In(editors.to_path_buf()).find().unwrap();
+    let e = install(
+        &home,
+        &releases,
+        Lang::Meadow,
+        false,
+        Some(&editor),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(e.contains("it went wrong"), "{e}");
+    let kept = home.join(KEPT).join("meadow-0.5.0.vsix");
+    assert!(kept.is_file());
+    assert!(e.contains(&kept.display().to_string()), "{e}");
+    assert_eq!(calls(&editors).len(), 1);
+}
+
+#[test]
+fn the_tuis_change_installs_the_toolchain_first_then_the_extension() {
+    let fake = fake();
+    let releases = WithVsix::new(&fake);
+    let home = scratch_dir("meadowup-vscode-tui").unwrap();
+    let editors = scratch_dir("meadowup-vscode-tui-editor").unwrap();
+    fake_editor(&editors, "code", false);
+    let finish = Finish {
+        editors: Editors::In(editors.to_path_buf()),
+        ..NO_FINISH
+    };
+    let op = Op::Vscode {
+        lang: Lang::Idyll,
+        theme: false,
+    };
+    let mut notes = Vec::new();
+    let said = perform(&home, TARGET, &releases, &op, finish, &mut |n| {
+        notes.push(n)
+    })
+    .unwrap();
+    // Idyll's toolchain, as `meadowup install idyll` installs it -- with the
+    // meadow it runs -- then its extension, from its release.
+    assert!(crate::bin_dir(&home).join(Lang::Idyll.exe()).is_file());
+    assert!(
+        notes
+            .iter()
+            .any(|n| matches!(n, Note::Info(s) if s.contains("idyll is not installed"))),
+        "{notes:?}"
+    );
+    assert!(said.contains("idyll installed - "), "{said}");
+    assert!(
+        said.contains("the Idyll extension 0.1.0 installed in VS Code"),
+        "{said}"
+    );
+    assert!(said.contains("it runs `idyll lsp`"), "{said}");
+    assert_eq!(
+        *releases.downloaded.borrow(),
+        ["meadow-lang/idyll v0.1.0-alpha idyll-0.1.0.vsix"]
+    );
+
+    // Again: the toolchain is there, and only the extension is installed.
+    let mut notes = Vec::new();
+    let finish = Finish {
+        editors: Editors::In(editors.to_path_buf()),
+        ..NO_FINISH
+    };
+    let said = perform(&home, TARGET, &releases, &op, finish, &mut |n| {
+        notes.push(n)
+    })
+    .unwrap();
+    assert!(!said.contains("idyll installed"), "{said}");
+    assert!(
+        !notes
+            .iter()
+            .any(|n| matches!(n, Note::Info(s) if s.contains("not installed"))),
+        "{notes:?}"
+    );
+    assert_eq!(calls(&editors).len(), 2);
+}

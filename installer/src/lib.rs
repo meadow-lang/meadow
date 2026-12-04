@@ -759,6 +759,7 @@ pub mod toolchains;
 pub mod tui;
 pub mod ui;
 pub mod uninstall;
+pub mod vscode;
 
 /// True when this process owns its console, which on Windows means it was
 /// double-clicked rather than run from a shell.

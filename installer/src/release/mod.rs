@@ -334,6 +334,24 @@ pub trait Releases {
         asset: &str,
         progress: &mut dyn FnMut(Download),
     ) -> Result<Scratch, String>;
+
+    /// Download `asset` of the release `tag` of `repo` without unpacking
+    /// it: a VS Code extension, which is a file of its own and not an
+    /// archive of a toolchain. Answering the directory it was put in,
+    /// removed when it is dropped, and the file in it. Releases that hold
+    /// only toolchains, as a test's may, have none to give.
+    fn download(
+        &self,
+        repo: &str,
+        tag: &str,
+        asset: &str,
+        progress: &mut dyn FnMut(Download),
+    ) -> Result<(Scratch, PathBuf), String> {
+        let _ = progress;
+        Err(format!(
+            "{asset} of the {tag} release of {repo} cannot be downloaded from here"
+        ))
+    }
 }
 
 /// Releases on GitHub, through `curl` and `tar`, downloaded into the
@@ -414,6 +432,17 @@ impl Releases for GitHub {
         let cancel = self.cancel.as_deref();
         fetch(repo, tag, asset, &self.home, cancel, progress).map(|(dir, _)| dir)
     }
+
+    fn download(
+        &self,
+        repo: &str,
+        tag: &str,
+        asset: &str,
+        progress: &mut dyn FnMut(Download),
+    ) -> Result<(Scratch, PathBuf), String> {
+        let cancel = self.cancel.as_deref();
+        download(repo, tag, asset, &self.home, cancel, progress).map(|(dir, file, _)| (dir, file))
+    }
 }
 
 /// Download and unpack `asset` of the release `repo` published as `tag`,
@@ -433,6 +462,28 @@ pub fn fetch(
     cancel: Option<&AtomicBool>,
     progress: &mut dyn FnMut(Download),
 ) -> Result<(Scratch, u64), String> {
+    let (dir, archive, fetched) = download(repo, tag, asset, home, cancel, progress)?;
+    open(&archive, &dir)?;
+    // What is installed is looked for by name under `dir`; the archive
+    // itself is not part of what it holds.
+    let _ = std::fs::remove_file(&archive);
+    Ok((dir, fetched))
+}
+
+/// Download `asset` of the release `repo` published as `tag` into a new
+/// directory of its own in `home`'s scratch directory, and leave it as it
+/// came: answering the directory -- removed when it is dropped, so a
+/// failed download takes its partial file with it -- the file, and how
+/// many bytes were fetched. What [`fetch`] unpacks, and how a VS Code
+/// extension is fetched: over HTTPS alone, as everything here is.
+pub fn download(
+    repo: &str,
+    tag: &str,
+    asset: &str,
+    home: &Path,
+    cancel: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(Download),
+) -> Result<(Scratch, PathBuf, u64), String> {
     if !valid_tag(tag) {
         return Err(format!("`{tag}` is not a release tag"));
     }
@@ -503,11 +554,7 @@ pub fn fetch(
     }
     let fetched = grown();
     progress(Download::Finished(fetched));
-    open(&archive, &dir)?;
-    // What is installed is looked for by name under `dir`; the archive
-    // itself is not part of what it holds.
-    let _ = std::fs::remove_file(&archive);
-    Ok((dir, fetched))
+    Ok((dir, archive, fetched))
 }
 
 /// Unpack the downloaded `archive` into `dir`, and refuse what it held

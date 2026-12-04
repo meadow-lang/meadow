@@ -1,0 +1,554 @@
+//! VS Code: each language's extension, which runs that language's server.
+//!
+//! The servers ship inside the toolchains -- `meadow lsp`, `idyll lsp` --
+//! so a language's server is there once its toolchain is in `bin`. The
+//! extensions ship beside them, as files every release carries:
+//! `meadow-<version>.vsix` and `meadow-theme-<version>.vsix` in Meadow's,
+//! `idyll-<version>.vsix` in Idyll's. `meadowup vscode` puts one in VS
+//! Code: from the release the language's default toolchain came from, so
+//! that the extension and the server it runs are of one build, or failing
+//! that the newest of the channel it follows; downloaded as a toolchain
+//! is, over HTTPS alone, into a directory of its own in the home's scratch
+//! directory; and handed to the editor's own command line, `code
+//! --install-extension`. Where there is no such command, the file is kept
+//! in `~/.meadow/extensions` and what is said is how to install it by hand.
+
+use crate::lang::Lang;
+use crate::release::{LookupError, Release, Releases};
+use crate::toolchains::{self, Note};
+use crate::{Channel, NIGHTLY_TAG, Provenance};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// A VS Code extension a release carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Extension {
+    /// Whose releases carry it.
+    pub lang: Lang,
+    /// Its file's name before the version: `meadow` for
+    /// `meadow-0.5.0.vsix`.
+    pub stem: &'static str,
+    /// What VS Code calls it: `publisher.name` from its `package.json`.
+    pub id: &'static str,
+    /// What it is, as a person reads it.
+    pub what: &'static str,
+}
+
+/// Meadow's: the language client, which runs `meadow lsp`.
+pub const MEADOW: Extension = Extension {
+    lang: Lang::Meadow,
+    stem: "meadow",
+    id: "ChrisMcDearman.meadow",
+    what: "the Meadow extension",
+};
+
+/// Meadow's colour theme, an extension of its own so that either can be
+/// had without the other.
+pub const THEME: Extension = Extension {
+    lang: Lang::Meadow,
+    stem: "meadow-theme",
+    id: "ChrisMcDearman.meadow-theme",
+    what: "the Meadow theme",
+};
+
+/// Idyll's, which runs `idyll lsp`.
+pub const IDYLL: Extension = Extension {
+    lang: Lang::Idyll,
+    stem: "idyll",
+    id: "ChrisMcDearman.idyll",
+    what: "the Idyll extension",
+};
+
+/// The extension that runs `lang`'s server.
+pub fn of(lang: Lang) -> Extension {
+    match lang {
+        Lang::Meadow => MEADOW,
+        Lang::Idyll => IDYLL,
+    }
+}
+
+/// Where an extension downloaded is kept when there is no editor command
+/// to hand it to: `~/.meadow/extensions`.
+pub const KEPT: &str = "extensions";
+
+/// The version in `asset`, if it is a file of `ext`: `<stem>-<version>.vsix`,
+/// the version starting with a digit -- so that `meadow-theme-0.5.0.vsix`
+/// is not taken for Meadow's own.
+fn version_in<'a>(ext: &Extension, asset: &'a str) -> Option<&'a str> {
+    let version = asset
+        .strip_prefix(ext.stem)?
+        .strip_prefix('-')?
+        .strip_suffix(".vsix")?;
+    (version.starts_with(|c: char| c.is_ascii_digit()) && crate::valid_tag(asset))
+        .then_some(version)
+}
+
+/// A version's numbers, to compare by: `0.10.0` after `0.9.1`.
+fn numbers(version: &str) -> Vec<u64> {
+    version
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse().unwrap_or(u64::MAX))
+        .collect()
+}
+
+/// The file of `ext` among a release's `assets`: the newest, should it
+/// carry more than one.
+pub fn asset_in(ext: &Extension, assets: &[String]) -> Option<String> {
+    assets
+        .iter()
+        .filter_map(|a| version_in(ext, a).map(|v| (numbers(v), a)))
+        .max()
+        .map(|(_, a)| a.clone())
+}
+
+/// The releases to take `lang`'s extension from, the likeliest first, as
+/// tags (`None`: the newest release): the one its default toolchain was
+/// installed from, so that the extension is of the build of the server it
+/// runs; then the newest of the channel `lang` follows.
+pub fn sources(home: &Path, lang: Lang) -> Vec<Option<String>> {
+    let mut tags = Vec::new();
+    if let Some(b) = toolchains::default_build(home, lang)
+        && let Some(r) = &b.record
+        && let Provenance::Release(tag) = &r.provenance
+    {
+        tags.push(Some(tag.clone()));
+    }
+    let channel = match toolchains::channel(home, lang) {
+        Channel::Stable => None,
+        Channel::Nightly => Some(NIGHTLY_TAG.to_string()),
+    };
+    if !tags.contains(&channel) {
+        tags.push(channel);
+    }
+    tags
+}
+
+/// The first release of `tags` that carries `ext`, and its file; saying,
+/// where it is not the first asked, why the others would not do.
+fn release_with(
+    releases: &dyn Releases,
+    ext: &Extension,
+    tags: &[Option<String>],
+    say: &mut dyn FnMut(Note),
+) -> Result<(Release, String), String> {
+    let repo = ext.lang.repo();
+    let mut why = Vec::new();
+    for tag in tags {
+        let release = match releases.lookup(repo, tag.as_deref()) {
+            Ok(r) => r,
+            Err(LookupError::Stopped) => return Err(LookupError::Stopped.to_string()),
+            Err(e) => {
+                why.push(e.to_string());
+                continue;
+            }
+        };
+        match release.assets.as_deref().and_then(|a| asset_in(ext, a)) {
+            Some(asset) => {
+                if !why.is_empty() {
+                    say(Note::Info(format!(
+                        "{}, so {} is taken from the {} release",
+                        why.join("; "),
+                        ext.what,
+                        release.tag
+                    )));
+                }
+                return Ok((release, asset));
+            }
+            None => why.push(format!(
+                "the {} release of {repo} carries no {}-<version>.vsix",
+                release.tag, ext.stem
+            )),
+        }
+    }
+    Err(format!("could not find {}: {}", ext.what, why.join("; ")))
+}
+
+/// Whether `file` is what a `.vsix` is, a zip archive, and not an error
+/// page or nothing at all. VS Code reads what is in it.
+fn check(file: &Path) -> Result<(), String> {
+    let mut head = [0u8; 4];
+    let read = std::fs::File::open(file).and_then(|mut f| {
+        use std::io::Read;
+        f.read_exact(&mut head)
+    });
+    match read {
+        Ok(()) if head == *b"PK\x03\x04" => Ok(()),
+        _ => Err(format!(
+            "{} is not a VS Code extension (not a zip archive), so it is not installed",
+            file.display()
+        )),
+    }
+}
+
+/// Keep the extension downloaded to `file` in `home`'s [`KEPT`], replacing
+/// any of `ext` kept before; answering where it is now.
+fn keep(home: &Path, ext: &Extension, file: &Path) -> Result<PathBuf, String> {
+    let dir = home.join(KEPT);
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("could not make {}: {e}", dir.display())),
+    }
+    let meta = std::fs::symlink_metadata(&dir)
+        .map_err(|e| format!("could not read {}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "{} is not a directory of meadowup's own (it is a link, or a file): move it away, \
+             and run this again",
+            dir.display()
+        ));
+    }
+    let name = file
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| format!("{} has no name", file.display()))?;
+    for old in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if let Some(n) = old.file_name().to_str()
+            && version_in(ext, n).is_some()
+            && n != name
+        {
+            let _ = std::fs::remove_file(old.path());
+        }
+    }
+    let dest = dir.join(name);
+    std::fs::copy(file, &dest)
+        .map_err(|e| format!("could not copy it to {}: {e}", dest.display()))?;
+    Ok(dest)
+}
+
+/// How to install what was kept at `files` by hand.
+fn by_hand(files: &[PathBuf]) -> String {
+    let mut said = format!(
+        "Found no VS Code command line ({}, on the PATH or where each is usually installed). \
+         To install by hand, run \"Extensions: Install from VSIX...\" from VS Code's command \
+         palette and choose:",
+        EDITORS.map(|(c, _)| c).join(", ")
+    );
+    for f in files {
+        said.push_str(&format!("\n  {}", f.display()));
+    }
+    said
+}
+
+/// `meadowup vscode [lang] [--theme]`, once `lang`'s toolchain is in `bin`:
+/// put the extension that runs its server, and with `theme` Meadow's
+/// theme, into `editor`; or with no editor, keep them in the home and say
+/// how to install them by hand. Answering what was done.
+pub fn install(
+    home: &Path,
+    releases: &dyn Releases,
+    lang: Lang,
+    theme: bool,
+    editor: Option<&Editor>,
+    say: &mut dyn FnMut(Note),
+) -> Result<String, String> {
+    let mut wanted = vec![of(lang)];
+    if theme {
+        wanted.push(THEME);
+    }
+    let mut said = Vec::new();
+    let mut kept = Vec::new();
+    for ext in &wanted {
+        let repo = ext.lang.repo();
+        let (release, asset) = release_with(releases, ext, &sources(home, ext.lang), say)?;
+        let version = version_in(ext, &asset).unwrap_or_default().to_string();
+        say(Note::Info(format!(
+            "downloading {asset} from the {} release of {repo}",
+            release.tag
+        )));
+        let (_dir, file) =
+            releases.download(repo, &release.tag, &asset, &mut |d| say(Note::Download(d)))?;
+        check(&file)?;
+        match editor {
+            Some(ed) => {
+                if let Err(e) = ed.install(&file, say) {
+                    let at = keep(home, ext, &file)?;
+                    return Err(format!(
+                        "{e}\nIt is kept at {}: install it with \"Extensions: Install from \
+                         VSIX...\" from {}'s command palette",
+                        at.display(),
+                        ed.name
+                    ));
+                }
+                said.push(format!("{} {version} installed in {}", ext.what, ed.name));
+            }
+            None => {
+                kept.push(keep(home, ext, &file)?);
+                said.push(format!(
+                    "{} {version} downloaded, from the {} release",
+                    ext.what, release.tag
+                ));
+            }
+        }
+    }
+    let exe = crate::bin_dir(home).join(lang.exe());
+    if exe.is_file() {
+        said.push(format!(
+            "it runs `{} lsp`, the language server, from {}",
+            lang.name(),
+            exe.display()
+        ));
+    }
+    if !kept.is_empty() {
+        said.push(by_hand(&kept));
+    }
+    Ok(said.join("\n"))
+}
+
+/// The editors whose command line installs an extension, the one looked
+/// for first first: the command, and what it is called.
+pub const EDITORS: [(&str, &str); 4] = [
+    ("code", "VS Code"),
+    ("code-insiders", "VS Code Insiders"),
+    ("codium", "VSCodium"),
+    ("cursor", "Cursor"),
+];
+
+/// An editor's command line, found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Editor {
+    /// What it is called: `VS Code`.
+    pub name: &'static str,
+    /// Its whole path: on Windows, a `.cmd` file.
+    pub program: PathBuf,
+}
+
+/// Where to look for an editor's command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Editors {
+    /// On the `PATH`, then where each is usually installed ([`editor`]).
+    System,
+    /// Nowhere: there is none.
+    Nowhere,
+    /// In this directory alone: for a test, which must never run the VS
+    /// Code of the machine it runs on.
+    In(PathBuf),
+}
+
+impl Editors {
+    pub fn find(&self) -> Option<Editor> {
+        match self {
+            Editors::System => editor(),
+            Editors::Nowhere => None,
+            Editors::In(dir) => find(Some(dir.as_os_str()), &[], cfg!(windows)),
+        }
+    }
+}
+
+/// The editor command on this machine: [`find`] in the `PATH` and where
+/// each is usually installed.
+pub fn editor() -> Option<Editor> {
+    find(
+        std::env::var_os("PATH").as_deref(),
+        &usual_places(),
+        cfg!(windows),
+    )
+}
+
+/// The files an editor's command may be, by `command`'s name: on Windows a
+/// `.cmd` -- which is what VS Code puts on the PATH -- or an `.exe`; the
+/// name alone elsewhere. Never the name alone on Windows, which there is
+/// VS Code's script for a Unix shell.
+fn file_names(command: &str, windows: bool) -> Vec<String> {
+    if windows {
+        vec![format!("{command}.cmd"), format!("{command}.exe")]
+    } else {
+        vec![command.to_string()]
+    }
+}
+
+/// Whether `file` is one that could be run.
+fn runnable(file: &Path) -> bool {
+    std::fs::metadata(file).is_ok_and(|m| m.is_file() && executable(&m))
+}
+
+#[cfg(unix)]
+fn executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn executable(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// The first of [`EDITORS`] to be found: in a directory of `path` -- only
+/// one named by its whole path, as a relative one is wherever meadowup
+/// happens to have been run -- or else among `places`, the files where
+/// one is usually installed. Every program is named by its whole path, so
+/// none is looked for beside meadowup, as Windows would look for a program
+/// named alone.
+pub fn find(path: Option<&OsStr>, places: &[PathBuf], windows: bool) -> Option<Editor> {
+    let dirs: Vec<PathBuf> = path
+        .map(|p| {
+            std::env::split_paths(p)
+                .filter(|d| d.is_absolute())
+                .collect()
+        })
+        .unwrap_or_default();
+    for (command, name) in EDITORS {
+        let names = file_names(command, windows);
+        let on_path = dirs
+            .iter()
+            .flat_map(|d| names.iter().map(move |n| d.join(n)));
+        let usual = places.iter().filter(|p| {
+            p.is_absolute()
+                && p.file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|f| names.iter().any(|n| n == f))
+        });
+        if let Some(program) = on_path.chain(usual.cloned()).find(|p| runnable(p)) {
+            return Some(Editor { name, program });
+        }
+    }
+    None
+}
+
+/// Where the editors are usually installed, for one whose command is not
+/// on the PATH: VS Code's installer for one user leaves it off until a new
+/// login, and on macOS it is never put there unless asked.
+fn usual_places() -> Vec<PathBuf> {
+    let env_dir = |var: &str| {
+        std::env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let mut all = Vec::new();
+    if cfg!(windows) {
+        let local = env_dir("LOCALAPPDATA").map(|d| d.join("Programs"));
+        let program_files = env_dir("ProgramFiles");
+        for base in [local.clone(), program_files].into_iter().flatten() {
+            all.push(base.join("Microsoft VS Code/bin/code.cmd"));
+            all.push(base.join("Microsoft VS Code Insiders/bin/code-insiders.cmd"));
+            all.push(base.join("VSCodium/bin/codium.cmd"));
+        }
+        if let Some(local) = local {
+            all.push(local.join("cursor/resources/app/bin/cursor.cmd"));
+        }
+    } else if cfg!(target_os = "macos") {
+        let mut apps = vec![PathBuf::from("/Applications")];
+        apps.extend(env_dir("HOME").map(|h| h.join("Applications")));
+        for base in apps {
+            all.push(base.join("Visual Studio Code.app/Contents/Resources/app/bin/code"));
+            all.push(base.join("VSCodium.app/Contents/Resources/app/bin/codium"));
+            all.push(base.join("Cursor.app/Contents/Resources/app/bin/cursor"));
+        }
+        all.push(PathBuf::from("/opt/homebrew/bin/code"));
+        all.push(PathBuf::from("/usr/local/bin/code"));
+    } else {
+        for p in [
+            "/usr/share/code/bin/code",
+            "/snap/bin/code",
+            "/usr/local/bin/code",
+            "/usr/share/codium/bin/codium",
+            "/snap/bin/codium",
+        ] {
+            all.push(PathBuf::from(p));
+        }
+    }
+    all
+}
+
+/// Whether `arg` can be handed to a batch file without `cmd.exe` reading
+/// anything in it as its own. Rust quotes what it hands a `.cmd` for
+/// `cmd.exe`, but what is handed to one here is only ever a path meadowup
+/// made, and one that holds anything `cmd.exe` might expand or end a line
+/// at is not handed over at all.
+fn safe_for_batch(arg: &OsStr) -> bool {
+    arg.to_str()
+        .is_some_and(|s| !s.contains(['"', '%', '!', '^', '\r', '\n', '\0']))
+}
+
+impl Editor {
+    fn is_batch(&self) -> bool {
+        self.program
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+    }
+
+    /// Run it with `args`, answering what it wrote to its standard output.
+    /// Its standard input is nothing: it is never waited on for a key.
+    fn run(&self, args: &[&OsStr]) -> Result<String, String> {
+        if self.is_batch() && !args.iter().all(|a| safe_for_batch(a)) {
+            return Err(format!(
+                "a path handed to {} holds a character cmd.exe would read as its own",
+                self.program.display()
+            ));
+        }
+        let out = Command::new(&self.program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("could not run {}: {e}", self.program.display()))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let said = [stderr.trim(), stdout.trim()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(format!(
+                "{} failed ({}){}",
+                self.program.display(),
+                out.status,
+                if said.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", crate::ui::printable(&said))
+                }
+            ));
+        }
+        Ok(stdout)
+    }
+
+    /// `code --install-extension <vsix> --force`, saying what it says.
+    pub fn install(&self, vsix: &Path, say: &mut dyn FnMut(Note)) -> Result<(), String> {
+        let said = self.run(&[
+            OsStr::new("--install-extension"),
+            vsix.as_os_str(),
+            OsStr::new("--force"),
+        ])?;
+        for line in said.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            say(Note::Info(line.to_string()));
+        }
+        Ok(())
+    }
+
+    /// `code --list-extensions --show-versions`: each extension installed,
+    /// and its version.
+    pub fn list(&self) -> Result<Vec<(String, String)>, String> {
+        let said = self.run(&[
+            OsStr::new("--list-extensions"),
+            OsStr::new("--show-versions"),
+        ])?;
+        Ok(listed(&said))
+    }
+}
+
+/// What `code --list-extensions --show-versions` says, read: a line for
+/// each extension, `publisher.name@version`.
+fn listed(said: &str) -> Vec<(String, String)> {
+    said.lines()
+        .filter_map(|l| {
+            let (id, version) = l.trim().split_once('@')?;
+            Some((id.to_string(), version.to_string()))
+        })
+        .collect()
+}
+
+/// The version of `ext` among what an editor has installed.
+pub fn version_installed<'a>(list: &'a [(String, String)], ext: &Extension) -> Option<&'a str> {
+    list.iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(ext.id))
+        .map(|(_, v)| v.as_str())
+}
+
+#[cfg(test)]
+pub(crate) mod tests;
