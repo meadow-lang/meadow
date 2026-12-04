@@ -9,7 +9,8 @@
 --     "format": "meadow-types/1",
 --     "file": "src/Main.mw",
 --     "bytes": 1234,
---     "decls": [{"id": "value:area", "span": [40, 90], "type": "Shape -> Float",
+--     "decls": [{"id": "value:area", "role": "definition", "span": [40, 90],
+--                "type": "Shape -> Float",
 --                "params": [{"name": "s", "span": [49, 50], "type": "Shape"}],
 --                "result": "Float"}],
 --     "refs": [{"span": [120, 124], "id": "value:area", "module": null,
@@ -22,11 +23,15 @@
 --
 -- * Spans are UTF-8 byte offsets, half open, into the same text as
 --   `meadow-syntax/1`'s (`Outline`), and ids are its ids: what is said here
---   of a declaration joins the syntax tree's node by its `id`, and what is
+--   of a declaration joins the syntax tree's node by its `id` and `role`,
+--   and what is
 --   said of an expression joins the tree by its `span`.
 -- * `decls`: each node of the syntax tree that has an id -- each top-level
 --   declaration, and each member under one -- in the order of the tree, a
---   signature and its definition each. `span` is that node's. `type` is
+--   signature and its definition each. `span` is that node's, and `role`
+--   is its role as `meadow-syntax/1` gives it -- `signature` or `definition`
+--   for a `fun` or a `def`, and absent where the tree has none -- so that a
+--   signature and the definition that shares its id are told apart. `type` is
 --   what it declares, as text: a value's type, as inferred or as its
 --   annotation gives it; an effect operation's, a trait method's and an
 --   `impl` method's; a constructor's, as a function of its fields --
@@ -530,7 +535,19 @@ fun saidOf
       let g = fs.g in
       let region = regionOf fs.regions (G.startAt g slot) in
       let failed = H.member region fs.failed in
-      let declared = V.concatMap (\at -> H.getOr [] at declaredHere) (nameStarts g slot) in
+      let bindersAt = \x -> V.concatMap (\at -> H.getOr [] at declaredHere) (nameStarts g x) in
+      -- A signature declares no binder of its own: the definition with its
+      -- id does.
+      let declared =
+        match bindersAt slot with
+        | [] ->
+            V.concatMap
+              (\x ->
+                match x with
+                | (other, (i, _)) -> if i == id then bindersAt other else [])
+              (H.toVec fs.ids)
+        | own -> own
+      in
       let binderOf =
         \kind ->
           V.find
@@ -1557,6 +1574,10 @@ fun droppedLone (n : HashMap Int Int) (t : Type) : Type =
 
 -- --- the JSON -----------------------------------------------------------------
 
+-- A declaration's role, as `meadow-syntax/1` writes it: nothing for none.
+fun roleText (role : String) : String =
+  if S.isEmpty role then "" else S.concat ",\"role\":" (J.quote role)
+
 fun written (file : String) (fs : FileSyntax) (errors : [(Int, Int, String)]) (answer : Answer)
     : String =
   let texts = rendered (namerOf answer.classes) answer.jobs in
@@ -1602,6 +1623,7 @@ fun written (file : String) (fs : FileSyntax) (errors : [(Int, Int, String)]) (a
         in S.concatAll [
              "{\"id\":",
              J.quote d.id,
+             roleText (M.unwrapOr "" (M.map snd (H.lookup d.slot fs.ids))),
              ",\"span\":",
              spanText (G.startAt g d.slot) (G.endAt g d.slot),
              ",\"type\":",

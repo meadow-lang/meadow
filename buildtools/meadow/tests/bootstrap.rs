@@ -6409,6 +6409,9 @@ fun area (s : Shape) : Float =
 
 fun double x = x * 2
 
+fun half : Float -> Float
+fun half x = x / 2.0
+
 fun total (shapes : [Shape]) = V.foldl (\\acc s -> acc + area s) 0.0 shapes
 
 fun main () =
@@ -6551,6 +6554,11 @@ fun main () =
             if !d["id"].as_str().is_some_and(|s| !s.is_empty()) {
                 problems.push(format!("a declaration with no id: {d}"));
             }
+            match d.get("role") {
+                None => {}
+                Some(r) if r == "signature" || r == "definition" => {}
+                Some(r) => problems.push(format!("a declaration's role is {r}")),
+            }
             span_ok("a declaration", &d["span"], false, &mut problems);
             type_ok("a declaration", &d["type"], &mut problems);
             if d.get("params").is_some() != d.get("result").is_some() {
@@ -6626,12 +6634,23 @@ fun main () =
         problems
     }
 
+    /// A node's id, its role (`""` for none) and its span.
+    type Keyed = (String, String, (usize, usize));
+
+    fn key_of(v: &Value) -> Option<Keyed> {
+        Some((
+            v["id"].as_str()?.to_string(),
+            v["role"].as_str().unwrap_or("").to_string(),
+            span_of(&v["span"])?,
+        ))
+    }
+
     /// Every node with an id in the `meadow-syntax/1` tree of `path`, as its
-    /// id and span.
-    fn syntax_ids(dir: &Path, path: &Path) -> BTreeSet<(String, (usize, usize))> {
-        fn go(v: &Value, out: &mut BTreeSet<(String, (usize, usize))>) {
-            if let (Some(id), Some(s)) = (v["id"].as_str(), span_of(&v["span"])) {
-                out.insert((id.to_string(), s));
+    /// id, role and span.
+    fn syntax_ids(dir: &Path, path: &Path) -> BTreeSet<Keyed> {
+        fn go(v: &Value, out: &mut BTreeSet<Keyed>) {
+            if let Some(k) = key_of(v) {
+                out.insert(k);
             }
             for c in v["children"].as_array().into_iter().flatten() {
                 go(c, out);
@@ -6814,6 +6833,26 @@ fun main () =
         assert_eq!(typed("[Circle 1.0, Rect 2.0 3.0]"), ["[Shape]"]);
         assert!(typed("println").iter().all(|t| *t == "String -> () ! Eff"));
         assert_eq!(decl(&v, "value:double")["type"], "n -> n");
+        assert_eq!(decl(&v, "value:double")["role"], "definition");
+        assert!(decl(&v, "type:Shape").get("role").is_none());
+
+        // A signature and its definition are two declarations of one id, in
+        // order, told apart by their roles.
+        let halves: Vec<&Value> = v["decls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["id"] == "value:half")
+            .collect();
+        assert_eq!(halves.len(), 2, "{halves:?}");
+        assert_eq!(halves[0]["role"], "signature");
+        assert_eq!(at(src, &halves[0]["span"]), "fun half : Float -> Float");
+        assert_eq!(halves[0]["type"], "Float -> Float");
+        assert!(halves[0].get("params").is_none());
+        assert_eq!(halves[1]["role"], "definition");
+        assert_eq!(at(src, &halves[1]["span"]), "fun half x = x / 2.0");
+        assert_eq!(halves[1]["type"], "Float -> Float");
+        assert_eq!(halves[1]["params"][0]["type"], "Float");
     }
 
     /// Ids are `meadow-syntax/1`'s: each declaration is a node of the syntax
@@ -6825,16 +6864,17 @@ fun main () =
         let path = package(&dir, "shapes", SHAPES);
         let v = types_of(&dir, &path);
         let ours = syntax_ids(&dir, &path);
-        let ids: BTreeSet<&str> = ours.iter().map(|(id, _)| id.as_str()).collect();
+        let ids: BTreeSet<&str> = ours.iter().map(|(id, _, _)| id.as_str()).collect();
         let decls = v["decls"].as_array().unwrap();
         assert_eq!(decls.len(), ours.len(), "{decls:?}\n{ours:?}");
         for d in decls {
-            let key = (
-                d["id"].as_str().unwrap().to_string(),
-                span_of(&d["span"]).unwrap(),
-            );
+            let key = key_of(d).expect("an id and a span");
             assert!(ours.contains(&key), "{d} is no node of the syntax tree");
         }
+        assert!(
+            ours.iter().any(|(_, role, _)| role == "signature"),
+            "no signature in {ours:?}"
+        );
         let mut theirs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut modules = 0;
         for r in v["refs"].as_array().unwrap() {
@@ -6848,7 +6888,7 @@ fun main () =
                             .iter()
                             .filter(|f| f.exists())
                             .flat_map(|f| syntax_ids(&dir, f))
-                            .map(|(id, _)| id)
+                            .map(|(id, _, _)| id)
                             .collect()
                     });
                     assert!(known.contains(id), "{r}: no such id in `{m}`");
