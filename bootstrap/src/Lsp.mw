@@ -76,6 +76,7 @@ use MeadowBoot.Types (
   Arena, newArena, fresh, freshQuantifiers, substBound, snapshot, rollback, unify, func
 )
 use Std.Char as C
+use MeadowBoot.Paint (errorLine)
 
 lsp! {
   pub Server "meadow" for Editor
@@ -1834,7 +1835,7 @@ fun definitionAround (v : View) (p : CoreProgram) (offset : Int) : Maybe Int =
 -- study answers for all of them.
 @pub fun checkPaths (paths : [String]) =
   match V.find (\p -> not (exists p)) paths with
-  | Just p -> (let u = writeError "error: ${plainPath p}: no such file or directory\n" in 2)
+  | Just p -> (let u = writeError (errorLine "${plainPath p}: no such file or directory") in 2)
   | None ->
       let files = V.concatMap sourcesUnder paths in
       let ed = newEditor () in

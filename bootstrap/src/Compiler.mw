@@ -22,7 +22,8 @@ use Std.Process (Process, getEnv)
 use MeadowBoot.Types.Type.*
 use Lingua.Green (Green)
 use Lingua.Red as R
-use Lingua.Diagnostic (Diagnostic, collect, renderAll, whereAt, message)
+use Lingua.Diagnostic (Diagnostic, collect, whereAt, message)
+use MeadowBoot.Paint (drawnForErr, warningLine)
 use Lingua.Lang (metaStart)
 use MeadowBoot.Syntax
 use MeadowBoot.Parse (checkedTree)
@@ -2362,7 +2363,7 @@ fun compiling (o : UnitsOptions) (u : Given Interface) (clk : Clock) =
            (\i ->
              match (V.get sources i, V.get groups i) with
              | (Just (path, text), Just (Just (_, ds))) ->
-                 (if V.isEmpty ds then [] else [renderAll path text ds])
+                 (if V.isEmpty ds then [] else [drawnForErr path text ds])
              | _ -> [])
            (V.range 0 (V.len sources))
        in if not (V.isEmpty wrong) then Err (S.join "" wrong)
@@ -2565,7 +2566,7 @@ fun attributesOf
           (let root = V.isEmpty (modulePath (pkg == "Std") src path) in
            let file = "${pkg}/${relativeTo (unitDir u) path}" in
            let (wrong, warned) = attributesSaid file text root tree in
-           let said = V.foldl (\w why -> writeError "warning: ${why}\n") () warned in
+           let said = V.foldl (\w why -> writeError (warningLine why)) () warned in
            V.map (\why -> "${why}\n") wrong)
       | _ -> [])
     (V.range 0 (V.len sources))

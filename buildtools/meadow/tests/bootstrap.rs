@@ -5174,6 +5174,232 @@ fn every_glade_case_evaluates_as_the_cek_machine_evaluates_it() {
     );
 }
 
+// --- colour ----------------------------------------------------------------------
+
+/// How a colour test runs MeadowBoot: into a pipe, as every other test here
+/// does; told to colour anyway, with `CLICOLOR_FORCE`, which stands in for a
+/// terminal a test does not have; or told so and told `NO_COLOR` as well,
+/// which wins.
+#[derive(Clone, Copy, Debug)]
+enum Colour {
+    Piped,
+    Forced,
+    Refused,
+}
+
+/// `s` without its colour: every escape `ESC [ … m` taken out.
+fn uncoloured(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(at) = rest.find("\x1b[") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        match after.find('m') {
+            Some(end) => rest = &after[end + 1..],
+            None => {
+                rest = after;
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// MeadowBoot run on `args`, coloured as `colour` says, with `input` for its
+/// standard input where there is any: how it ended, its standard output and
+/// its standard error.
+fn coloured_run(
+    args: &[&str],
+    colour: Colour,
+    input: Option<&Path>,
+) -> (Option<i32>, String, String) {
+    let mut c = Command::new(meadowboot_exe());
+    c.args(args)
+        .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
+        .env("MEADOW", meadow())
+        .env_remove("MEADOWBOOT_EXPANSIONS")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env_remove("CLICOLOR_FORCE");
+    match colour {
+        Colour::Piped => {}
+        Colour::Forced => {
+            c.env("CLICOLOR_FORCE", "1");
+        }
+        Colour::Refused => {
+            c.env("CLICOLOR_FORCE", "1").env("NO_COLOR", "1");
+        }
+    }
+    match input {
+        Some(file) => {
+            c.stdin(std::fs::File::open(file).expect("the input"));
+        }
+        None => {
+            c.stdin(std::process::Stdio::null());
+        }
+    }
+    let out = c.output().expect("MeadowBoot runs");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n"),
+    )
+}
+
+/// A package at `dir`, named `name`, whose root module is `main`.
+fn colour_package(dir: &Path, name: &str, main: &str) {
+    std::fs::create_dir_all(dir.join("src")).expect("a package directory");
+    std::fs::write(
+        dir.join("Meadow.toml"),
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+    )
+    .expect("a manifest");
+    std::fs::write(dir.join("src").join("Main.mw"), main).expect("the root module");
+}
+
+/// What `meadow test` coloured, MeadowBoot's `test` colours as it did: each
+/// test's `ok` green and `FAILED` red on standard output, and its `Finished`
+/// and `Running` lines' verbs bold green on standard error -- the same text
+/// under the colour. Into a pipe, or with `NO_COLOR`, there is none, which is
+/// what every test comparing MeadowBoot's output with the Rust compiler's
+/// relies on.
+#[test]
+fn meadowboot_s_tests_are_coloured_where_meadow_s_were() {
+    let dir = meadow_scratch::scratch!("meadowboot-colour-tests-{}", std::process::id());
+    colour_package(
+        &dir,
+        "Tc",
+        "use Std.Test (assert)\n\n@test fun addsUp () = assert (1 + 1 == 2) \"sums\"\n\n\
+         @test fun isWrong () = assert (1 > 2) \"one is not more than two\"\n\n\
+         fun main () = println \"hi\"\n",
+    );
+    let at = dir.to_string_lossy().into_owned();
+    // What the tests said, in whatever order they finished in, without what
+    // the build said of itself on the way (`Compiled`, then `Fresh`).
+    let lines = |s: &str| {
+        let mut v: Vec<String> = s
+            .lines()
+            .filter(|l| !l.starts_with("   ") && !l.starts_with("meadow: "))
+            .map(str::to_string)
+            .collect();
+        v.sort();
+        v
+    };
+    let (code, out, err) = coloured_run(&["test", &at], Colour::Forced, None);
+    assert_eq!(code, Some(1), "{out}{err}");
+    for want in [
+        "test addsUp ... \x1b[32mok\x1b[0m",
+        "test isWrong ... \x1b[31mFAILED\x1b[0m",
+        "test result: \x1b[31mFAILED\x1b[0m. 1 passed; 1 failed",
+    ] {
+        assert!(out.contains(want), "no {want:?} in:\n{out:?}");
+    }
+    for want in [
+        "\x1b[1;32m    Finished\x1b[0m `test` profile",
+        "\x1b[1;32m     Running\x1b[0m 2 tests",
+    ] {
+        assert!(err.contains(want), "no {want:?} in:\n{err:?}");
+    }
+    let (_, plain_out, plain_err) = coloured_run(&["test", &at], Colour::Piped, None);
+    assert!(
+        !plain_out.contains('\x1b') && !plain_err.contains('\x1b'),
+        "{plain_out:?}{plain_err:?}"
+    );
+    assert_eq!(lines(&uncoloured(&out)), lines(&plain_out));
+    let (_, refused_out, refused_err) = coloured_run(&["test", &at], Colour::Refused, None);
+    assert!(
+        !refused_out.contains('\x1b') && !refused_err.contains('\x1b'),
+        "{refused_out:?}{refused_err:?}"
+    );
+}
+
+/// An error a build draws under its source is drawn in the colours the Rust
+/// compiler drew one in -- `Error:` and the span it is about in red, as
+/// ariadne has them -- and is otherwise the drawing a pipe gets, which has
+/// none. A mistake on the command line is said as clap said it: `error:`
+/// bold red, the value yellow and the flag bold.
+#[test]
+fn meadowboot_s_errors_are_coloured_where_meadow_s_were() {
+    let dir = meadow_scratch::scratch!("meadowboot-colour-errors-{}", std::process::id());
+    // `==` takes no side, so two of them in a row cannot be grouped.
+    colour_package(
+        &dir,
+        "Te",
+        "fun main () = println (show (1 == 1 == True))\n",
+    );
+    let at = dir.to_string_lossy().into_owned();
+    // The drawing alone: from its `Error:` to the corner that closes it.
+    let drawing = |err: &str| {
+        let plain = uncoloured(err);
+        let from = plain
+            .find("Error:")
+            .unwrap_or_else(|| panic!("no drawing in:\n{plain}"));
+        let to = plain[from..].find('╯').map_or(plain.len(), |k| from + k);
+        plain[from..to].to_string()
+    };
+    let (code, _, err) = coloured_run(&["build", &at], Colour::Forced, None);
+    assert_ne!(code, Some(0), "{err}");
+    assert!(
+        err.contains("\x1b[31mError:\x1b[0m"),
+        "no red `Error:` in:\n{err:?}"
+    );
+    let (_, _, plain) = coloured_run(&["build", &at], Colour::Piped, None);
+    assert!(!plain.contains('\x1b'), "{plain:?}");
+    assert_eq!(drawing(&err), drawing(&plain));
+    let (_, _, refused) = coloured_run(&["build", &at], Colour::Refused, None);
+    assert!(!refused.contains('\x1b'), "{refused:?}");
+
+    let (code, _, err) = coloured_run(&["build", &at, "--emit", "nonsense"], Colour::Forced, None);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains(
+            "\x1b[1;31merror:\x1b[0m invalid value '\x1b[33mnonsense\x1b[0m' for '\x1b[1m--emit <KIND>\x1b[0m'"
+        ),
+        "{err:?}"
+    );
+    let (_, _, plain) = coloured_run(&["build", &at, "--emit", "nonsense"], Colour::Piped, None);
+    assert!(
+        plain.contains("error: invalid value 'nonsense' for '--emit <KIND>'"),
+        "{plain:?}"
+    );
+    assert_eq!(uncoloured(&err), plain);
+}
+
+/// MeadowBoot's prompt colours what the Rust prompt coloured: the banner's
+/// logo bold green and its commands bold cyan, what an entry binds with its
+/// name bold and its type cyan, `:help`'s commands, and what is wrong drawn
+/// in red. Into a pipe, or with `NO_COLOR`, none of it.
+#[test]
+fn meadowboot_s_prompt_is_coloured_where_meadow_s_was() {
+    let dir = meadow_scratch::scratch!("meadowboot-colour-prompt-{}", std::process::id());
+    std::fs::create_dir_all(&dir).expect("a directory");
+    let typed = dir.join("typed.txt");
+    std::fs::write(&typed, "def answer = 41\nanswer + \"one\"\n:help\n:q\n").expect("the input");
+    // The prompt is what runs with no command.
+    let (_, out, err) = coloured_run(&[], Colour::Forced, Some(&typed));
+    for want in [
+        "\x1b[1;32m      __",
+        "\x1b[1;36m:help\x1b[0m commands and keys",
+        "\x1b[1manswer\x1b[0m : \x1b[36mInt\x1b[0m",
+        "\x1b[1;36m:help            \x1b[0m  this",
+    ] {
+        assert!(out.contains(want), "no {want:?} in:\n{out:?}");
+    }
+    assert!(
+        err.contains("\x1b[31mError:\x1b[0m"),
+        "no red `Error:` in:\n{err:?}"
+    );
+    for colour in [Colour::Piped, Colour::Refused] {
+        let (_, out, err) = coloured_run(&[], colour, Some(&typed));
+        assert!(out.contains("answer : Int"), "{colour:?}: {out:?}");
+        assert!(
+            !out.contains('\x1b') && !err.contains('\x1b'),
+            "{colour:?}: {out:?}{err:?}"
+        );
+    }
+}
+
 // --- the syntax tree, as JSON ---------------------------------------------------
 
 /// `meadowboot syntax --json`: one source's lossless syntax tree, as the
