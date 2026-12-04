@@ -770,3 +770,33 @@ fn an_update_that_brings_a_newer_build_leaves_the_path_as_it_is() {
     run_on_path(&home, &fake, Op::Update { lang: Lang::Idyll }).unwrap();
     assert!(crate::path::fake::finds(&crate::bin_dir(&home)));
 }
+
+#[test]
+fn an_update_that_only_put_the_default_in_bin_is_said_to_be_that() {
+    let home = scratch_dir("meadowup-tui-repaired").unwrap();
+    let build = Build {
+        lang: Lang::Idyll,
+        name: "stable-0.1.0-alpha-2026-11-30-1234abc".to_string(),
+        record: Some(crate::Record {
+            provenance: crate::Provenance::Release("v0.1.0-alpha".into()),
+            name: Some("stable 0.1.0-alpha 2026-11-30 1234abc".into()),
+            whole: false,
+        }),
+        dir: None,
+        default: true,
+    };
+    let out = toolchains::Outcome {
+        build,
+        changed: true,
+        meadowup: false,
+        also: Vec::new(),
+        removed: Vec::new(),
+        notes: Vec::new(),
+        repaired: true,
+    };
+    let said = installed(&home, Lang::Idyll, out, true, false, NO_FINISH, &mut |_| {}).unwrap();
+    assert_eq!(
+        said,
+        "idyll stable 0.1.0-alpha 2026-11-30 1234abc put in bin, which held another build"
+    );
+}
