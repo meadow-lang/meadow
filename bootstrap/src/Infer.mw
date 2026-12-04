@@ -1106,6 +1106,16 @@ fun consParts (cx : Cx s) (src : HirArena) out (ref : InferringRef) (args : [Hir
   in match namedRecordArg src args (ctorLabels i name) with
      | Just (given, labels) ->
          let fields = hirExprRecordFields src given in
+         let checked =
+           labelsChecked
+             cx
+             src
+             name
+             (V.map (\f -> hirExprFieldName src f) fields)
+             labels
+             "given"
+             True
+         in
          let values =
            V.map
              (\l ->
@@ -1148,6 +1158,62 @@ fun consParts (cx : Cx s) (src : HirArena) out (ref : InferringRef) (args : [Hir
                 ([], cty0)
                 args
           | None -> (V.map (\a0 -> inferExpr src out (plain cx) a0) args, Error))
+
+-- What is wrong with the labels a constructor's record writes, `written`, as
+-- `meadow-rename` says it (`resolve_named_ctor`): one written twice, at the
+-- second; one the constructor `ctor` declares (`declared`) that is not
+-- written, where the constructor is -- for a record built, not for one
+-- matched, which leaves it out; and one written that it does not declare,
+-- at the label. A record built with any of these would be given the wrong
+-- fields, or none, and fail when it ran.
+fun labelsChecked
+    (cx : Cx s)
+    (src : HirArena)
+    (ctor : String)
+    (written : [HirName])
+    (declared : [String])
+    (twice : String)
+    (all : Bool)
+    : () ! { St s | e } =
+  let i = cx.i in
+  -- `Point`, not `Point.Point`, as a message says it.
+  let bare = spelling ctor in
+  let texts = V.map (\n -> hirNameText src n) written in
+  let u =
+    V.foldl
+      (\seen n ->
+        let l = hirNameText src n in
+        if V.elem l seen then
+          (let v = reportAtName cx src n "field `${l}` ${twice} twice" in seen)
+        else V.pushBack seen l)
+      []
+      written
+  in
+  let v =
+    if not all then ()
+    else
+      V.foldl
+        (\x l -> if V.elem l texts then x else report i "missing field `${l}` for `${bare}`")
+        ()
+        declared
+  in
+  -- Each such label once, as it is first written.
+  let w =
+    V.foldl
+      (\said n ->
+        let l = hirNameText src n in
+        if V.elem l declared or V.elem l said then said
+        else (let x = reportAtName cx src n "`${bare}` has no field `${l}`" in V.pushBack said l))
+      []
+      written
+  in ()
+
+-- A problem said to be where the name `n` is written.
+fun reportAtName (cx : Cx s) (src : HirArena) (n : HirName) (msg : String) : () ! { St s | e } =
+  let before = stGetRef cx.i.at in
+  let u = stSetRef cx.i.at (cx.here.m, metaStart (metaHirName src n)) in
+  let v = report cx.i msg in
+  stSetRef cx.i.at before
 
 -- The one argument `args` is, when it is a record with no base for a
 -- constructor with named fields: the record, and the constructor's labels.
@@ -1226,8 +1292,22 @@ fun recordParts (cx : Cx s) (src : HirArena) out (fields : [HirExprField]) base 
 
 -- `{ base | x = v, … }`: a value of a record type keeps its type, each value
 -- its field's; otherwise an anonymous record with every field named.
+-- A field updated twice is wrong whatever the base, as `meadow-rename`
+-- says it, at the second; and one a record type does not have is wrong at
+-- where it is written.
 fun updateParts (cx : Cx s) (src : HirArena) out base (fields : [HirExprField]) =
   let i = cx.i in
+  let twice =
+    V.foldl
+      (\seen f ->
+        let n = hirExprFieldName src f in
+        let l = hirNameText src n in
+        if V.elem l seen then
+          (let v = reportAtName cx src n "field `${l}` is updated twice" in seen)
+        else V.pushBack seen l)
+      []
+      fields
+  in
   let b = base (plain cx) in
   let pruned = zonk i.ar (typInferringExpr out b) in
   let nominal =
@@ -1244,7 +1324,11 @@ fun updateParts (cx : Cx s) (src : HirArena) out base (fields : [HirExprField]) 
          | None -> False)
       in if not one then
            (let fs = V.map (\f -> inferExprField src out (plain cx) f) fields in
-            let v = report i "more than one constructor, so no one record to update" in
+            let v =
+              report
+                i
+                "`${spelling tyname}` has more than one constructor, so there is no one record to update"
+            in
             (b, fs, pruned))
          else
            let fs =
@@ -1253,7 +1337,12 @@ fun updateParts (cx : Cx s) (src : HirArena) out base (fields : [HirExprField]) 
                  let fx = inferExprField src out (plain cx) f in
                  let w =
                    (match H.lookup (hirNameText src (hirExprFieldName src f)) accessors with
-                    | None -> report i "no such field"
+                    | None ->
+                        reportAtName
+                          cx
+                          src
+                          (hirExprFieldName src f)
+                          "`${spelling tyname}` has no field `${hirNameText src (hirExprFieldName src f)}`"
                     | Just sc ->
                         let accessor = instantiate i sc in
                         let field = fresh i.ar in
@@ -1446,6 +1535,16 @@ fun patConsParts (cx : Cx s) (src : HirArena) out (ref : InferringRef) (args : [
   in match namedRecordPat src args (ctorLabels i name) with
      | Just (given, labels) ->
          let fields = hirPatRecordFields src given in
+         let checked =
+           labelsChecked
+             cx
+             src
+             name
+             (V.map (\f -> hirPatFieldName src f) fields)
+             labels
+             "bound"
+             False
+         in
          let parts =
            V.map
              (\l ->
