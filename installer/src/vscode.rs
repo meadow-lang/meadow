@@ -18,8 +18,11 @@ use crate::release::{LookupError, Release, Releases};
 use crate::toolchains::{self, Note};
 use crate::{Channel, NIGHTLY_TAG, Provenance};
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// A VS Code extension a release carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,17 +209,37 @@ fn keep(home: &Path, ext: &Extension, file: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("{} has no name", file.display()))?;
     for old in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         if let Some(n) = old.file_name().to_str()
-            && version_in(ext, n).is_some()
-            && n != name
+            && ((version_in(ext, n).is_some() && n != name) || n.starts_with(PART))
         {
             let _ = std::fs::remove_file(old.path());
         }
     }
+    // Written to a name of its own, made new -- which follows no link, and
+    // takes nothing that is there already -- and then renamed over the
+    // name it is kept by, which replaces whatever is at that name, a link
+    // included, rather than writing through it to where it points.
     let dest = dir.join(name);
-    std::fs::copy(file, &dest)
-        .map_err(|e| format!("could not copy it to {}: {e}", dest.display()))?;
+    let part = dir.join(format!("{PART}{}-{name}", crate::unique()));
+    let copied = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)
+        .and_then(|mut to| {
+            let mut from = std::fs::File::open(file)?;
+            std::io::copy(&mut from, &mut to)?;
+            to.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&part, &dest));
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("could not copy it to {}: {e}", dest.display()));
+    }
     Ok(dest)
 }
+
+/// What [`keep`] names a file it is still writing: `part-<unique>-<name>`,
+/// still a `.vsix` to `uninstall` should one be left by a meadowup killed.
+const PART: &str = "part-";
 
 /// How to install what was kept at `files` by hand.
 fn by_hand(files: &[PathBuf]) -> String {
@@ -235,13 +258,15 @@ fn by_hand(files: &[PathBuf]) -> String {
 /// `meadowup vscode [lang] [--theme]`, once `lang`'s toolchain is in `bin`:
 /// put the extension that runs its server, and with `theme` Meadow's
 /// theme, into `editor`; or with no editor, keep them in the home and say
-/// how to install them by hand. Answering what was done.
+/// how to install them by hand. Answering what was done. The editor is
+/// stopped once `cancel` is set, as a download is.
 pub fn install(
     home: &Path,
     releases: &dyn Releases,
     lang: Lang,
     theme: bool,
     editor: Option<&Editor>,
+    cancel: Option<&AtomicBool>,
     say: &mut dyn FnMut(Note),
 ) -> Result<String, String> {
     let mut wanted = vec![of(lang)];
@@ -263,7 +288,7 @@ pub fn install(
         check(&file)?;
         match editor {
             Some(ed) => {
-                if let Err(e) = ed.install(&file, say) {
+                if let Err(e) = ed.install(&file, cancel, say) {
                     let at = keep(home, ext, &file)?;
                     return Err(format!(
                         "{e}\nIt is kept at {}: install it with \"Extensions: Install from \
@@ -347,13 +372,16 @@ pub fn editor() -> Option<Editor> {
     )
 }
 
-/// The files an editor's command may be, by `command`'s name: on Windows a
-/// `.cmd` -- which is what VS Code puts on the PATH -- or an `.exe`; the
-/// name alone elsewhere. Never the name alone on Windows, which there is
-/// VS Code's script for a Unix shell.
+/// The files an editor's command may be, by `command`'s name: on Windows
+/// its `.cmd`, which VS Code, its Insiders build, VSCodium and Cursor each
+/// put in their `bin`; the name alone elsewhere. Never an `.exe` on
+/// Windows: the directory each is installed in holds the editor itself --
+/// `Code.exe`, which to a file system that ignores case is `code.exe` --
+/// and run, that opens a window and does not return. Nor the name alone,
+/// which there is VS Code's script for a Unix shell.
 fn file_names(command: &str, windows: bool) -> Vec<String> {
     if windows {
-        vec![format!("{command}.cmd"), format!("{command}.exe")]
+        vec![format!("{command}.cmd")]
     } else {
         vec![command.to_string()]
     }
@@ -471,21 +499,80 @@ impl Editor {
     }
 
     /// Run it with `args`, answering what it wrote to its standard output.
-    /// Its standard input is nothing: it is never waited on for a key.
-    fn run(&self, args: &[&OsStr]) -> Result<String, String> {
+    /// Its standard input is nothing: it is never waited on for a key. Nor
+    /// is it waited on for longer than `limit`, or once `cancel` is set:
+    /// then it is stopped, with what it started ([`stop`]).
+    fn run(
+        &self,
+        args: &[&OsStr],
+        limit: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<String, String> {
         if self.is_batch() && !args.iter().all(|a| safe_for_batch(a)) {
             return Err(format!(
                 "a path handed to {} holds a character cmd.exe would read as its own",
                 self.program.display()
             ));
         }
-        let out = Command::new(&self.program)
-            .args(args)
+        let mut cmd = Command::new(&self.program);
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
+            .stderr(Stdio::piped());
+        // A group of its own, to be stopped as one: VS Code's `code` is a
+        // script that starts the program that does the work.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut child = cmd
+            .spawn()
             .map_err(|e| format!("could not run {}: {e}", self.program.display()))?;
+        let drain = |pipe: Option<Box<dyn Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut all = Vec::new();
+                if let Some(mut p) = pipe {
+                    let _ = p.read_to_end(&mut all);
+                }
+                all
+            })
+        };
+        let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+        let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    let stopped = cancel.is_some_and(|c| c.load(Ordering::SeqCst));
+                    if stopped || started.elapsed() >= limit {
+                        stop(&mut child);
+                        // What it started may hold its output open: what
+                        // reads it is left, and ends when that does.
+                        return Err(if stopped {
+                            "stopped".to_string()
+                        } else {
+                            format!(
+                                "{} did not finish in {} seconds, so it was stopped",
+                                self.program.display(),
+                                limit.as_secs()
+                            )
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => {
+                    stop(&mut child);
+                    return Err(format!(
+                        "could not wait for {}: {e}",
+                        self.program.display()
+                    ));
+                }
+            }
+        };
+        let out = std::process::Output {
+            status,
+            stdout: stdout.join().unwrap_or_default(),
+            stderr: stderr.join().unwrap_or_default(),
+        };
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -509,12 +596,19 @@ impl Editor {
     }
 
     /// `code --install-extension <vsix> --force`, saying what it says.
-    pub fn install(&self, vsix: &Path, say: &mut dyn FnMut(Note)) -> Result<(), String> {
-        let said = self.run(&[
+    /// Stopped after [`INSTALL_LIMIT`], or once `cancel` is set.
+    pub fn install(
+        &self,
+        vsix: &Path,
+        cancel: Option<&AtomicBool>,
+        say: &mut dyn FnMut(Note),
+    ) -> Result<(), String> {
+        let args = [
             OsStr::new("--install-extension"),
             vsix.as_os_str(),
             OsStr::new("--force"),
-        ])?;
+        ];
+        let said = self.run(&args, INSTALL_LIMIT, cancel)?;
         for line in said.lines().map(str::trim).filter(|l| !l.is_empty()) {
             say(Note::Info(line.to_string()));
         }
@@ -522,23 +616,61 @@ impl Editor {
     }
 
     /// `code --list-extensions --show-versions`: each extension installed,
-    /// and its version.
-    pub fn list(&self) -> Result<Vec<(String, String)>, String> {
-        let said = self.run(&[
+    /// and its version. Stopped after [`LIST_LIMIT`], or once `cancel` is
+    /// set.
+    pub fn list(&self, cancel: Option<&AtomicBool>) -> Result<Vec<(String, String)>, String> {
+        let args = [
             OsStr::new("--list-extensions"),
             OsStr::new("--show-versions"),
-        ])?;
-        Ok(listed(&said))
+        ];
+        Ok(listed(&self.run(&args, LIST_LIMIT, cancel)?))
     }
 }
 
+/// How long `code --install-extension` is given. In WSL, `code` may fetch
+/// VS Code's server for it before it answers.
+pub const INSTALL_LIMIT: Duration = Duration::from_secs(120);
+
+/// How long `code --list-extensions` is given: what it says is only shown.
+pub const LIST_LIMIT: Duration = Duration::from_secs(30);
+
+/// Stop `child`, and on Windows what it started -- `code.cmd` runs the
+/// editor's own program, which ending `cmd.exe` would leave running --
+/// with the system's own `taskkill`; on Unix its process group, which
+/// [`Editor::run`] gave it.
+fn stop(child: &mut std::process::Child) {
+    let pid = child.id().to_string();
+    let quiet = |mut c: Command| {
+        let _ = c
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    };
+    if cfg!(windows) {
+        if let Ok(taskkill) = crate::release::tool("taskkill") {
+            let mut c = Command::new(taskkill);
+            c.args(["/T", "/F", "/PID", &pid]);
+            quiet(c);
+        }
+    } else {
+        let mut c = Command::new("kill");
+        c.args(["-KILL", "--", &format!("-{pid}")]);
+        quiet(c);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// What `code --list-extensions --show-versions` says, read: a line for
-/// each extension, `publisher.name@version`.
+/// each extension, `publisher.name@version` -- with nothing in it a
+/// terminal would take for an escape, as it is drawn there.
 fn listed(said: &str) -> Vec<(String, String)> {
     said.lines()
         .filter_map(|l| {
             let (id, version) = l.trim().split_once('@')?;
-            Some((id.to_string(), version.to_string()))
+            let plain = |s: &str| crate::ui::printable(s).trim().to_string();
+            Some((plain(id), plain(version)))
         })
         .collect()
 }

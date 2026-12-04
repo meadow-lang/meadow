@@ -122,6 +122,7 @@ pub(crate) const NO_FINISH: Finish = Finish {
     place_self: false,
     modify_path: false,
     editors: Editors::Nowhere,
+    cancel: None,
 };
 
 /// Install `wanted` of `lang` into `home`, as the command line would.
@@ -266,9 +267,15 @@ fn the_editor_is_found_on_the_path_by_its_whole_path_and_never_relative() {
     let code = fake_editor(&bin, "code", false);
     let found = find(Some(&path(&[&other, &bin])), &[], cfg!(windows)).unwrap();
     assert_eq!((found.name, &found.program), ("VS Code", &code));
-    // A relative directory is wherever meadowup was run from: not looked in.
-    let relative = std::env::join_paths([Path::new("bin")]).unwrap();
+    // A relative directory is wherever meadowup was run from: not looked
+    // in, though there is an editor there -- one that, named relative to
+    // where the tests run, is found by its whole path.
+    let here = std::env::current_dir().unwrap();
+    let near = crate::new_dir_in(&here, "meadowup-vscode-relative").unwrap();
+    fake_editor(&near, "code", false);
+    let relative = std::env::join_paths([Path::new(near.file_name().unwrap())]).unwrap();
     assert_eq!(find(Some(&relative), &[], cfg!(windows)), None);
+    assert!(find(Some(&path(&[&near])), &[], cfg!(windows)).is_some());
     // Where it is usually installed, when the PATH has none.
     let found = find(None, std::slice::from_ref(&code), cfg!(windows)).unwrap();
     assert_eq!(found.program, code);
@@ -296,8 +303,175 @@ fn on_windows_the_editor_is_its_cmd_and_never_the_shell_script_beside_it() {
     let found = find(Some(&path), &[], true).unwrap();
     assert_eq!(found.program, dir.join("code.cmd"));
     assert!(found.is_batch());
-    assert_eq!(file_names("codium", true), ["codium.cmd", "codium.exe"]);
+    assert_eq!(file_names("codium", true), ["codium.cmd"]);
     assert_eq!(file_names("codium", false), ["codium"]);
+}
+
+/// Make `dir/name` holding `text`, runnable, as a file must be on Unix to
+/// be found at all.
+fn runnable_file(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let file = dir.join(name);
+    std::fs::write(&file, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&file, mode).unwrap();
+    }
+    file
+}
+
+#[test]
+fn on_windows_the_editor_itself_is_never_taken_for_its_command_line() {
+    // VS Code's own directory holds `Code.exe`, which to NTFS is
+    // `code.exe`; its `bin` holds `code.cmd`. With the first before the
+    // second on the PATH, the editor itself would open a window and wait.
+    let dir = scratch_dir("meadowup-vscode-exe").unwrap();
+    let install = dir.join("Microsoft VS Code");
+    let bin = install.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    runnable_file(&install, "code.exe", "MZ");
+    let only_exe = std::env::join_paths([&install]).unwrap();
+    assert_eq!(find(Some(&only_exe), &[], true), None);
+    let cmd = runnable_file(&bin, "code.cmd", "@echo off\r\n");
+    let both = std::env::join_paths([&install, &bin]).unwrap();
+    assert_eq!(find(Some(&both), &[], true).unwrap().program, cmd);
+}
+
+/// Make a link at `link` to the file `to`, where this system lets a test
+/// make one: Windows asks for a privilege, or developer mode.
+fn file_link(to: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(to, link).is_ok();
+    #[cfg(windows)]
+    return std::os::windows::fs::symlink_file(to, link).is_ok();
+}
+
+#[test]
+fn a_link_at_the_kept_name_is_replaced_and_not_written_through() {
+    let home = scratch_dir("meadowup-vscode-keep-link").unwrap();
+    let outside = scratch_dir("meadowup-vscode-keep-outside").unwrap();
+    let theirs = outside.join("theirs.txt");
+    std::fs::write(&theirs, "theirs").unwrap();
+    std::fs::create_dir_all(home.join(KEPT)).unwrap();
+    let at = home.join(KEPT).join("meadow-0.5.0.vsix");
+    if !file_link(&theirs, &at) {
+        eprintln!("skipped: this system will not let a test make a link to a file");
+        return;
+    }
+    let src = scratch_dir("meadowup-vscode-keep-src").unwrap();
+    let file = src.join("meadow-0.5.0.vsix");
+    std::fs::write(&file, b"PK\x03\x04 new").unwrap();
+    assert_eq!(keep(&home, &MEADOW, &file).unwrap(), at);
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
+    assert!(
+        !std::fs::symlink_metadata(&at)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read(&at).unwrap(), b"PK\x03\x04 new");
+    // Nothing left of the copy on its way.
+    let left: Vec<_> = std::fs::read_dir(home.join(KEPT)).unwrap().collect();
+    assert_eq!(left.len(), 1);
+}
+
+#[test]
+fn an_extensions_directory_that_is_a_link_is_not_kept_in() {
+    let home = scratch_dir("meadowup-vscode-kept-link").unwrap();
+    let outside = scratch_dir("meadowup-vscode-kept-elsewhere").unwrap();
+    let link = home.join(KEPT);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&*outside, &link).unwrap();
+    #[cfg(windows)]
+    {
+        // A junction, which anyone may make.
+        let made = Command::new(crate::release::tool("cmd").unwrap())
+            .arg("/c")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&link)
+            .arg(&*outside)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+    let src = scratch_dir("meadowup-vscode-kept-link-src").unwrap();
+    let file = src.join("meadow-0.5.0.vsix");
+    std::fs::write(&file, b"PK\x03\x04").unwrap();
+    let e = keep(&home, &MEADOW, &file).unwrap_err();
+    assert!(e.contains("not a directory of meadowup's own"), "{e}");
+    assert_eq!(std::fs::read_dir(&*outside).unwrap().count(), 0);
+    let _ = crate::uninstall::remove_link(&link);
+}
+
+/// An editor command that answers nothing for half a minute.
+fn slow_editor(dir: &Path) -> Editor {
+    let program = if cfg!(windows) {
+        runnable_file(
+            dir,
+            "code.cmd",
+            "@echo off\r\nping -n 30 127.0.0.1 >nul\r\n",
+        )
+    } else {
+        runnable_file(dir, "code", "#!/bin/sh\nsleep 30\n")
+    };
+    Editor {
+        name: "VS Code",
+        program,
+    }
+}
+
+#[test]
+fn an_editor_that_does_not_answer_is_stopped_when_its_time_is_up() {
+    let dir = scratch_dir("meadowup-vscode-slow").unwrap();
+    let editor = slow_editor(&dir);
+    let started = Instant::now();
+    let e = editor
+        .run(
+            &[OsStr::new("--list-extensions")],
+            Duration::from_millis(500),
+            None,
+        )
+        .unwrap_err();
+    assert!(e.contains("did not finish in 0 seconds"), "{e}");
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn an_editor_is_stopped_once_it_is_cancelled() {
+    let dir = scratch_dir("meadowup-vscode-cancel").unwrap();
+    let editor = slow_editor(&dir);
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let set = cancel.clone();
+    let setter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        set.store(true, Ordering::SeqCst);
+    });
+    let started = Instant::now();
+    let e = editor.list(Some(&cancel)).unwrap_err();
+    setter.join().unwrap();
+    assert_eq!(e, "stopped");
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn what_the_editor_lists_reaches_the_terminal_without_escapes() {
+    let list = listed("evil.ext@1.0\x1b]0;title\x07\x1b[2J\nx\x1b[1m.y@2\n");
+    for (id, version) in &list {
+        assert!(!id.contains(['\x1b', '\x07']), "{id:?}");
+        assert!(!version.contains(['\x1b', '\x07']), "{version:?}");
+    }
+    assert!(list[0].1.starts_with("1.0"), "{list:?}");
 }
 
 #[test]
@@ -317,7 +491,7 @@ fn nothing_cmd_exe_would_read_as_its_own_is_handed_to_a_batch_file() {
         program: PathBuf::from("C:/x/code.cmd"),
     };
     let e = batch
-        .install(Path::new("C:/100%/x.vsix"), &mut |_| {})
+        .install(Path::new("C:/100%/x.vsix"), None, &mut |_| {})
         .unwrap_err();
     assert!(e.contains("cmd.exe would read"), "{e}");
 }
@@ -354,6 +528,7 @@ fn the_extension_is_handed_to_the_editors_command_line() {
         Lang::Meadow,
         true,
         Some(&editor),
+        None,
         &mut |n| notes.push(n),
     )
     .unwrap();
@@ -398,7 +573,7 @@ fn the_extension_is_handed_to_the_editors_command_line() {
         0
     );
     assert_eq!(
-        editor.list().unwrap()[0],
+        editor.list(None).unwrap()[0],
         ("ChrisMcDearman.Meadow".to_string(), "0.4.0".to_string())
     );
 }
@@ -414,7 +589,16 @@ fn with_no_editor_the_extension_is_kept_and_how_to_install_it_said() {
     std::fs::write(home.join(KEPT).join("meadow-0.4.0.vsix"), "old").unwrap();
     std::fs::write(home.join(KEPT).join("meadow-theme-0.4.0.vsix"), "theirs").unwrap();
 
-    let said = install(&home, &releases, Lang::Meadow, false, None, &mut |_| {}).unwrap();
+    let said = install(
+        &home,
+        &releases,
+        Lang::Meadow,
+        false,
+        None,
+        None,
+        &mut |_| {},
+    )
+    .unwrap();
     let kept = home.join(KEPT).join("meadow-0.5.0.vsix");
     assert_eq!(std::fs::read(&kept).unwrap(), releases.content);
     assert!(!home.join(KEPT).join("meadow-0.4.0.vsix").exists());
@@ -442,9 +626,15 @@ fn a_release_without_an_extension_gives_way_to_the_channels_newest() {
         [Some("meadowboot-v0.1.0-pre.6".to_string()), None]
     );
     let mut notes = Vec::new();
-    install(&home, &releases, Lang::Meadow, false, None, &mut |n| {
-        notes.push(n)
-    })
+    install(
+        &home,
+        &releases,
+        Lang::Meadow,
+        false,
+        None,
+        None,
+        &mut |n| notes.push(n),
+    )
     .unwrap();
     assert_eq!(
         *releases.downloaded.borrow(),
@@ -465,7 +655,7 @@ fn a_release_without_an_extension_gives_way_to_the_channels_newest() {
         ..WithVsix::new(&bare)
     };
     let home = scratch_dir("meadowup-vscode-none").unwrap();
-    let e = install(&home, &none, Lang::Meadow, false, None, &mut |_| {}).unwrap_err();
+    let e = install(&home, &none, Lang::Meadow, false, None, None, &mut |_| {}).unwrap_err();
     assert!(e.contains("could not find the Meadow extension"), "{e}");
     assert!(e.contains("v0.5.0 release"), "{e}");
 }
@@ -487,6 +677,7 @@ fn what_is_not_a_vsix_is_not_handed_to_the_editor() {
         Lang::Meadow,
         false,
         Some(&editor),
+        None,
         &mut |_| {},
     )
     .unwrap_err();
@@ -508,6 +699,7 @@ fn an_editor_that_fails_leaves_the_extension_where_it_can_be_installed_by_hand()
         Lang::Meadow,
         false,
         Some(&editor),
+        None,
         &mut |_| {},
     )
     .unwrap_err();

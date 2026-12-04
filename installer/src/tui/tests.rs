@@ -12,6 +12,7 @@ const NO_FINISH: Finish = Finish {
     place_self: false,
     modify_path: false,
     editors: Editors::Nowhere,
+    cancel: None,
 };
 
 fn fake() -> Fake {
@@ -782,5 +783,30 @@ fn an_editors_line_stays_selected_when_what_it_says_changes() {
             lang: Lang::Idyll,
             server: true
         }
+    );
+}
+
+#[test]
+fn e_needs_this_machine_known_only_where_it_installs_a_toolchain() {
+    let fake = fake();
+    let home = home_with_two(&fake);
+    let unknown = || Err("this machine is not one meadowup knows".to_string());
+    let vscode = |lang| Op::Vscode { lang, theme: false };
+    // Meadow is in bin: only its extension is installed, for any machine.
+    assert_eq!(
+        target_for(&vscode(Lang::Meadow), &home, unknown()),
+        Ok("unknown")
+    );
+    // Idyll is not, and its toolchain must be built for this one.
+    assert!(target_for(&vscode(Lang::Idyll), &home, unknown()).is_err());
+    assert!(target_for(&Op::Update { lang: Lang::Meadow }, &home, unknown()).is_err());
+    let remove = Op::Remove {
+        lang: Lang::Meadow,
+        name: "x".to_string(),
+    };
+    assert_eq!(target_for(&remove, &home, unknown()), Ok("unknown"));
+    assert_eq!(
+        target_for(&vscode(Lang::Idyll), &home, Ok(TARGET)),
+        Ok(TARGET)
     );
 }

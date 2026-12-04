@@ -86,25 +86,43 @@ impl Op {
         }
     }
 
-    /// Whether it may install a toolchain: `vscode` does, where the
-    /// language's is not there to run its server.
-    fn installs(&self) -> bool {
-        matches!(
-            self,
-            Op::Install { .. } | Op::Update { .. } | Op::Vscode { .. }
-        )
+    /// Whether it installs a toolchain into `home`: `vscode` does only
+    /// where the language's is not in `bin` to run its server, as on the
+    /// command line.
+    fn installs(&self, home: &Path) -> bool {
+        match self {
+            Op::Install { .. } | Op::Update { .. } => true,
+            Op::Vscode { lang, .. } => !crate::bin_dir(home).join(lang.exe()).is_file(),
+            Op::Default { .. } | Op::Remove { .. } => false,
+        }
+    }
+}
+
+/// The target `op` is made for, from what this machine was found to be
+/// (`triple`): one not known is refused only for a change that installs a
+/// toolchain, which must be built for it.
+fn target_for(
+    op: &Op,
+    home: &Path,
+    triple: Result<&'static str, String>,
+) -> Result<&'static str, String> {
+    match triple {
+        Err(e) if op.installs(home) => Err(e),
+        t => Ok(t.unwrap_or("unknown")),
     }
 }
 
 /// What an install does beyond the toolchain, as the command line's does:
 /// put this meadowup in `bin` where the release brought none, and `bin` on
 /// the PATH. Neither, in a test. And where a VS Code extension is handed to
-/// an editor's command line: in a test, never the machine's own.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// an editor's command line: in a test, never the machine's own; and what
+/// stops that command part way, as Ctrl-C twice stops a download.
+#[derive(Debug, Clone)]
 pub struct Finish {
     pub place_self: bool,
     pub modify_path: bool,
     pub editors: Editors,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 /// Make the change `op` to `home`, for `target`, telling `say` what is
@@ -124,7 +142,7 @@ pub fn perform(
     let say = std::cell::RefCell::new(say);
     crate::changing(
         home,
-        op.installs(),
+        op.installs(home),
         &mut |w| (say.borrow_mut())(Note::Warn(w)),
         || {
             let mut note = |n: Note| (say.borrow_mut())(n);
@@ -186,6 +204,7 @@ pub fn perform(
                         *lang,
                         *theme,
                         editor.as_ref(),
+                        finish.cancel.as_deref(),
                         &mut note,
                     )?);
                     Ok(said.join("\n"))
@@ -1089,19 +1108,13 @@ fn spawn(home: &Path, op: Op, modify_path: bool) -> Working {
             place_self: true,
             modify_path,
             editors: Editors::System,
+            cancel: Some(stop.clone()),
         };
-        let done = match crate::target_triple() {
-            Err(e) if op.installs() => Err(e),
-            target => {
+        let done = match target_for(&op, &home, crate::target_triple()) {
+            Err(e) => Err(e),
+            Ok(target) => {
                 let github = GitHub::cancellable(&home, stop);
-                perform(
-                    &home,
-                    target.unwrap_or("unknown"),
-                    &github,
-                    &op,
-                    finish,
-                    &mut say,
-                )
+                perform(&home, target, &github, &op, finish, &mut say)
             }
         };
         let _ = tx.send(Msg::Done(done));
@@ -1109,20 +1122,38 @@ fn spawn(home: &Path, op: Op, modify_path: bool) -> Working {
     Working { rx, cancel }
 }
 
+/// The editor being asked which extensions it has: what it says, and what
+/// stops it.
+struct Listing {
+    rx: mpsc::Receiver<Extensions>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Listing {
+    /// Stop it, and give it a moment to stop what it ran, rather than leave
+    /// that running once this process has ended.
+    fn stop(self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        let _ = self.rx.recv_timeout(Duration::from_secs(2));
+    }
+}
+
 /// Ask the editor, on a thread of its own, which extensions it has.
-fn list_extensions() -> mpsc::Receiver<Extensions> {
+fn list_extensions() -> Listing {
     let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
     std::thread::spawn(move || {
         let said = match vscode::editor() {
             None => Extensions::NoEditor,
             Some(e) => Extensions::Listed {
                 editor: e.name,
-                list: e.list().ok(),
+                list: e.list(Some(&stop)).ok(),
             },
         };
         let _ = tx.send(said);
     });
-    rx
+    Listing { rx, cancel }
 }
 
 /// How long [`drain`] waits for the change to be over.
@@ -1204,10 +1235,13 @@ pub fn run(home: &Path, modify_path: bool) -> Result<(), String> {
             working = None;
         }
         if app.take_relist() {
+            if let Some(old) = listing.take() {
+                old.stop();
+            }
             listing = Some(list_extensions());
         }
-        if let Some(rx) = &listing {
-            match rx.try_recv() {
+        if let Some(l) = &listing {
+            match l.rx.try_recv() {
                 Ok(said) => {
                     app.listed(said);
                     listing = None;
@@ -1255,6 +1289,9 @@ pub fn run(home: &Path, modify_path: bool) -> Result<(), String> {
         }
     };
     ratatui::restore();
+    if let Some(l) = listing {
+        l.stop();
+    }
     // The window failed with a change running: it is let finish, rather
     // than ended part way by this process ending.
     if let Some(w) = &working

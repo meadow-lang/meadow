@@ -441,7 +441,9 @@ impl Releases for GitHub {
         progress: &mut dyn FnMut(Download),
     ) -> Result<(Scratch, PathBuf), String> {
         let cancel = self.cancel.as_deref();
-        download(repo, tag, asset, &self.home, cancel, progress).map(|(dir, file, _)| (dir, file))
+        let max = Some(MAX_FILE);
+        download(repo, tag, asset, &self.home, max, cancel, progress)
+            .map(|(dir, file, _)| (dir, file))
     }
 }
 
@@ -462,7 +464,7 @@ pub fn fetch(
     cancel: Option<&AtomicBool>,
     progress: &mut dyn FnMut(Download),
 ) -> Result<(Scratch, u64), String> {
-    let (dir, archive, fetched) = download(repo, tag, asset, home, cancel, progress)?;
+    let (dir, archive, fetched) = download(repo, tag, asset, home, None, cancel, progress)?;
     open(&archive, &dir)?;
     // What is installed is looked for by name under `dir`; the archive
     // itself is not part of what it holds.
@@ -475,12 +477,14 @@ pub fn fetch(
 /// came: answering the directory -- removed when it is dropped, so a
 /// failed download takes its partial file with it -- the file, and how
 /// many bytes were fetched. What [`fetch`] unpacks, and how a VS Code
-/// extension is fetched: over HTTPS alone, as everything here is.
+/// extension is fetched: over HTTPS alone, as everything here is. With
+/// `max`, a file larger than that many bytes is given up on.
 pub fn download(
     repo: &str,
     tag: &str,
     asset: &str,
     home: &Path,
+    max: Option<u64>,
     cancel: Option<&AtomicBool>,
     progress: &mut dyn FnMut(Download),
 ) -> Result<(Scratch, PathBuf, u64), String> {
@@ -497,10 +501,12 @@ pub fn download(
     let archive = dir.join(asset);
 
     let total = content_length(&url, cancel);
-    let mut child = curl_https()?
-        .arg("-o")
-        .arg(&archive)
-        .arg(&url)
+    if let (Some(max), Some(total)) = (max, total)
+        && total > max
+    {
+        return Err(too_big(asset, max));
+    }
+    let mut child = download_command(&archive, &url, max)?
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -519,7 +525,14 @@ pub fn download(
                 return Err(format!("the download of {asset} was stopped"));
             }
             Ok(None) => {
-                progress(Download::Got(grown()));
+                let got = grown();
+                if max.is_some_and(|m| got > m) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    progress(Download::Abandoned);
+                    return Err(too_big(asset, max.unwrap_or_default()));
+                }
+                progress(Download::Got(got));
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
@@ -555,6 +568,28 @@ pub fn download(
     let fetched = grown();
     progress(Download::Finished(fetched));
     Ok((dir, archive, fetched))
+}
+
+/// The most a file fetched with [`Releases::download`] may be: a VS Code
+/// extension is under a megabyte.
+pub const MAX_FILE: u64 = 100 * 1024 * 1024;
+
+fn too_big(asset: &str, max: u64) -> String {
+    format!(
+        "{asset} is larger than {}, which no release's is, so it was not downloaded",
+        crate::ui::size(max)
+    )
+}
+
+/// `curl` to fetch `url` into `file`; with `max`, told to refuse a file
+/// larger than that, as well as being watched for one.
+fn download_command(file: &Path, url: &str, max: Option<u64>) -> Result<Command, String> {
+    let mut curl = curl_https()?;
+    if let Some(max) = max {
+        curl.arg("--max-filesize").arg(max.to_string());
+    }
+    curl.arg("-o").arg(file).arg(url);
+    Ok(curl)
 }
 
 /// Unpack the downloaded `archive` into `dir`, and refuse what it held
@@ -1195,6 +1230,28 @@ mod tests {
         let out = output(child, None).unwrap();
         assert!(out.status.success());
         assert!(out.stdout.len() > 100_000, "{}", out.stdout.len());
+    }
+
+    #[test]
+    fn a_file_downloaded_on_its_own_is_held_to_a_size() {
+        let args = |max| -> Vec<String> {
+            download_command(Path::new("x.vsix"), "https://example.com/x.vsix", max)
+                .unwrap()
+                .get_args()
+                .map(|a| a.to_string_lossy().to_string())
+                .collect()
+        };
+        let capped = args(Some(MAX_FILE));
+        assert!(
+            capped
+                .windows(2)
+                .any(|w| w == ["--max-filesize", &MAX_FILE.to_string()]),
+            "{capped:?}"
+        );
+        assert_eq!(capped.last().unwrap(), "https://example.com/x.vsix");
+        // A toolchain's archive is not.
+        assert!(!args(None).iter().any(|a| a == "--max-filesize"));
+        assert!(too_big("x.vsix", MAX_FILE).contains("100.0 MiB"));
     }
 
     #[test]

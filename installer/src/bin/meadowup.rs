@@ -263,6 +263,21 @@ fn parse(argv: &[String]) -> Result<(Command, Options), String> {
         }
         "vscode" => {
             at_most(0)?;
+            // The extension is the release's its toolchain came from: a
+            // version of its own, or binaries from elsewhere, would be
+            // taken and then not used.
+            for (given, option) in [
+                (opts.version.is_some(), "--version"),
+                (opts.from.is_some(), "--from"),
+            ] {
+                if given {
+                    return Err(format!(
+                        "`{option}` is not an option of `meadowup vscode`: it installs the \
+                         extension of the release the language's toolchain came from. Install \
+                         that toolchain first: `meadowup install`"
+                    ));
+                }
+            }
             Command::Vscode {
                 lang: lang.unwrap_or(Lang::Meadow),
                 theme: opts.theme,
@@ -508,8 +523,15 @@ fn vscode(lang: Lang, theme: bool, opts: &Options) -> Result<(), String> {
     let github = GitHub::new(&opts.home);
     let editor = meadowup::vscode::editor();
     let mut note = sayer();
-    let said =
-        meadowup::vscode::install(&opts.home, &github, lang, theme, editor.as_ref(), &mut note)?;
+    let said = meadowup::vscode::install(
+        &opts.home,
+        &github,
+        lang,
+        theme,
+        editor.as_ref(),
+        None,
+        &mut note,
+    )?;
     println!();
     for line in said.lines() {
         println!("  {line}");
@@ -1026,6 +1048,15 @@ mod tests {
         // Nothing after the language, and the theme only here.
         assert!(cmd(&["vscode", "idyll", "nightly"]).is_err());
         assert!(cmd(&["vscode", "emacs"]).is_err());
+        // Nor a version of its own, or binaries from elsewhere, which it
+        // would not use.
+        for args in [
+            &["vscode", "--version", "v0.2.0"][..],
+            &["vscode", "idyll", "--from", "x"],
+        ] {
+            let e = cmd(args).unwrap_err();
+            assert!(e.contains("not an option of `meadowup vscode`"), "{e}");
+        }
         assert!(cmd(&["install", "--theme"]).is_err());
     }
 
