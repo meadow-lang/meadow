@@ -1688,7 +1688,9 @@ fun stdinText (n : Int) =
 
 -- The most `--stdin` reads: 64 MiB, hundreds of times the biggest source
 -- there is. What is read is held whole, so a count with no bound, given
--- input that never ends, would hold more the longer it ran.
+-- input that never ends, would hold more the longer it ran. It bounds the
+-- reading, not the parse: a source's tree takes far more memory than its
+-- text (about a GiB for a MiB of code), as a file's does.
 def mostRead : Int = 67108864
 
 -- How much is asked of the system at once, and how much of what was read is
