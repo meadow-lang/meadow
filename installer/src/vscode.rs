@@ -256,20 +256,86 @@ fn by_hand(files: &[PathBuf]) -> String {
     said
 }
 
+/// What stops the editor's command part way.
+#[derive(Debug, Clone, Copy)]
+pub enum Stop<'a> {
+    /// Nothing but its time running out.
+    Never,
+    /// This flag, once set: the TUI's, where Ctrl-C is a key.
+    When(&'a AtomicBool),
+    /// Ctrl-C or `SIGTERM` while it runs, on Unix ([`Interrupts`]): the
+    /// command line's, whose editor command is in a process group of its
+    /// own, and so is not sent the terminal's Ctrl-C itself.
+    OnInterrupt,
+}
+
+/// Why [`install`] did not finish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// Stopped while the editor ran: by the TUI, or on the command line by
+    /// the signal `signal`. `kept`, where the extension was kept to install
+    /// by hand, if it could be.
+    Stopped {
+        signal: Option<i32>,
+        kept: Option<PathBuf>,
+    },
+    Failed(String),
+}
+
+impl From<String> for Failure {
+    fn from(said: String) -> Failure {
+        Failure::Failed(said)
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::Failed(said) => f.write_str(said),
+            Failure::Stopped { signal, kept } => {
+                match signal {
+                    Some(s) => write!(f, "stopped by {}", signal_name(*s))?,
+                    None => f.write_str("stopped")?,
+                }
+                if let Some(at) = kept {
+                    write!(
+                        f,
+                        "; the extension is kept at {}, to install with \"Extensions: \
+                         Install from VSIX...\"",
+                        at.display()
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A signal, as a person knows it.
+pub fn signal_name(signal: i32) -> String {
+    #[cfg(unix)]
+    match signal {
+        libc::SIGINT => return "Ctrl-C".to_string(),
+        libc::SIGTERM => return "SIGTERM".to_string(),
+        _ => {}
+    }
+    format!("signal {signal}")
+}
+
 /// `meadowup vscode [lang] [--theme]`, once `lang`'s toolchain is in `bin`:
 /// put the extension that runs its server, and with `theme` Meadow's
 /// theme, into `editor`; or with no editor, keep them in the home and say
 /// how to install them by hand. Answering what was done. The editor is
-/// stopped once `cancel` is set, as a download is.
+/// stopped as `stop` says.
 pub fn install(
     home: &Path,
     releases: &dyn Releases,
     lang: Lang,
     theme: bool,
     editor: Option<&Editor>,
-    cancel: Option<&AtomicBool>,
+    stop: Stop,
     say: &mut dyn FnMut(Note),
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     let mut wanted = vec![of(lang)];
     if theme {
         wanted.push(THEME);
@@ -289,18 +355,43 @@ pub fn install(
         check(&file)?;
         match editor {
             Some(ed) => {
-                if let Err(e) = ed.install(&file, cancel, say) {
+                // Signals are caught only while the editor runs: anywhere
+                // else, Ctrl-C ends meadowup as it always has.
+                let caught = match stop {
+                    Stop::OnInterrupt => Interrupts::catch(),
+                    _ => Interrupts::none(),
+                };
+                let flag = match stop {
+                    Stop::When(flag) => Some(flag),
+                    _ => caught.flag(),
+                };
+                let done = ed.install(&file, flag, say);
+                let signal = caught.caught();
+                drop(caught);
+                let stopped = signal.is_some() || flag.is_some_and(|f| f.load(Ordering::SeqCst));
+                match done {
+                    // Stopped as it finished: nothing more is done.
+                    Ok(()) if stopped => return Err(Failure::Stopped { signal, kept: None }),
+                    Ok(()) => {}
+                    Err(_) if stopped => {
+                        let kept = keep(home, ext, &file).ok();
+                        return Err(Failure::Stopped { signal, kept });
+                    }
                     // The editor's failure is said whether or not the file
                     // could be kept.
-                    return Err(match keep(home, ext, &file) {
-                        Ok(at) => format!(
-                            "{e}\nIt is kept at {}: install it with \"Extensions: Install \
-                             from VSIX...\" from {}'s command palette",
-                            at.display(),
-                            ed.name
-                        ),
-                        Err(k) => format!("{e}\nNor could it be kept to install by hand: {k}"),
-                    });
+                    Err(e) => {
+                        return Err(Failure::Failed(match keep(home, ext, &file) {
+                            Ok(at) => format!(
+                                "{e}\nIt is kept at {}: install it with \"Extensions: Install \
+                                 from VSIX...\" from {}'s command palette",
+                                at.display(),
+                                ed.name
+                            ),
+                            Err(k) => {
+                                format!("{e}\nNor could it be kept to install by hand: {k}")
+                            }
+                        }));
+                    }
                 }
                 said.push(format!("{} {version} installed in {}", ext.what, ed.name));
             }
@@ -676,15 +767,34 @@ pub const LIST_LIMIT: Duration = Duration::from_secs(30);
 struct Tree {
     #[cfg(windows)]
     job: Option<job::Job>,
+    #[cfg(windows)]
+    pid: u32,
     #[cfg(unix)]
     group: libc::pid_t,
 }
 
+#[cfg(all(test, windows))]
+thread_local! {
+    /// For a test: make no job, as where the system will not, so that the
+    /// way it is stopped then is what is tested.
+    pub(crate) static NO_JOB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Tree {
     fn of(child: &std::process::Child) -> Tree {
+        #[cfg(all(test, windows))]
+        let no_job = NO_JOB.with(|n| n.get());
+        #[cfg(all(not(test), windows))]
+        let no_job = false;
         Tree {
             #[cfg(windows)]
-            job: job::Job::holding(child),
+            job: if no_job {
+                None
+            } else {
+                job::Job::holding(child)
+            },
+            #[cfg(windows)]
+            pid: child.id(),
             // The group's id is its first member's, which a group in use
             // keeps from being given to anything else.
             #[cfg(unix)]
@@ -694,9 +804,21 @@ impl Tree {
 
     /// Stop it all, and wait for the command itself.
     fn stop(&self, child: &mut std::process::Child) {
+        // Without a job, what it started while it still runs, with the
+        // system's own `taskkill`, by its whole path.
         #[cfg(windows)]
-        if let Some(job) = &self.job {
-            job.terminate();
+        match &self.job {
+            Some(job) => job.terminate(),
+            None => {
+                if let Ok(taskkill) = crate::release::tool("taskkill") {
+                    let _ = Command::new(taskkill)
+                        .args(["/T", "/F", "/PID", &self.pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
         }
         #[cfg(unix)]
         // SAFETY: a signal sent to a process group; nothing is borrowed.
@@ -759,30 +881,118 @@ mod job {
     }
 }
 
-/// On Unix, a flag Ctrl-C (or `SIGTERM`) sets from now on, instead of
-/// ending meadowup: for the command line, whose editor command has a
-/// process group of its own, and so is not sent the terminal's Ctrl-C, to
-/// stop it and all it started ([`Editor::run`]) before meadowup ends.
-#[cfg(unix)]
-pub fn stop_on_interrupt() -> Option<&'static AtomicBool> {
-    static STOP: AtomicBool = AtomicBool::new(false);
-    extern "C" fn on_signal(_: libc::c_int) {
-        // An atomic store is all a signal handler may safely do here.
-        STOP.store(true, Ordering::SeqCst);
-    }
-    let handler: extern "C" fn(libc::c_int) = on_signal;
-    // SAFETY: the handler only stores to a static atomic.
-    unsafe {
-        libc::signal(libc::SIGINT, handler as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, handler as libc::sighandler_t);
-    }
-    Some(&STOP)
+/// Ctrl-C and `SIGTERM`, caught for as long as this is held, on Unix: for
+/// the command line, while the editor's command runs in a process group
+/// of its own -- and so is not sent the terminal's Ctrl-C itself -- that
+/// it, and all it started, is stopped ([`Editor::run`]) before meadowup
+/// ends.
+///
+/// Caught once only: the second of either is the system's to act on, and
+/// ends meadowup. What was there before is put back when this is dropped;
+/// a signal that was being ignored is left ignored, and not caught. On
+/// Windows nothing is caught: Ctrl-C reaches every program at the console.
+pub struct Interrupts {
+    #[cfg(unix)]
+    previous: Vec<(libc::c_int, libc::sigaction)>,
 }
 
-/// See the Unix one: here, Ctrl-C reaches every program at the console.
-#[cfg(not(unix))]
-pub fn stop_on_interrupt() -> Option<&'static AtomicBool> {
-    None
+#[cfg(unix)]
+static CAUGHT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[cfg(unix)]
+static STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_signal(signal: libc::c_int) {
+    // Atomic stores are all a signal handler may safely do here.
+    CAUGHT.store(signal, Ordering::SeqCst);
+    STOP.store(true, Ordering::SeqCst);
+}
+
+impl Interrupts {
+    /// Catching nothing.
+    pub fn none() -> Interrupts {
+        Interrupts {
+            #[cfg(unix)]
+            previous: Vec::new(),
+        }
+    }
+
+    /// Catch Ctrl-C and `SIGTERM` from now until this is dropped.
+    #[cfg(unix)]
+    pub fn catch() -> Interrupts {
+        CAUGHT.store(0, Ordering::SeqCst);
+        STOP.store(false, Ordering::SeqCst);
+        let mut previous = Vec::new();
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            // SAFETY: `sigaction` with structures of this function's own;
+            // the handler only stores to static atomics.
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, std::ptr::null(), &mut old) != 0
+                    || old.sa_sigaction == libc::SIG_IGN
+                {
+                    continue;
+                }
+                let mut new: libc::sigaction = std::mem::zeroed();
+                let handler: extern "C" fn(libc::c_int) = on_signal;
+                new.sa_sigaction = handler as libc::sighandler_t;
+                new.sa_flags = libc::SA_RESETHAND;
+                libc::sigemptyset(&mut new.sa_mask);
+                if libc::sigaction(signal, &new, &mut old) == 0 {
+                    previous.push((signal, old));
+                }
+            }
+        }
+        Interrupts { previous }
+    }
+
+    #[cfg(not(unix))]
+    pub fn catch() -> Interrupts {
+        Interrupts::none()
+    }
+
+    /// The flag a signal caught sets, if any is being caught.
+    pub fn flag(&self) -> Option<&'static AtomicBool> {
+        #[cfg(unix)]
+        if !self.previous.is_empty() {
+            return Some(&STOP);
+        }
+        None
+    }
+
+    /// The signal caught, if one was.
+    pub fn caught(&self) -> Option<i32> {
+        #[cfg(unix)]
+        if !self.previous.is_empty() {
+            return Some(CAUGHT.load(Ordering::SeqCst)).filter(|&s| s != 0);
+        }
+        None
+    }
+}
+
+impl Drop for Interrupts {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        for (signal, old) in &self.previous {
+            // SAFETY: what `sigaction` answered when this was made.
+            unsafe {
+                libc::sigaction(*signal, old, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+/// End this process as `signal` would have, once what it caught it for is
+/// done -- so that the shell that ran it sees it was interrupted -- or
+/// failing that, with the exit code a shell gives it.
+pub fn end_by(signal: i32) -> ! {
+    #[cfg(unix)]
+    // SAFETY: the signal's own action put back, and it raised.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+    std::process::exit(128 + signal)
 }
 
 /// What `code --list-extensions --show-versions` says, read: a line for

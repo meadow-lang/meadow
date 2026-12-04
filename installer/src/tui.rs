@@ -198,15 +198,24 @@ pub fn perform(
                         )?);
                     }
                     let editor = finish.editors.find();
-                    said.push(vscode::install(
-                        home,
-                        releases,
-                        *lang,
-                        *theme,
-                        editor.as_ref(),
-                        finish.cancel.as_deref(),
-                        &mut note,
-                    )?);
+                    // Stopped by Ctrl-C twice, which here is a key: no
+                    // signal is caught.
+                    let stop = match finish.cancel.as_deref() {
+                        Some(flag) => vscode::Stop::When(flag),
+                        None => vscode::Stop::Never,
+                    };
+                    said.push(
+                        vscode::install(
+                            home,
+                            releases,
+                            *lang,
+                            *theme,
+                            editor.as_ref(),
+                            stop,
+                            &mut note,
+                        )
+                        .map_err(|f| f.to_string())?,
+                    );
                     Ok(said.join("\n"))
                 }
             }

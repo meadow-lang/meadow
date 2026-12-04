@@ -548,22 +548,7 @@ pub fn download(
             let _ = err.read_to_string(&mut said);
         }
         let said = redact(said.trim(), None);
-        let said = said.as_str();
-        // Only a 404 says the file is not there; anything else is the
-        // network, or GitHub, and says nothing of what the release has.
-        if said.is_empty() || said.contains("error: 404") {
-            return Err(format!(
-                "no build of {tag} for this machine in {repo}.\n\
-                 Looked for {asset}{}",
-                match said {
-                    "" => String::new(),
-                    s => format!(" ({s})"),
-                }
-            ));
-        }
-        return Err(format!(
-            "could not download {asset} of the {tag} release of {repo}: {said}"
-        ));
+        return Err(failed_download(signal_of(&status), &said, repo, tag, asset));
     }
     // Once more now it is done: what arrived between the last look and the
     // end, from a `curl` that did not know the length ahead, and so could
@@ -571,6 +556,40 @@ pub fn download(
     let fetched = finished(asset, max, &archive).inspect_err(|_| progress(Download::Abandoned))?;
     progress(Download::Finished(fetched));
     Ok((dir, archive, fetched))
+}
+
+/// What a failed download of `asset` says, from what ended `curl` -- a
+/// signal, or an exit code -- and what it `said` on its standard error.
+fn failed_download(signal: Option<i32>, said: &str, repo: &str, tag: &str, asset: &str) -> String {
+    // Ended by a signal -- Ctrl-C, which reaches it as it reaches this --
+    // it says nothing, and that says nothing of what the release has.
+    if let Some(s) = signal {
+        return format!("the download of {asset} was stopped (curl ended by signal {s})");
+    }
+    // Only a 404 says the file is not there; anything else is the
+    // network, or GitHub, and says nothing of what the release has.
+    if said.is_empty() || said.contains("error: 404") {
+        return format!(
+            "no build of {tag} for this machine in {repo}.\n\
+             Looked for {asset}{}",
+            match said {
+                "" => String::new(),
+                s => format!(" ({s})"),
+            }
+        );
+    }
+    format!("could not download {asset} of the {tag} release of {repo}: {said}")
+}
+
+/// The signal that ended a program, where one did.
+#[cfg(unix)]
+fn signal_of(status: &std::process::ExitStatus) -> Option<i32> {
+    std::os::unix::process::ExitStatusExt::signal(status)
+}
+
+#[cfg(not(unix))]
+fn signal_of(_status: &std::process::ExitStatus) -> Option<i32> {
+    None
 }
 
 /// Whether `got` bytes of `asset` are within `max`.
@@ -1283,6 +1302,23 @@ mod tests {
         assert!(e.contains("x.vsix is larger than 1.0 KiB"), "{e}");
         assert_eq!(finished("x.vsix", Some(4096), &file), Ok(2048));
         assert_eq!(finished("x.vsix", None, &file), Ok(2048));
+        // At the limit is within it; a byte over is not.
+        assert_eq!(finished("x.vsix", Some(2048), &file), Ok(2048));
+        std::fs::write(&file, [0u8; 2049]).unwrap();
+        assert!(finished("x.vsix", Some(2048), &file).is_err());
+    }
+
+    #[test]
+    fn a_download_ended_by_a_signal_is_stopped_not_missing() {
+        let (repo, tag, asset) = ("meadow-lang/meadow", "v0.4.0", "meadow-0.4.0.vsix");
+        // Ctrl-C ends curl saying nothing, which is not a 404.
+        let said = failed_download(Some(2), "", repo, tag, asset);
+        assert!(said.contains("was stopped"), "{said}");
+        assert!(!said.contains("no build"), "{said}");
+        let said = failed_download(None, "", repo, tag, asset);
+        assert!(said.contains("no build of v0.4.0"), "{said}");
+        let said = failed_download(None, "curl: (6) Could not resolve host", repo, tag, asset);
+        assert!(said.contains("could not download"), "{said}");
     }
 
     #[test]

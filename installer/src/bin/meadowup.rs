@@ -36,11 +36,13 @@ use meadowup::lang::Lang;
 use meadowup::release::{Download, GitHub};
 use meadowup::toolchains::{self, Build, Manager, Note, Request, number};
 use meadowup::ui::{self, bold};
+use meadowup::vscode::{Failure, Stop};
 use meadowup::{
     Provenance, bin_dir, closing_hint, exe_name, home, path, uninstall, up_name, version_of,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -68,6 +70,11 @@ fn main() -> ExitCode {
     };
     if pause {
         meadowup::wait_for_enter();
+    }
+    // Stopped by a signal: ended as it would have been, for the shell.
+    let signal = INTERRUPTED.load(Ordering::SeqCst);
+    if signal != 0 {
+        meadowup::vscode::end_by(signal);
     }
     code
 }
@@ -508,6 +515,10 @@ fn install(
     Ok(())
 }
 
+/// The signal that stopped `meadowup vscode` while it ran the editor, if
+/// one did: what `main` ends by, once what was done is said.
+static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
+
 /// `meadowup vscode [lang] [--theme]`: the extension that runs `lang`'s
 /// language server, put in VS Code -- and `lang`'s toolchain installed
 /// first, as `meadowup install` installs it, where it is not in `bin`, for
@@ -523,21 +534,27 @@ fn vscode(lang: Lang, theme: bool, opts: &Options) -> Result<(), String> {
     let github = GitHub::new(&opts.home);
     let editor = meadowup::vscode::editor();
     let mut note = sayer();
-    // Ctrl-C stops the editor's command, and what it started, rather than
-    // leaving them running: on Unix they are not sent the terminal's.
-    let interrupted = meadowup::vscode::stop_on_interrupt();
+    // Ctrl-C while the editor runs stops it, and what it started, rather
+    // than leaving them running: on Unix they are not sent the terminal's.
+    // And then this ends as the signal would have ended it, once the home
+    // is unlocked ([`INTERRUPTED`]).
     let said = meadowup::vscode::install(
         &opts.home,
         &github,
         lang,
         theme,
         editor.as_ref(),
-        interrupted,
+        Stop::OnInterrupt,
         &mut note,
     )
-    .map_err(|e| match e.as_str() {
-        "stopped" => "stopped by Ctrl-C".to_string(),
-        _ => e,
+    .map_err(|f| {
+        if let Failure::Stopped {
+            signal: Some(s), ..
+        } = &f
+        {
+            INTERRUPTED.store(*s, Ordering::SeqCst);
+        }
+        f.to_string()
     })?;
     println!();
     for line in said.lines() {

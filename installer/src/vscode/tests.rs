@@ -536,7 +536,7 @@ fn the_extension_is_handed_to_the_editors_command_line() {
         Lang::Meadow,
         true,
         Some(&editor),
-        None,
+        Stop::Never,
         &mut |n| notes.push(n),
     )
     .unwrap();
@@ -603,7 +603,7 @@ fn with_no_editor_the_extension_is_kept_and_how_to_install_it_said() {
         Lang::Meadow,
         false,
         None,
-        None,
+        Stop::Never,
         &mut |_| {},
     )
     .unwrap();
@@ -640,7 +640,7 @@ fn a_release_without_an_extension_gives_way_to_the_channels_newest() {
         Lang::Meadow,
         false,
         None,
-        None,
+        Stop::Never,
         &mut |n| notes.push(n),
     )
     .unwrap();
@@ -663,7 +663,17 @@ fn a_release_without_an_extension_gives_way_to_the_channels_newest() {
         ..WithVsix::new(&bare)
     };
     let home = scratch_dir("meadowup-vscode-none").unwrap();
-    let e = install(&home, &none, Lang::Meadow, false, None, None, &mut |_| {}).unwrap_err();
+    let e = install(
+        &home,
+        &none,
+        Lang::Meadow,
+        false,
+        None,
+        Stop::Never,
+        &mut |_| {},
+    )
+    .unwrap_err()
+    .to_string();
     assert!(e.contains("could not find the Meadow extension"), "{e}");
     assert!(e.contains("v0.5.0 release"), "{e}");
 }
@@ -685,10 +695,11 @@ fn what_is_not_a_vsix_is_not_handed_to_the_editor() {
         Lang::Meadow,
         false,
         Some(&editor),
-        None,
+        Stop::Never,
         &mut |_| {},
     )
-    .unwrap_err();
+    .unwrap_err()
+    .to_string();
     assert!(e.contains("not a VS Code extension"), "{e}");
     assert!(calls(&editors).is_empty());
 }
@@ -707,10 +718,11 @@ fn an_editor_that_fails_leaves_the_extension_where_it_can_be_installed_by_hand()
         Lang::Meadow,
         false,
         Some(&editor),
-        None,
+        Stop::Never,
         &mut |_| {},
     )
-    .unwrap_err();
+    .unwrap_err()
+    .to_string();
     assert!(e.contains("it went wrong"), "{e}");
     let kept = home.join(KEPT).join("meadow-0.5.0.vsix");
     assert!(kept.is_file());
@@ -880,25 +892,211 @@ fn an_editor_that_fails_is_said_to_even_when_the_file_cannot_be_kept() {
         Lang::Meadow,
         false,
         Some(&editor),
-        None,
+        Stop::Never,
         &mut |_| {},
     )
-    .unwrap_err();
+    .unwrap_err()
+    .to_string();
     assert!(e.contains("it went wrong"), "{e}");
     assert!(e.contains("Nor could it be kept"), "{e}");
     assert!(e.contains("not a directory of meadowup's own"), "{e}");
 }
 
+#[test]
+fn an_editor_stopped_part_way_is_said_to_be_stopped_and_how() {
+    let fake = fake();
+    let releases = WithVsix::new(&fake);
+    let home = scratch_dir("meadowup-vscode-stopped").unwrap();
+    let editors = scratch_dir("meadowup-vscode-stopped-editor").unwrap();
+    fake_editor(&editors, "code", false);
+    let editor = Editors::In(editors.to_path_buf()).find().unwrap();
+    // Asked to stop before it starts: it is stopped as soon as it is run.
+    let flag = AtomicBool::new(true);
+    let got = install(
+        &home,
+        &releases,
+        Lang::Meadow,
+        true,
+        Some(&editor),
+        Stop::When(&flag),
+        &mut |_| {},
+    );
+    let kept = home.join(KEPT).join("meadow-0.5.0.vsix");
+    assert_eq!(
+        got,
+        Err(Failure::Stopped {
+            signal: None,
+            kept: Some(kept.clone())
+        })
+    );
+    // Nothing more: not the theme.
+    assert_eq!(releases.downloaded.borrow().len(), 1);
+    let said = got.unwrap_err().to_string();
+    assert!(
+        said.starts_with("stopped; the extension is kept at"),
+        "{said}"
+    );
+    assert!(said.contains(&kept.display().to_string()), "{said}");
+
+    // On the command line, by what stopped it.
+    #[cfg(unix)]
+    for (signal, by) in [(libc::SIGINT, "Ctrl-C"), (libc::SIGTERM, "SIGTERM")] {
+        let f = Failure::Stopped {
+            signal: Some(signal),
+            kept: None,
+        };
+        assert_eq!(f.to_string(), format!("stopped by {by}"));
+    }
+}
+
+/// What changes how this process takes a signal, one test at a time: it is
+/// the whole process's.
+#[cfg(unix)]
+static SIGNALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// How this process takes `signal` now.
+#[cfg(unix)]
+fn action_of(signal: libc::c_int) -> libc::sighandler_t {
+    // SAFETY: a query, into a structure of this function's own.
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut now);
+        now.sa_sigaction
+    }
+}
+
+/// Take `signal` with `handler` (or `SIG_IGN`, `SIG_DFL`), answering what
+/// was there, to be put back.
+#[cfg(unix)]
+fn set_action(signal: libc::c_int, handler: libc::sighandler_t) -> libc::sigaction {
+    // SAFETY: structures of this function's own; the handlers set by the
+    // tests do nothing.
+    unsafe {
+        let mut new: libc::sigaction = std::mem::zeroed();
+        let mut old: libc::sigaction = std::mem::zeroed();
+        new.sa_sigaction = handler;
+        libc::sigemptyset(&mut new.sa_mask);
+        libc::sigaction(signal, &new, &mut old);
+        old
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn before(_: libc::c_int) {}
+
 #[cfg(unix)]
 #[test]
-fn ctrl_c_on_the_command_line_sets_what_stops_the_editor() {
-    let stop = stop_on_interrupt().unwrap();
-    stop.store(false, Ordering::SeqCst);
-    // SAFETY: the handler set just now only stores to an atomic.
+fn ctrl_c_is_caught_once_while_the_editor_runs_and_then_put_back() {
+    let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+    let handler: extern "C" fn(libc::c_int) = before;
+    let mine = handler as libc::sighandler_t;
+    let was_int = set_action(libc::SIGINT, mine);
+    let was_term = set_action(libc::SIGTERM, mine);
+
+    let caught = Interrupts::catch();
+    let flag = caught.flag().unwrap();
+    assert!(!flag.load(Ordering::SeqCst));
+    assert_eq!(caught.caught(), None);
+    // SAFETY: the handler set only stores to atomics.
     unsafe {
-        libc::raise(libc::SIGINT);
+        libc::raise(libc::SIGTERM);
     }
-    // Handled, and so this process is still here to see it.
-    assert!(stop.load(Ordering::SeqCst));
-    stop.store(false, Ordering::SeqCst);
+    // Handled, so this process is still here; which signal it was is kept,
+    // and the next of it is the system's to act on.
+    assert!(flag.load(Ordering::SeqCst));
+    assert_eq!(caught.caught(), Some(libc::SIGTERM));
+    assert_eq!(action_of(libc::SIGTERM), libc::SIG_DFL);
+    drop(caught);
+    // What was there before is put back, for both.
+    assert_eq!(action_of(libc::SIGINT), mine);
+    assert_eq!(action_of(libc::SIGTERM), mine);
+
+    // A signal ignored when it began is left ignored, and not caught.
+    set_action(libc::SIGTERM, libc::SIG_IGN);
+    let caught = Interrupts::catch();
+    assert_eq!(action_of(libc::SIGTERM), libc::SIG_IGN);
+    assert_ne!(action_of(libc::SIGINT), mine);
+    drop(caught);
+    assert_eq!(action_of(libc::SIGTERM), libc::SIG_IGN);
+    assert_eq!(action_of(libc::SIGINT), mine);
+
+    // Nor anything at all where both are ignored.
+    set_action(libc::SIGINT, libc::SIG_IGN);
+    let caught = Interrupts::catch();
+    assert!(caught.flag().is_none());
+    drop(caught);
+
+    // SAFETY: what was there when the test began.
+    unsafe {
+        libc::sigaction(libc::SIGINT, &was_int, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &was_term, std::ptr::null_mut());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_on_the_command_line_stops_the_editor_and_says_so() {
+    let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+    let fake = fake();
+    let releases = WithVsix::new(&fake);
+    let home = scratch_dir("meadowup-vscode-ctrl-c").unwrap();
+    let editors = scratch_dir("meadowup-vscode-ctrl-c-editor").unwrap();
+    let editor = slow_editor(&editors);
+    // Ctrl-C half a second in, while the editor runs, sent to the process
+    // as a terminal sends it.
+    let sender = std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(500));
+        // SAFETY: a signal to this process, which is catching it.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGINT);
+        }
+    });
+    let started = Instant::now();
+    let got = install(
+        &home,
+        &releases,
+        Lang::Meadow,
+        false,
+        Some(&editor),
+        Stop::OnInterrupt,
+        &mut |_| {},
+    );
+    sender.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(15));
+    let f = got.unwrap_err();
+    assert_eq!(
+        f,
+        Failure::Stopped {
+            signal: Some(libc::SIGINT),
+            kept: Some(home.join(KEPT).join("meadow-0.5.0.vsix"))
+        }
+    );
+    assert!(f.to_string().starts_with("stopped by Ctrl-C"), "{f}");
+    // And Ctrl-C is the system's again once the editor is done.
+    assert_ne!(action_of(libc::SIGINT), {
+        let h: extern "C" fn(libc::c_int) = super::on_signal;
+        h as libc::sighandler_t
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn without_a_job_what_the_editor_started_is_still_stopped() {
+    // Where the system makes no job, what is running is stopped by
+    // `taskkill /T`: the command, and what it started while it runs.
+    super::NO_JOB.with(|n| n.set(true));
+    let dir = scratch_dir("meadowup-vscode-no-job").unwrap();
+    let editor = editor_that_starts_another(&dir, true);
+    let started = Instant::now();
+    let got = editor.run(
+        &[OsStr::new("--list-extensions")],
+        Duration::from_secs(1),
+        None,
+    );
+    super::NO_JOB.with(|n| n.set(false));
+    let e = got.unwrap_err();
+    assert!(e.contains("did not finish in 1 seconds"), "{e}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(3500));
+    assert!(!dir.join("marker.txt").exists(), "what it started was left");
 }
