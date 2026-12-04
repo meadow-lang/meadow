@@ -49,35 +49,44 @@ fn as_meadowboot_builds() -> meadow::Options {
 /// that none of them pays for a build, and as many as there is room for can
 /// run at once.
 fn meadowboot_exe() -> PathBuf {
-    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    BUILT
-        .get_or_init(|| {
-            let dir = repo().join("bootstrap");
-            let build = |offline: bool| {
-                let mut c = Command::new(meadow());
-                c.arg("build").arg("--release");
-                if offline {
-                    c.arg("--offline");
-                }
-                c.arg(&dir).output().expect("meadow runs")
-            };
-            let mut out = build(true);
-            // Online again only for what offline could not have: a dependency
-            // not fetched yet.
-            if !out.status.success()
-                && String::from_utf8_lossy(&out.stderr).contains("not in the cache")
-            {
-                out = build(false);
+    // The answer is kept whichever it is: after a build that failed, every
+    // test fails at once with why, rather than each building again -- half a
+    // minute a test -- to fail the same way.
+    static BUILT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    let built = BUILT.get_or_init(|| {
+        let dir = repo().join("bootstrap");
+        let build = |offline: bool| {
+            let mut c = Command::new(meadow());
+            c.arg("build").arg("--release");
+            if offline {
+                c.arg("--offline");
             }
-            assert!(
-                out.status.success(),
+            c.arg(&dir)
+                .output()
+                .map_err(|e| format!("{} does not run: {e}", meadow().display()))
+        };
+        let mut out = build(true)?;
+        // Online again only for what offline could not have: a dependency
+        // not fetched yet.
+        if !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("not in the cache")
+        {
+            out = build(false)?;
+        }
+        if !out.status.success() {
+            return Err(format!(
                 "MeadowBoot did not build:\n{}",
                 String::from_utf8_lossy(&out.stderr)
-            );
-            dir.join("target/release/native/silo")
-                .join(format!("MeadowBoot{}", std::env::consts::EXE_SUFFIX))
-        })
-        .clone()
+            ));
+        }
+        Ok(dir
+            .join("target/release/native/silo")
+            .join(format!("MeadowBoot{}", std::env::consts::EXE_SUFFIX)))
+    });
+    match built {
+        Ok(exe) => exe.clone(),
+        Err(why) => panic!("{why}"),
+    }
 }
 
 /// What MeadowBoot prints for `args`.
