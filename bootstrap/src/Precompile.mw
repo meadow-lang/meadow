@@ -24,7 +24,7 @@ use MeadowBoot.Compiler (
   hostOs,
   relocated
 )
-use MeadowBoot.Unit (stdDir, selfKey, absolute)
+use MeadowBoot.Unit (stdDir, selfKey, absolute, scratchDir)
 use Std.Collections.Vector as V
 use Std.String as S
 use Std.Path as Path
@@ -34,7 +34,7 @@ use Std.Result as Res
 use Std.Result.Result.*
 use Std.Fs (readToString, writeString, readDir, createDirAll, removeDirAll, isDir, exists)
 use Std.Console (writeError)
-use Std.Process (getEnv, setEnv, currentPid)
+use Std.Process (setEnv, currentPid)
 
 -- Write the precompiled library where `args` say; whether it was written.
 @pub fun precompileStd (args : [String]) =
@@ -52,9 +52,7 @@ use Std.Process (getEnv, setEnv, currentPid)
        in False)
   | (Just out, Just std) ->
       let home =
-        Path.join
-          (M.unwrapOr (M.unwrapOr "/tmp" (getEnv "TMPDIR")) (getEnv "TEMP"))
-          "meadowboot-precompile-${show (currentPid ())}"
+        Path.join (scratchDir ()) "meadowboot-precompile-${show (currentPid ())}"
       in
       let made = createDirAll (Path.join home "src") in
       let a =
