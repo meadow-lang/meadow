@@ -1883,7 +1883,8 @@ fn blocking_bin<T>(bin: &Path, f: impl FnOnce() -> T) -> Option<T> {
     set(0o444);
     if std::fs::write(bin.join("probe"), "").is_ok() {
         set(0o644);
-        return None; // run as root
+        skipped("no permission stops what runs as root");
+        return None;
     }
     let done = f();
     set(0o644);
@@ -1951,7 +1952,11 @@ fn removing_another_toolchain_puts_back_a_default_bin_does_not_hold() {
     h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_NIGHTLY, false))
         .unwrap();
     assert_put_right(&h);
-    assert!(h.said().contains("put back in bin"), "{}", h.said());
+    assert!(
+        h.said().contains("is put in bin, which held another build"),
+        "{}",
+        h.said()
+    );
 }
 
 #[test]
@@ -1972,4 +1977,121 @@ fn what_keeps_the_last_idyll_in_bin_is_said_as_it_is_on_each_system() {
         assert!(said.starts_with("could not remove x"), "{said}");
         assert!(said.contains("`meadowup remove idyll legacy`"), "{said}");
     }
+}
+
+/// Say, where whoever runs the tests sees it even with the output of
+/// passing tests hidden, that a test did not check what it is for.
+#[cfg(unix)]
+fn skipped(why: &str) {
+    use std::io::Write;
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("a test")
+        .to_string();
+    let _ = writeln!(std::io::stderr(), "note: {test} checked nothing: {why}");
+}
+
+/// A home where a remove stopped after it named the stable the default,
+/// before the nightly in `bin` was moved aside.
+fn named_but_not_placed(which: &str) -> (Fake, Home) {
+    let (fake, h) = two_idylls(which);
+    write_default(&h.home, Lang::Idyll, IDYLL_STABLE).unwrap();
+    set_channel(&h.home, Lang::Idyll, Channel::Stable).unwrap();
+    (fake, h)
+}
+
+#[test]
+fn a_remove_that_cannot_put_the_default_in_bin_says_what_to_run() {
+    let (fake, mut h) = named_but_not_placed("idyll-repair-remove-fails");
+    let bin = h.bin();
+    let Some(done) = blocking_bin(&bin, || {
+        h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_NIGHTLY, false))
+    }) else {
+        return;
+    };
+    let err = done.unwrap_err();
+    assert!(
+        err.starts_with(&format!(
+            "idyll {IDYLL_NIGHTLY} is removed, but {IDYLL_STABLE} could not be put in bin ("
+        )),
+        "{err}"
+    );
+    assert!(
+        err.ends_with(&format!("run `meadowup default idyll {IDYLL_STABLE}`")),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_update_that_cannot_put_the_default_in_bin_says_what_to_run() {
+    let (fake, mut h) = named_but_not_placed("idyll-repair-update-fails");
+    let bin = h.bin();
+    let Some(done) = blocking_bin(&bin, || h.update(&fake, Lang::Idyll)) else {
+        return;
+    };
+    let err = done.unwrap_err();
+    assert!(
+        err.starts_with(&format!(
+            "idyll {IDYLL_STABLE} is the default, but could not be put in bin ("
+        )),
+        "{err}"
+    );
+    assert!(
+        err.ends_with(&format!("run `meadowup default idyll {IDYLL_STABLE}`")),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_update_that_only_puts_the_default_in_bin_is_a_repair_not_an_update() {
+    let (fake, mut h) = named_but_not_placed("idyll-repair-update");
+    let out = h.update(&fake, Lang::Idyll).unwrap();
+    assert!(out.changed && out.repaired, "{out:?}");
+    assert_eq!(out.build.name, IDYLL_STABLE);
+    assert!(out.removed.is_empty());
+    assert_eq!(read(&h.bin().join(exe("idyll"))), IDYLL_STABLE_SAYS);
+    assert!(
+        h.said().contains(&format!(
+            "idyll {IDYLL_STABLE} is the default, and is put in bin, which held another build"
+        )),
+        "{}",
+        h.said()
+    );
+}
+
+#[test]
+fn a_healthy_update_or_remove_puts_nothing_in_bin_and_says_no_repair() {
+    let (fake, mut h) = two_idylls("idyll-no-repair");
+    let out = h.update(&fake, Lang::Idyll).unwrap();
+    assert!(!out.changed && !out.repaired, "{out:?}");
+    h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_STABLE, false))
+        .unwrap();
+    h.run(&fake, |m| m.set_default(Lang::Idyll, "nightly"))
+        .unwrap();
+    assert!(!h.said().contains("put in bin"), "{}", h.said());
+    assert_eq!(
+        read(&h.bin().join(exe("idyll"))),
+        "idyll nightly 2026-12-01 5678def"
+    );
+}
+
+#[test]
+fn a_remove_that_cannot_record_the_channel_changes_nothing() {
+    // The default named and the channel it is of are written together,
+    // before the nightly is moved aside: where the channel cannot be
+    // written, the nightly is not removed, and is the default still. Before,
+    // the channel was written after the move, and a run stopped between
+    // them left the removed nightly's channel to be followed.
+    let (fake, mut h) = two_idylls("idyll-channel-unwritable");
+    let file = lang_dir(&h.home, Lang::Idyll).join("channel");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir_all(file.join("in-the-way")).unwrap();
+    let done = h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_NIGHTLY, false));
+    assert!(done.is_err());
+    assert_eq!(h.names(Lang::Idyll), [IDYLL_NIGHTLY, IDYLL_STABLE]);
+    assert_eq!(h.default_name(Lang::Idyll).as_deref(), Some(IDYLL_NIGHTLY));
+    assert_eq!(
+        read(&h.bin().join(exe("idyll"))),
+        "idyll nightly 2026-12-01 5678def"
+    );
 }

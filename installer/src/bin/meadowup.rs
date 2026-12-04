@@ -396,6 +396,18 @@ fn install(
         }
         return Ok(());
     }
+    // Only the default put in `bin`, which held another build: not an
+    // update, nor an install, of anything.
+    if out.repaired {
+        let hint = unchanged_path(lang, updating, opts, &mut path::add, &mut sayer());
+        println!();
+        println!("  {}", repaired_line(lang, &out.build));
+        println!();
+        if let Some(hint) = hint {
+            println!("{hint}");
+        }
+        return Ok(());
+    }
 
     // meadowup itself. The release's copy is preferred over the running one
     // (see `Manager::install`). A release that predates meadowup carries
@@ -468,6 +480,16 @@ fn install(
         );
     }
     Ok(())
+}
+
+/// What is said of an install or update whose only change was to put the
+/// default in `bin`, which held another build.
+fn repaired_line(lang: Lang, b: &Build) -> String {
+    format!(
+        "{} {} put in bin, which held another build",
+        bold(lang.name()),
+        b.describe()
+    )
 }
 
 /// After an install that put something in place: `bin` on the PATH --
@@ -1225,5 +1247,28 @@ mod tests {
         assert_eq!(on(true, false), (None, 0));
         // `meadowup update` in an empty home installs: that does.
         assert_eq!(on(true, true), (Some(true), 1));
+    }
+
+    #[test]
+    fn an_update_that_only_put_the_default_in_bin_is_said_to_be_that() {
+        let b = Build {
+            lang: Lang::Idyll,
+            name: "stable-0.1.0-alpha-2026-11-30-1234abc".to_string(),
+            record: Some(meadowup::Record {
+                provenance: Provenance::Release("v0.1.0-alpha".into()),
+                name: Some("stable 0.1.0-alpha 2026-11-30 1234abc".into()),
+                whole: false,
+            }),
+            dir: None,
+            default: true,
+        };
+        let said = repaired_line(Lang::Idyll, &b);
+        assert!(
+            said.ends_with(
+                "stable 0.1.0-alpha 2026-11-30 1234abc put in bin, which held another build"
+            ),
+            "{said}"
+        );
+        assert!(!said.contains("updated"), "{said}");
     }
 }
