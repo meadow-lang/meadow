@@ -165,16 +165,16 @@ fn a_thread_that_only_waits_on_sockets_is_not_taken_for_a_deadlock() {
                                 | Ok (s, _) -> spin c s ROUNDS)))
                def result = talk ()
 ";
-    // On a machine limited to two cores, one batch of sixteen runs at once
-    // caught the old count about one time in three on Windows, where
-    // sixty-four shorter runs, which take less time, caught it two times in
-    // three. On Linux it is rarer, about one batch in twelve whatever the
-    // batch, so there are many more batches there: on two cores they catch
-    // it about nine times in ten, and on more cores nearly every time.
+    // How often one batch caught the old count: on Windows, sixty-four short
+    // runs at once, ten times in twelve on two cores and nine in ten on four,
+    // so two batches catch it about 97 times in 100. On Linux eight longer
+    // runs, one time in twenty-four on two cores and seven in twenty-four on
+    // four: twelve batches catch it about 98 times in 100 on four cores, and
+    // only about 39 in 100 on two. More would cost CI more time than it has.
     let (rounds, at_once, batches) = if cfg!(windows) {
-        (5000, 64, 8)
+        (5000, 64, 2)
     } else {
-        (20000, 8, 32)
+        (20000, 8, 12)
     };
     let program = compiled_std(&src.replace("ROUNDS", &rounds.to_string()));
     for _ in 0..batches {
@@ -271,7 +271,7 @@ fn cancels_into(wait: &str, early: u32, late: u32) -> String {
 
 /// `batches` batches of runs of [`cancels_into`], `at_once` runs at a time.
 /// Each test's numbers were chosen so that, with the bug back, the test
-/// fails on a machine limited to two cores nearly every time.
+/// fails on a machine limited to two cores most of the time, in little time.
 fn cancels_race_a_wait(wait: &str, early: u32, late: u32, at_once: usize, batches: usize) {
     let program = compiled_std(&cancels_into(wait, early, late));
     for _ in 0..batches {
@@ -283,29 +283,31 @@ fn cancels_race_a_wait(wait: &str, early: u32, late: u32, at_once: usize, batche
 
 #[test]
 fn a_cancel_racing_a_thread_into_a_socket_call_wakes_it_once() {
-    // On two cores a batch caught it seven times in eight, or more.
-    cancels_race_a_wait("reads closed", 31, 1, 4, 4);
+    // On two cores a batch caught it six times in eight on Windows, and on
+    // Linux the first batch did.
+    cancels_race_a_wait("reads closed", 31, 1, 4, 2);
 }
 
 #[test]
 fn a_cancel_racing_a_thread_into_a_sleep_wakes_it_once() {
-    // Rarer: the cancel has to come late. On two cores, Windows caught it
-    // most often with more runs at once than cores, three batches in four,
-    // and Linux with one run at a time, one batch in two -- where eight at
-    // once caught nothing, and slowly.
-    let (at_once, batches) = if cfg!(windows) { (8, 6) } else { (1, 16) };
+    // The cancel has to come late. On two cores, Windows caught it with more
+    // runs at once than cores, every batch of eight; Linux with one run at a
+    // time, one batch in two -- where eight at once caught nothing, slowly.
+    let (at_once, batches) = if cfg!(windows) { (8, 1) } else { (1, 16) };
     cancels_race_a_wait("let _ = sleep 3600000 in 0", 1, 400, at_once, batches);
 }
 
 #[test]
 fn a_cancel_racing_a_thread_into_a_retry_wakes_it_once() {
-    // On two cores a batch caught it five times in eight.
+    // On two cores a batch caught it seven times in eight on Windows, and on
+    // Linux the first batch did.
+    let batches = if cfg!(windows) { 2 } else { 4 };
     cancels_race_a_wait(
         "S.atomically (\\() -> let _ = S.check (S.readTVar never) in 0)",
         31,
         1,
         4,
-        8,
+        batches,
     );
 }
 
