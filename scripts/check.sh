@@ -81,6 +81,14 @@ if [ "$PART" = "meadowboot" ]; then
     echo "no test in buildtools/*/tests has a meadowboot_exe: what changed?" >&2
     exit 1
   fi
+  # What the steps before these leave behind in a whole run, and they link:
+  # Silo's library, which `compiler`'s native tests build (release, in
+  # `silo/target`), and Glade's, which `glade`'s own tests build (debug, in
+  # `glade/target`). A debug `meadow` takes a runtime library from there, and
+  # without Silo's MeadowBoot does not build at all.
+  step "the runtime libraries MeadowBoot links"
+  cargo build --quiet --release --manifest-path silo/Cargo.toml
+  cargo build --quiet --manifest-path glade/Cargo.toml
   step "test: buildtools (what builds MeadowBoot: ${targets[*]})"
   (cd buildtools && cargo test --quiet --workspace "${targets[@]}")
   printf '\n\033[1;32mall checks passed\033[0m (the MeadowBoot part)\n'
