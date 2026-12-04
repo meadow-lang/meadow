@@ -63,7 +63,7 @@ use MeadowBoot.Core (
   CoreProgram, linkedUnits, prettyDefs, coreArena, coreRoot, coreFileDefs, coreDefId
 )
 use MeadowBoot.Cek as Cek
-use MeadowBoot.Unit (stdDir)
+use MeadowBoot.Unit (stdDir, scratchDir)
 use MeadowBoot.Channel (hostLibrary)
 use MeadowBoot.Tour (Step, steps)
 use Std.Collections.Vector as V
@@ -190,12 +190,7 @@ record Library = {
 
 -- Where the prompt's units are made: a package of its own in the scratch
 -- directory, which the standard library is built for once and then kept.
-fun homeDir () =
-  let tmp =
-    match getEnv "TEMP" with
-    | Just t -> t
-    | None -> M.unwrapOr "/tmp" (getEnv "TMPDIR")
-  in Path.join tmp "meadowboot-repl"
+fun homeDir () = Path.join (scratchDir ()) "meadowboot-repl"
 
 -- The standard library, built for the package at `home` by another run of
 -- this program -- so that what a build says does not reach the prompt --
