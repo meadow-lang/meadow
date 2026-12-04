@@ -14,7 +14,7 @@
 
 use Std.Fs (
   Fs, FileMeta, readToString, readBytes, writeString, rename, removeFile, readDir, isDir, isFile,
-  exists, metadata
+  exists, metadata, createDirAll
 )
 use Std.Process (Process, getEnv, setEnv, currentExe, currentPid)
 use Std.Path as Path
@@ -212,19 +212,63 @@ fun hashedSelf (exe : String) (stamp : String) (len : Int) (kept : String)
 
 -- Where what the program at `exe` hashes to is kept: a file in the
 -- temporary directory, named by where the program is.
-fun selfKeyFile (exe : String) : String ! { Process | e } =
+fun selfKeyFile (exe : String) : String ! { Fs, Process | e } =
   Path.join (scratchDir ()) "meadowboot-self-${show (hash exe)}.key"
 
--- The system's directory for temporary files: Windows's `TEMP` or `TMP`,
--- Unix's `TMPDIR`, and `/tmp` where none is set -- never the directory a
--- program is run in, which is a user's, and may be a source tree.
-@pub fun scratchDir () : String ! { Process | e } =
-  match getEnv "TEMP" with
+-- The directory MeadowBoot keeps its scratch in: the user's own -- never
+-- the directory it is run in, which may be a source tree, and never one
+-- every user of the machine shares, where what one user put under a name
+-- MeadowBoot uses would be built, run or read back as another's.
+--
+-- Windows's is `TEMP`, or `TMP`, which are the user's. Elsewhere it is
+-- `TMPDIR` where that is set (macOS sets it to a directory of the user's
+-- own), and otherwise `meadowboot` in the user's cache directory,
+-- `XDG_CACHE_HOME` or `~/.cache`, made if it is not there: not `/tmp`,
+-- which is shared. A variable set to nothing is not set. `/tmp` is the
+-- last resort, for a process with no home at all.
+@pub fun scratchDir () : String ! { Fs, Process | e } =
+  let first =
+    (if onWindows then
+       (match envSet "TEMP" with
+        | Just t -> Just t
+        | None -> envSet "TMP")
+     else envSet "TMPDIR")
+  in
+  match first with
   | Just t -> t
   | None ->
-      (match getEnv "TMP" with
-       | Just t -> t
-       | None -> M.unwrapOr "/tmp" (getEnv "TMPDIR"))
+      (match envSet "XDG_CACHE_HOME" with
+       | Just c -> madeDir (Path.join c "meadowboot")
+       | None ->
+           (match envSet (if onWindows then "USERPROFILE" else "HOME") with
+            | Just h -> madeDir (Path.joinAll [h, ".cache", "meadowboot"])
+            | None -> "/tmp"))
+
+-- The variable `name`, unless it is not set or is set to nothing.
+fun envSet (name : String) : Maybe String ! { Process | e } =
+  match getEnv name with
+  | Just v -> (if S.isEmpty v then None else Just v)
+  | None -> None
+
+-- `dir`, made if it is not there.
+fun madeDir (dir : String) : String ! { Fs | e } =
+  let u = createDirAll dir in
+  dir
+
+-- Whether this compiler was built for Windows, whose temporary directory is
+-- named by other variables. (`Compiler.hostOs` says the same, but this
+-- module is one `Compiler` uses.)
+@cfg(os = "windows")
+def onWindows : Bool = True
+
+@cfg(os = "linux")
+def onWindows : Bool = False
+
+@cfg(os = "macos")
+def onWindows : Bool = False
+
+@cfg(os = "android")
+def onWindows : Bool = False
 
 -- What the Rust compiler's macros expanded to in the unit at `dir`, if that
 -- was written down: `Pkg.json` where `MEADOWBOOT_EXPANSIONS` says. MeadowBoot

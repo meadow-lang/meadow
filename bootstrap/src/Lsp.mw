@@ -64,7 +64,7 @@ use Std.Maybe as M
 use Std.Maybe.Maybe.*
 use Std.Result.Result.*
 use Std.Path as Path
-use Std.Fs (readToString, writeString, exists, createDirAll, readDir, isDir, isFile)
+use Std.Fs (readToString, writeString, removeFile, exists, createDirAll, readDir, isDir, isFile)
 use Std.Console (writeError, writeOutput)
 use Std.Process (getEnv)
 use Std.Process as Proc
@@ -1361,11 +1361,19 @@ fun meadowExe () = rustMeadow ()
 fun formattingOf (ed : Editor) (a : Asked) =
   if a.file < 0 then J.jNull ()
   else
-    let scratch = Path.join (scratchDir ()) "meadowboot-lsp-${show a.file}.mw" in
-    let w = writeString (scratch, a.text) in
-    match Proc.run (meadowExe ()) ["fmt", "--stdout", scratch] with
-    | Ok (code, out, _) -> if code == 0 then J.jArray (edits a.text out) else J.jArray []
+    -- Named for this server and the document, so that no other server's
+    -- formatting is read back as this one's, and removed after.
+    let scratch =
+      Path.join (scratchDir ()) "meadowboot-lsp-fmt-${show (Proc.currentPid ())}-${show a.file}.mw"
+    in
+    match writeString (scratch, a.text) with
     | Err _ -> J.jArray []
+    | Ok _ ->
+        (let ran = Proc.run (meadowExe ()) ["fmt", "--stdout", scratch] in
+         let gone = removeFile scratch in
+         match ran with
+         | Ok (code, out, _) -> if code == 0 then J.jArray (edits a.text out) else J.jArray []
+         | Err _ -> J.jArray [])
 
 fun edits (old : String) (new : String) : [Json] =
   if old == new then []

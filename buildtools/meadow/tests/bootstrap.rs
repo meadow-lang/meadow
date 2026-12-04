@@ -6260,12 +6260,12 @@ pattern Zero = 0
         let small = dir.join("Small.mw");
         std::fs::write(&deep, &deep_text).expect("a file");
         std::fs::write(&small, small_text).expect("a file");
-        // The server's scratch is the system's temporary directory, never the
-        // directory it is run in: with no `TEMP` or `TMP`, as on Unix, it is
-        // `TMPDIR`.
-        let tmp = dir.join("tmp");
+        // The server's scratch is the user's own, never the directory it is
+        // run in nor one every user shares: with no temporary directory named,
+        // it is in the user's cache directory, which it makes.
+        let cache = dir.join("cache");
+        let scratch = cache.join("meadowboot");
         let run_in = dir.join("cwd");
-        std::fs::create_dir_all(&tmp).expect("a directory");
         std::fs::create_dir_all(&run_in).expect("a directory");
         let uri = |p: &Path| {
             let s = p.display().to_string();
@@ -6281,7 +6281,8 @@ pattern Zero = 0
             .current_dir(&run_in)
             .env_remove("TEMP")
             .env_remove("TMP")
-            .env("TMPDIR", &tmp)
+            .env_remove("TMPDIR")
+            .env("XDG_CACHE_HOME", &cache)
             .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
             .env("MEADOW", meadow())
             .stdin(Stdio::piped())
@@ -6329,12 +6330,17 @@ pattern Zero = 0
             serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "meadowboot/syntax",
             "params": {"textDocument": {"uri": uri(&small)}}}),
         );
+        send(
+            serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "textDocument/formatting",
+            "params": {"textDocument": {"uri": uri(&small)},
+                "options": {"tabSize": 2, "insertSpaces": true}}}),
+        );
         let mut answers = std::collections::HashMap::new();
-        while answers.len() < 2 {
+        while answers.len() < 3 {
             let Some(m) = lsp_message(&mut from) else {
                 break;
             };
-            if let Some(id @ (2 | 3)) = m["id"].as_u64() {
+            if let Some(id @ (2 | 3 | 5)) = m["id"].as_u64() {
                 answers.insert(id, m);
             }
         }
@@ -6381,13 +6387,29 @@ pattern Zero = 0
             ids(&serde_json::json!({"tree": small_answer["tree"].clone()})),
             [("value:f".to_string(), "definition".to_string())]
         );
+        let formatted = answers.get(&5).expect("formatting is answered");
+        assert!(formatted["result"].is_array(), "{formatted}");
+        let made = |d: &Path| -> Vec<String> {
+            std::fs::read_dir(d)
+                .map(|es| {
+                    es.filter_map(|e| e.ok())
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .filter(|n| n.starts_with("meadowboot-lsp"))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         assert!(
-            !run_in.join("meadowboot-lsp").exists(),
-            "the server made its scratch in the directory it was run in"
+            made(&run_in).is_empty(),
+            "the server made its scratch in the directory it was run in: {:?}",
+            made(&run_in)
         );
-        assert!(
-            tmp.join("meadowboot-lsp").is_dir(),
-            "the server made no scratch in `TMPDIR`"
+        assert_eq!(
+            made(&scratch),
+            ["meadowboot-lsp"],
+            "the server's scratch is not in the user's cache directory, or its \
+             formatting's was left there"
         );
+        assert!(scratch.join("meadowboot-lsp").is_dir());
     }
 }
