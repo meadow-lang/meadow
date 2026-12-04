@@ -52,7 +52,7 @@ use Lingua.Lsp (byteIn)
 use MeadowBoot.Types.Type.*
 use MeadowBoot.Tests (testsIn)
 use MeadowBoot.Outline (syntaxTextWithin, deepestServed)
-use MeadowBoot.TypeMap (typesJson, studiedText, unbound, overVars, moduleOfFile)
+use MeadowBoot.TypeMap (typesJson, studiedParts, unbound, overVars, moduleOfFile)
 use MeadowBoot.Lex (lex, Lexed, Token, Problem)
 use Std.Result as Res
 use Std.Json as J
@@ -131,8 +131,9 @@ record Loaded = {
   -- The syntax tree `meadowboot/syntax` was last found able to answer, of
   -- which document and text, until it answers it (`syntaxRefused`).
   syntaxAnswer : Ref (Maybe (Int, String, Json)),
-  -- The same, of `meadowboot/types` (`typesRefused`).
-  typesAnswer : Ref (Maybe (Int, String, Json))
+  -- The same, of `meadowboot/types`, with what it was worked out from
+  -- (`typesKey`).
+  typesAnswer : Ref (Maybe ((Int, String, Int), Json))
 }
 
 @pub fun newEditor () =
@@ -1976,58 +1977,90 @@ fun syntaxOf (ed : Editor) (a : Asked) =
 -- `meadowboot/types`: the document's declarations, names and expressions,
 -- typed, as `meadowboot types` writes a file's (`TypeMap`); `null` for a
 -- document the server does not have. Refused, answered and kept as
--- `meadowboot/syntax` is: what can go wrong is text that does not read back
--- as JSON, a fault of the writer's.
+-- `meadowboot/syntax` is: what can go wrong is a package that cannot be
+-- studied, or text that does not read back as JSON, a fault of the
+-- writer's.
 fun typesRefused (ed : Editor) (a : Asked) =
   if a.file < 0 then None
   else
-    match J.parse (typesWritten ed a.file (pathOf (uriOf a.docs a.file)) a.text) with
-    | Err why -> Just (internalError, "the types written are not JSON: ${why}")
-    | Ok v -> (let u = setRef ed.typesAnswer (Just (a.file, a.text, v)) in None)
+    match typesWritten ed a.file (pathOf (uriOf a.docs a.file)) a.text (studiedParts a.text) with
+    | Err why -> Just (requestFailed, why)
+    | Ok written ->
+        (match J.parse written with
+         | Err why -> Just (internalError, "the types written are not JSON: ${why}")
+         | Ok v ->
+             (let u = setRef ed.typesAnswer (Just (typesKey ed a, v)) in None))
+
+-- What an answer of `meadowboot/types` was worked out from: the document,
+-- its text, and how many times its package has changed -- any document of
+-- it, which the study reads too.
+fun typesKey (ed : Editor) (a : Asked) =
+  let changes =
+    match H.lookup a.file (getRef ed.docs) with
+    | Just (d : Doc) -> H.getOr 0 (keyOf d.root) (getRef ed.edits)
+    | None -> 0 - 1
+  in (a.file, a.text, changes)
 
 fun typesOf (ed : Editor) (a : Asked) =
   if a.file < 0 then J.jNull ()
   else
     match getRef ed.typesAnswer with
-    | Just (file, text, v) if file == a.file and text == a.text ->
-        (let u = setRef ed.typesAnswer None in v)
+    | Just (key, v) if key == typesKey ed a -> (let u = setRef ed.typesAnswer None in v)
     | _ ->
         (match typesRefused ed a with
          | None -> typesOf ed a
          | Just _ -> J.jNull ())
 
 -- Document `file`, holding `text`, as `meadow-types/1`, named `name`: its
--- package studied with it -- every part of it that does not parse blanked
--- (`TypeMap.studiedText`), which is a study of its own where the document
--- does not parse -- or, where the package cannot be studied, what its
--- syntax says alone.
-fun typesWritten (ed : Editor) (file : Int) (name : String) (text : String) =
-  let studiedAs = studiedText text in
-  let found =
-    match H.lookup file (getRef ed.docs) with
-    | None -> None
-    | Just (d : Doc) ->
-        let study = if studiedAs == d.text then studyOf ed d.root else studyWith ed d studiedAs in
-        M.andThen
-          (\(s : Study) ->
-            M.map
-              (\x -> (s, d, srcFile (snd x)))
-              (V.find (\x -> keyOf (fst x) == keyOf d.known) s.sources))
-          study
-  in
-  match found with
-  | None -> typesJson name text None [] (\f -> None)
-  | Just (s, d, dump) ->
-      let v = viewIn d.uri d.path studiedAs dump s in
-      let wrong =
-        V.map
-          (\(x : Diagnostic) ->
-            match whereAt x with
-            | Meta from to -> (from, to, message x))
-          (V.append (foundWrong s d) (undeclared v))
-      in
-      let package = M.unwrapOr "" (V.get (S.split "/" dump) 0) in
-      typesJson name text (Just (s, dump)) wrong (\f -> sourceOf s package f)
+-- package studied with it as `studied` has it, every part of it that does
+-- not parse blanked (`TypeMap.studiedParts`) -- which is a study of its own
+-- where that is not the text the editor holds. Or why its package cannot
+-- be studied: nothing is answered then, rather than a type of nothing.
+fun typesWritten
+    (ed : Editor)
+    (file : Int)
+    (name : String)
+    (text : String)
+    (studied : (String, [(Int, Int)])) =
+  match studied with
+  | (studiedAs, blanks) ->
+      (match H.lookup file (getRef ed.docs) with
+       | None -> Err "${name} is not open"
+       | Just (d : Doc) ->
+           let study = if studiedAs == d.text then studyOf ed d.root else studyWith ed d studiedAs in
+           (match study with
+            | None -> Err "${name} cannot be typed: ${unstudied ed d}"
+            | Just (s : Study) ->
+                (match V.find (\x -> keyOf (fst x) == keyOf d.known) s.sources with
+                 | None -> Err "${name} cannot be typed: it is no module of its package"
+                 | Just (_, (src : Source)) ->
+                     let dump = srcFile src in
+                     let v = viewIn d.uri d.path studiedAs dump s in
+                     let wrong =
+                       V.map
+                         (\(x : Diagnostic) ->
+                           match whereAt x with
+                           | Meta from to -> (from, to, message x))
+                         (V.append (foundWrong s d) (undeclared v))
+                     in
+                     let package = M.unwrapOr "" (V.get (S.split "/" dump) 0) in
+                     Ok
+                       (typesJson
+                          name
+                          text
+                          blanks
+                          (Just (s, dump))
+                          wrong
+                          (\f -> sourceOf ed s package f)))))
+
+-- Why document `d`'s package could not be studied.
+fun unstudied (ed : Editor) (d : Doc) =
+  match H.lookup (keyOf d.root) (getRef ed.loaded) with
+  | Just (l : Loaded) ->
+      (match l.given with
+       | Err why -> "its package at ${d.root} did not build: ${why}"
+       | Ok _ -> "its package at ${d.root} could not be studied")
+  | None -> "its package at ${d.root} could not be read"
 
 -- Document `d`'s package studied with `text` for it, not what the editor
 -- holds: never kept, as it stands for no text the editor has.
@@ -2039,32 +2072,46 @@ fun studyWith (ed : Editor) (d : Doc) (text : String) =
        | Err _ -> None)
   | None -> None
 
--- The text of a file a study of package `package` names: one of its own,
--- one of a package it imports, or the standard library's as this program
--- was given it to build with -- where the binders it names were declared.
-fun sourceOf (s : Study) (package : String) (file : String) =
-  let std =
-    if S.startsWith "Std/" file then
-      M.andThen
-        (\dir ->
-          (let p = Path.join dir (S.drop file 4) in
-           if exists p then Res.toMaybe (readToString p) else None))
-        (stdDir ())
-    else None
-  in
-  match std with
-  | Just t -> Just t
-  | None -> M.andThen (\p -> Res.toMaybe (readToString p)) (pathIn s package file)
+-- The text of a file a study of package `package` names, as the study read
+-- it -- where the binders it names were declared: one of the package's own,
+-- as the editor holds it if it is open; one of a package it imports; or the
+-- standard library's as this program was given it to build with.
+fun sourceOf (ed : Editor) (s : Study) (package : String) (file : String) =
+  let ownStd = S.startsWith "Std/" file and package == "Std" in
+  let own = if ownStd then None else V.find (\x -> srcFile (snd x) == file) s.sources in
+  match own with
+  | Just (path, _) ->
+      (match V.find (\(d : Doc) -> keyOf d.known == keyOf path) (H.values (getRef ed.docs)) with
+       | Just (d : Doc) -> Just d.text
+       | None -> Res.toMaybe (readToString path))
+  | None ->
+      let std =
+        if S.startsWith "Std/" file then
+          M.andThen
+            (\dir ->
+              (let p = Path.join dir (S.drop file 4) in
+               if not (exists p) then None
+               else
+                 match V.find (\(d : Doc) -> keyOf d.known == keyOf p) (H.values (getRef ed.docs)) with
+                 | Just (d : Doc) -> Just d.text
+                 | None -> Res.toMaybe (readToString p)))
+            (stdDir ())
+        else None
+      in
+      (match std with
+       | Just t -> Just t
+       | None -> M.andThen (\p -> Res.toMaybe (readToString p)) (pathIn s package file))
 
 -- `path` as `meadow-types/1`, holding `text`: opened as a document is, with
 -- what does not parse blanked, studied in its package -- or, for a file of
 -- no package, in one made for it -- and closed. What `meadowboot types`
--- writes.
+-- writes; or why the file cannot be typed.
 @pub fun typesOfFile (path : String) (text : String) =
   let ed = newEditor () in
+  let studied = studiedParts text in
   let a = openedAt ed 0 (uriOfPath (absolute path)) in
-  let b = textAt ed 0 (studiedText text) in
-  typesWritten ed 0 path text
+  let b = textAt ed 0 (fst studied) in
+  typesWritten ed 0 path text studied
 
 -- --- not yet answered as the Rust server answers ------------------------------
 

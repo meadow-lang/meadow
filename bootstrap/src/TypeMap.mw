@@ -43,33 +43,54 @@
 -- * A `fun` written with parameters also has `params`, each as written: its
 --   `name`, or `null` for a pattern, its span, and its type; and `result`,
 --   what it answers after them, with the effect of its last arrow.
--- * `refs`: each name written that means a declaration -- a value, a type, a
---   constructor, an effect, a record's field -- in the order of where they
---   start. `id` is that declaration's, and `module` is `null` for one this
---   file declares, or else the module that does, as a `use` names it
---   (`Std.List`), whose own ids `id` is one of: what `meadow-syntax/1`
---   writes for that module's file. A name in a pattern or a binding of the
+-- * `refs`: each use of a name that means a declaration -- a value, a type,
+--   a constructor, a record's field, an effect's operation, the one a
+--   handler's arm names too -- in the order of where they start, as the
+--   compiler's resolver records them: an effect named in a type's row is
+--   not among them. Where a declaration writes its own name is no use of
+--   it, and is not among them either. `id` is that declaration's, and
+--   `module` is `null` for one this file declares, or else the module that
+--   does, as a `use` names it (`Std.List`), whose own ids `id` is one of:
+--   what `meadow-syntax/1` writes for that module's file -- as the editor
+--   holds it, where it is open. A name in a pattern or a binding of the
 --   file's own, which no top-level declaration makes, is none of them.
 --   `type` is the type the name has where it is written, instantiated, or
 --   `null` where it is no value's -- a type's name -- or is not known.
 -- * `calls`: each application, `f a b` one call however many arguments it
 --   is given: `span` is the whole, `callee` what is applied, and each of
 --   `args` its `position` along the chain from 0, its span and its type. A
---   chain given fewer arguments than it takes has fewer. An operator is a
---   call of it, the operator the callee: `a + b`, `-a`, `a :: b`, `a and b`.
---   `x |> f` is the call `f x`, `x` at 0. A constructor given its fields is
---   a call. A call's own span is always one of `exprs`, whose type is what
---   the call answers.
+--   chain given fewer arguments than it takes has fewer. Positions follow
+--   the chain, not the text: `x |> V.map g` is `V.map g x`, `g` at 0 and `x`
+--   at 1. An operator is a call of it, the operator the callee: `a + b`,
+--   `-a`, `a :: b`, `a and b` -- but `-5` is a literal, and no call. `x |> f`
+--   is the call `f x`, `x` at 0. A constructor given its fields is a call. A
+--   call's own span is always one of `exprs`, whose type is what the call
+--   answers.
 -- * `exprs`: each expression's type after inference, in the order of where
 --   they start, the outer of two that start together first. Two expressions
 --   over the same bytes are one, the outer: `(e)` is `e`. What the compiler
 --   writes for a source -- a string's interpolation, a vector's literal --
---   is the expression written.
+--   is the expression written. Every expression is listed, each inside
+--   another too, so the output grows with how deep the source nests as well
+--   as with how long it is.
+-- * Every span of `exprs` and `calls` -- a call's, its callee's and its
+--   arguments' -- is the span of a node of the `meadow-syntax/1` tree, with
+--   one exception: a run of a chain of operators that the tree has no node
+--   for. `a + b + c` is one chain to the grammar, and `(a + b) + c` to
+--   inference, so `a + b` has a type and a call, and spans a run of the
+--   chain's operands and operators, from the start of an operand's node to
+--   the end of another's. The same is so of a pipeline's first steps: `x |>
+--   f` in `x |> f |> g`. Brackets are never cut: an operand in brackets is
+--   spanned with them.
 -- * A type variable inference left free is named `a`, `b`, ... -- and one
 --   over effects `e`, over rows `r`, over numbers `n` -- afresh in each
 --   top-level declaration, the same variable the same name throughout it.
---   An effect is written as a signature writes it, `Int ! { Fs | e }`, and
---   an arrow's effect that nothing else names is left off.
+--   The members of a `trait` or an `impl` are each named on their own: one
+--   letter in two of them need not be one variable. An effect is written as
+--   a signature writes it, `Int ! { Fs | e }`; an arrow's effect that
+--   nothing else names is left off; and an arrow whose result is an arrow
+--   with an effect, and which has an effect itself, brackets its result,
+--   `a -> (b -> c ! e) ! e`.
 -- * `errors`: what `meadow-syntax/1` says is wrong, and what resolving and
 --   inferring the file's package found wrong in it, in the order of where
 --   they are. Inference says where a problem is at one byte, so its span is
@@ -77,9 +98,11 @@
 -- * What is wrong takes no more away than it must. A declaration with a
 --   type error in it has its annotation's type, if it is written with one,
 --   and otherwise `null`; nothing in it is in `calls` or `exprs`, and its
---   `refs` have no `type`. A declaration that does not parse is studied as
---   if it were not there -- its bytes blanked, so that nothing else moves --
---   and has no type. The rest of the file is answered as it would be.
+--   `refs` have no `type`. A top-level part that does not parse is studied
+--   as if it were not there -- its bytes blanked, so that nothing else moves
+--   -- and has no type (`studiedParts`); that a name it declared is then not
+--   found is not said, as it is no fault of the text's. The rest of the file
+--   is answered as it would be.
 
 use MeadowBoot.Syntax
 use MeadowBoot.Syntax.Surface.*
@@ -95,7 +118,7 @@ use MeadowBoot.Rename (Binder)
 use MeadowBoot.Solve (Generalized, Entry)
 use MeadowBoot.Infer
 use MeadowBoot.Types (
-  Type, Scheme, VarKind, Namer, namerOf, renderIn, renderResultIn, referencesError, func
+  Type, Scheme, VarKind, Namer, signatureNamerOf, renderIn, renderResultIn, referencesError, func
 )
 use MeadowBoot.Types.Type.*
 use Lingua.Lang (Meta, metaStart, metaEnd)
@@ -115,67 +138,114 @@ use Std.Sort (sortOn, stableSortBy)
 
 -- --- what is studied ---------------------------------------------------------
 
--- `text` as its package is studied for its types: each top-level part of it
--- the lexer or the parser finds something wrong in blanked -- every byte a
--- space but a line's end -- so that the rest parses, and is where it was.
--- What is still wrong after a few rounds of that is all blanked.
-@pub fun studiedText (text : String) : String = blankedFrom text 0
+-- `text` as its package is studied for its types (`studiedParts`).
+@pub fun studiedText (text : String) : String = fst (studiedParts text)
 
-fun blankedFrom (text : String) (round : Int) : String =
+-- `text` as its package is studied for its types, and the bytes of it that
+-- were blanked: each top-level part of it that the lexer or the parser finds
+-- something wrong in blanked -- every byte a space but a line's end -- so
+-- that the rest parses, and is where it was. A part is blanked only for
+-- what is wrong inside it; a problem said where one part ends and the next
+-- begins -- where the parser found out that the part before was not done --
+-- blanks the part before, and the part after only if blanking that did not
+-- put it right. What is still wrong after a few rounds is all blanked. Each
+-- round is one parse and one walk along the parts and the problems, both in
+-- order: however many problems there are, the time is the parse's.
+@pub fun studiedParts (text : String) : (String, [(Int, Int)]) = blankedFrom text 0 H.empty []
+
+fun blankedFrom (text : String) (round : Int) (seen : HashMap Int Bool) (done : [(Int, Int)])
+    : (String, [(Int, Int)]) =
   match treeAndProblems text with
   | (g, parsedWrong) ->
       let wrong = syntaxErrors text parsedWrong in
-      if V.isEmpty wrong then text
-      else if round >= 3 then blanked text [(0, stringByteLength text)]
+      if V.isEmpty wrong then (text, merged (stringByteLength text) done)
+      else if round >= 3 then (let all = [(0, stringByteLength text)] in (blanked text all, all))
       else
-        let parts = V.filter (\c -> G.kindAt g c != Unknown) (G.childSlots g 0) in
-        let spans = V.map (\c -> (G.startAt g c, G.endAt g c)) parts in
-        let hit =
+        let parts =
+          V.map
+            (\c -> (G.startAt g c, G.endAt g c, G.kindAt g c == NodeDecl))
+            (V.filter (\c -> G.kindAt g c != Unknown) (G.childSlots g 0))
+        in
+        let starts = V.map (\e -> match e with | (from, _, _) -> from) wrong in
+        let own =
           V.concatMap
             (\e ->
               (match e with
-               | (from, to, _) -> V.pushBack (brokenBy spans from) (from, to)))
+               | (from, to, _) -> if to > from then [(from, to)] else []))
             wrong
-        in blankedFrom (blanked text hit) (round + 1)
+        in
+        let hit = V.append (brokenParts parts starts seen) own in
+        let seen2 = V.foldl (\h at -> H.insert at True h) seen starts in
+        blankedFrom (blanked text hit) (round + 1) seen2 (V.append done hit)
 
--- The parts a problem at `at` is in: the one around it, and -- where it is
--- at the start of one, or between two -- the one before it, which was being
--- read when it was found.
-fun brokenBy (spans : [(Int, Int)]) (at : Int) : [(Int, Int)] =
-  let around = V.filter (\s -> fst s < at and at < snd s) spans in
-  if not (V.isEmpty around) then around
-  else
-    let before = V.filter (\s -> fst s < at) spans in
-    let starting = V.filter (\s -> fst s == at) spans in
-    match V.last before with
-    | Just b -> V.pushFront starting b
-    | None -> starting
+-- The parts each problem breaks, the problems at `starts`, in order: the part
+-- around a problem; or, for one where a part begins or between two, the part
+-- before it -- unless the part that begins there is no declaration but what
+-- the parser skipped, or the problem was there in the round before, when
+-- blanking the part before did not help: then it is the part that begins
+-- there. One walk along both. A part is its span, and whether it is a
+-- declaration.
+fun brokenParts (parts : [(Int, Int, Bool)]) (starts : [Int]) (seen : HashMap Int Bool)
+    : [(Int, Int)] =
+  snd
+    (V.foldl
+       (\acc at ->
+         match acc with
+         | (p, out) ->
+             let q = pastEnds parts at p in
+             let here = V.get parts q in
+             let before =
+               if q > 0 then M.map (\x -> match x with | (a, b, _) -> (a, b)) (V.get parts (q - 1))
+               else None
+             in
+             let hit =
+               match here with
+               | Just (a, b, _) if a < at -> [(a, b)]
+               | Just (a, b, decl) if a == at ->
+                   (if H.member at seen or not decl then [(a, b)]
+                    else match before with | Just x -> [x] | None -> [(a, b)])
+               | _ ->
+                   (if H.member at seen then [] else match before with | Just x -> [x] | None -> [])
+             in (q, V.append out hit))
+       (0, [])
+       starts)
+
+-- The first of `parts`, from `p` on, that ends after `at`.
+fun pastEnds (parts : [(Int, Int, Bool)]) (at : Int) (p : Int) : Int =
+  match V.get parts p with
+  | Just (_, b, _) -> if b <= at then pastEnds parts at (p + 1) else p
+  | None -> p
+
+-- `spans` in order, those that meet as one, inside `n` bytes.
+fun merged (n : Int) (spans : [(Int, Int)]) : [(Int, Int)] =
+  match V.foldl
+    (\acc s ->
+      match acc with
+      | (out, Just (a, b)) ->
+          if fst s <= b then (out, Just (a, max b (snd s))) else (V.pushBack out (a, b), Just s)
+      | (out, None) -> (out, Just s))
+    ([], None)
+    (sortOn fst (V.map (\s -> (max 0 (fst s), min n (snd s))) spans)) with
+  | (out, Just last) -> V.pushBack out last
+  | (out, None) -> out
 
 -- `text` with the bytes of `spans` blanked.
 fun blanked (text : String) (spans : [(Int, Int)]) : String =
   let n = stringByteLength text in
-  let merged =
-    V.foldl
-      (\acc s ->
-        match V.last acc with
-        | Just (a, b) if fst s <= b -> V.pushBack (V.take acc (V.len acc - 1)) (a, max b (snd s))
-        | _ -> V.pushBack acc s)
-      []
-      (sortOn fst (V.map (\s -> (max 0 (fst s), min n (snd s))) spans))
-  in match V.foldl
-       (\acc s ->
-         match acc with
-         | (out, at) ->
-             (
-               V.append
-                 (V.pushBack out (stringSlice text at (fst s)))
-                 [spaced text (fst s) (snd s)],
-               snd s
-             ))
-       ([], 0)
-       merged with
-     | (out, at) -> S.concatAll (V.pushBack out (stringSlice text at n))
+  match V.foldl
+    (\acc s ->
+      match acc with
+      | (out, at) ->
+          (
+            V.pushBack (V.pushBack out (stringSlice text at (fst s))) (spaced text (fst s) (snd s)),
+            snd s
+          ))
+    ([], 0)
+    (merged n spans) with
+  | (out, at) -> S.concatAll (V.pushBack out (stringSlice text at n))
 
+-- Bytes `from` to `to` of `text` blank: a space for each, but a line's end,
+-- which is kept.
 fun spaced (text : String) (from : Int) (to : Int) : String =
   S.concatAll
     (V.map
@@ -187,25 +257,40 @@ fun spaced (text : String) (from : Int) (to : Int) : String =
 -- --- the answer ----------------------------------------------------------------
 
 -- `text`, the file named `file`, as `meadow-types/1`. `studied` is its
--- package's study, if it could be made -- of `studiedText text` -- with the
--- name the study gives the file; `wrong` what the study found wrong in it,
--- each where and what; and `read` gives the text of another file the study
--- names, for the ids of what it declares.
-@pub fun typesJson (file : String) (text : String) studied (wrong : [(Int, Int, String)]) read =
+-- package's study, if it could be made -- of `studiedParts text`, which
+-- blanked `blanks` -- with the name the study gives the file; `wrong` what
+-- the study found wrong in it, each where and what; and `read` gives the
+-- text of another file the study names, for the ids of what it declares.
+@pub fun typesJson
+    (file : String)
+    (text : String)
+    (blanks : [(Int, Int)])
+    studied
+    (wrong : [(Int, Int, String)])
+    read =
   match treeAndProblems text with
   | (g, parsedWrong) ->
-      let errors = stableSortBy byStart (V.append (syntaxErrors text parsedWrong) wrong) in
       let ids = declIds g in
+      let gone = blankedNames g ids blanks in
+      let errors =
+        stableSortBy
+          byStart
+          (V.append (syntaxErrors text parsedWrong) (V.filter (\e -> not (madeUp gone e)) wrong))
+      in
       let tops = V.filter (\c -> not (G.isTokenAt g c)) (G.childSlots g 0) in
       let regions = V.map (\c -> (G.startAt g c, G.endAt g c)) tops in
+      -- Where something went wrong: a part the study says is wrong in, and
+      -- a part blanked, which is where what the parser said is wrong was --
+      -- not the part after, which a problem said where one ends and the
+      -- next begins is placed in.
       let failed =
         V.foldl
           (\h e ->
             match e with
             | (from, _, _) ->
                 (let r = regionOf regions from in if r >= 0 then H.insert r True h else h))
-          H.empty
-          errors
+          (overlapping regions blanks 0 0 H.empty)
+          (V.filter (\e -> not (madeUp gone e)) wrong)
       in
       let derived = V.concatMap (\c -> derivesOf g c) tops in
       let idSet =
@@ -220,7 +305,18 @@ fun spaced (text : String) (from : Int) (to : Int) : String =
           (H.toVec ids)
       in
       let fs =
-        FileSyntax { text, g, ids, idSet, signed, names = namesOf g ids, regions, failed, derived }
+        FileSyntax {
+          text,
+          g,
+          ids,
+          idSet,
+          signed,
+          names = namesOf g ids,
+          regions,
+          failed,
+          derived,
+          brackets = bracketsOf g
+        }
       in
       let answer =
         match studied with
@@ -228,11 +324,50 @@ fun spaced (text : String) (from : Int) (to : Int) : String =
         | None -> unstudied fs
       in written file fs errors answer
 
+-- Each of `regions` that one of `blanks` overlaps, from `r` and `b` on: both
+-- in order, walked once.
+fun overlapping
+    (regions : [(Int, Int)])
+    (blanks : [(Int, Int)])
+    (r : Int)
+    (b : Int)
+    (out : HashMap Int Bool)
+    : HashMap Int Bool =
+  match (V.get regions r, V.get blanks b) with
+  | (Just (ra, rb), Just (ba, bb)) ->
+      if bb <= ra then overlapping regions blanks r (b + 1) out
+      else if rb <= ba then overlapping regions blanks (r + 1) b out
+      else overlapping regions blanks (r + 1) b (H.insert r True out)
+  | _ -> out
+
+-- The names declared by what was blanked: what nothing else can find,
+-- since it was not there to be found.
+fun blankedNames (g : Tree) (ids : Ids) (blanks : [(Int, Int)]) : HashMap String Bool =
+  V.foldl
+    (\h slot ->
+      let k = regionOf blanks (G.startAt g slot) in
+      if k >= 0 and G.endAt g slot <= snd (V.getOr (0, 0) blanks k) then
+        V.foldl (\h2 t -> H.insert (G.textAt g t) True h2) h (nameTokens g slot)
+      else h)
+    H.empty
+    (if V.isEmpty blanks then [] else H.keys ids)
+
+-- Whether what the study says is wrong is only that a name is not there
+-- which was blanked: no fault of the text's, but of its being studied with
+-- a part of it blank.
+fun madeUp (gone : HashMap String Bool) (e : (Int, Int, String)) : Bool =
+  match e with
+  | (_, _, message) ->
+      V.any
+        (\prefix ->
+          S.startsWith prefix message and H.member (S.drop message (stringByteLength prefix)) gone)
+        ["undefined variable: ", "unknown type ", "unknown constructor "]
+
 -- The file's syntax, as the answer reads it: its tree and ids, every id,
 -- and those a signature has; where each id's name is written; the span of
 -- each top-level part, the region what is in it is named in; the regions
--- something is wrong in; and where its `@derive`s are, whose code is no
--- expression written.
+-- something is wrong in; where its `@derive`s are, whose code is no
+-- expression written; and its brackets (`bracketsOf`).
 record FileSyntax = {
   text : String,
   g : Tree,
@@ -242,7 +377,8 @@ record FileSyntax = {
   names : HashMap Int Int,
   regions : [(Int, Int)],
   failed : HashMap Int Bool,
-  derived : [(Int, Int)]
+  derived : [(Int, Int)],
+  brackets : [(Int, Int, Int)]
 }
 
 -- What is answered, every type still to be written: each a job, by its
@@ -331,7 +467,8 @@ fun untypedParams (g : Tree) (slot : Int) (role : String) : Maybe [(Maybe String
     Just (V.map (\p -> match p with | (name, from, to) -> (name, from, to, 0 - 1)) ps)
   else None
 
--- The region a byte is in: which top-level part, `-1` for none.
+-- The region a byte is in: which top-level part, `-1` for none. (Or which
+-- of any spans in order, none overlapping.)
 fun regionOf (regions : [(Int, Int)]) (at : Int) : Int = regionIn regions at 0 (V.len regions)
 
 fun regionIn (regions : [(Int, Int)]) (at : Int) (lo : Int) (hi : Int) : Int =
@@ -358,6 +495,91 @@ fun derivesOf (g : Tree) (c : Int) : [(Int, Int)] =
 fun inDerive (fs : FileSyntax) (at : Int) : Bool =
   V.any (\d -> fst d <= at and at < snd d) fs.derived
 
+-- --- brackets ------------------------------------------------------------------
+
+-- Each bracket token of the tree, in order: where it starts and ends, and
+-- which of them it is matched with, `-1` for none.
+fun bracketsOf (g : Tree) : [(Int, Int, Int)] =
+  let toks =
+    V.filter (\i -> G.isTokenAt g i and bracketSide (G.kindAt g i) != 0) (V.range 0 (G.slots g))
+  in
+  let n = V.len toks in
+  match V.foldl
+    (\acc k ->
+      match acc with
+      | (partners, open) ->
+          let side = bracketSide (G.kindAt g (V.getOr 0 toks k)) in
+          if side > 0 then (partners, V.pushBack open k)
+          else
+            (match V.last open with
+             | Just o -> (H.insert o k (H.insert k o partners), V.take open (V.len open - 1))
+             | None -> (partners, open)))
+    (H.empty, [])
+    (V.range 0 n) with
+  | (partners, _) ->
+      V.map
+        (\k ->
+          let t = V.getOr 0 toks k in
+          (G.startAt g t, G.endAt g t, H.getOr (0 - 1) k partners))
+        (V.range 0 n)
+
+-- Whether a token opens a bracket, `1`, closes one, `-1`, or neither, `0`.
+fun bracketSide (k : Surface) : Int =
+  if k == TokenLParen or k == TokenLBrack or k == TokenLBrace then 1
+  else if k == TokenRParen or k == TokenRBrack or k == TokenRBrace then 0 - 1
+  else 0
+
+-- A span widened until every bracket in it is matched in it: what the
+-- compiler says an expression spans leaves out the brackets round an
+-- operand of it -- `(a + b) * c` is `a + b) * c` to it -- and this is the
+-- expression as it is written.
+fun balanced (fs : FileSyntax) (span : (Int, Int)) : (Int, Int) =
+  match span with
+  | (a, b) ->
+      let first = firstBracketFrom fs.brackets a 0 (V.len fs.brackets) in
+      (match unmatchedIn fs.brackets first b [] a b with
+       | (a2, b2) -> if a2 == a and b2 == b then span else balanced fs (a2, b2))
+
+-- The first bracket that starts at or after `at`.
+fun firstBracketFrom (bs : [(Int, Int, Int)]) (at : Int) (lo : Int) (hi : Int) : Int =
+  if lo >= hi then lo
+  else
+    let mid = (lo + hi) / 2 in
+    match V.get bs mid with
+    | Just (s, _, _) ->
+        if s < at then firstBracketFrom bs at (mid + 1) hi else firstBracketFrom bs at lo mid
+    | None -> lo
+
+-- From bracket `k` on, those inside the span to `stop`: the span widened to
+-- each unmatched one's partner.
+fun unmatchedIn (bs : [(Int, Int, Int)]) (k : Int) (stop : Int) (open : [Int]) (a : Int) (b : Int)
+    : (Int, Int) =
+  match V.get bs k with
+  | Just (s, _, partner) if s < stop ->
+      if partner < 0 then unmatchedIn bs (k + 1) stop open a b
+      else if partner > k then unmatchedIn bs (k + 1) stop (V.pushBack open k) a b
+      else if V.isEmpty open then
+        (let a2 =
+           match V.get bs partner with
+           | Just (ps, _, _) -> min a ps
+           | None -> a
+         in unmatchedIn bs (k + 1) stop open a2 b)
+      else unmatchedIn bs (k + 1) stop (V.take open (V.len open - 1)) a b
+  | _ ->
+      (
+        a,
+        V.foldl
+          (\b2 o ->
+            match V.get bs o with
+            | Just (_, _, partner) ->
+                (match V.get bs partner with
+                 | Just (_, pe, _) -> max b2 pe
+                 | None -> b2)
+            | None -> b2)
+          b
+          open
+      )
+
 -- --- where each declaration's name is ------------------------------------------
 
 -- Each byte a name of something with an id starts at, with that thing's
@@ -370,7 +592,10 @@ fun namesOf (g : Tree) (ids : Ids) : HashMap Int Int =
 
 -- Where the name of what node `slot` declares is written: where each token
 -- of it starts.
-fun nameStarts (g : Tree) (slot : Int) : [Int] =
+fun nameStarts (g : Tree) (slot : Int) : [Int] = V.map (\t -> G.startAt g t) (nameTokens g slot)
+
+-- The tokens of the name of what node `slot` declares.
+fun nameTokens (g : Tree) (slot : Int) : [Int] =
   let k = G.kindAt g slot in
   if k == NodeDecl then M.unwrapOr [] (M.map (itemNames g) (itemOf g slot))
   else if k == NodeVariant or k == NodeFieldTy then firstToken g slot
@@ -379,28 +604,24 @@ fun nameStarts (g : Tree) (slot : Int) : [Int] =
 
 fun itemNames (g : Tree) (it : Int) : [Int] =
   let k = G.kindAt g it in
-  if k == NodeFunItem then
-    M.unwrapOr [] (M.map (\v -> V.map (\t -> G.startAt g t) (realTokens g v)) (kidOf g NodeVid it))
+  if k == NodeFunItem then M.unwrapOr [] (M.map (\v -> realTokens g v) (kidOf g NodeVid it))
   else if k == NodeDefItem then
     M.unwrapOr
       []
       (M.map
-         (\p ->
-           V.map
-             (\t -> G.startAt g t)
-             (V.filter (\t -> G.kindAt g t == TokenLowerIdent) (realTokens g p)))
+         (\p -> V.filter (\t -> G.kindAt g t == TokenLowerIdent) (realTokens g p))
          (kidOf g NodePat it))
   else if k == NodeMacroDecl then firstToken g it
   else if k == NodeImplDecl or k == NodeUseDecl or k == NodeModDecl or k == NodeFixity then []
   else if k == NodeMacCall then []
   else firstToken g it
 
--- Where the first name token among a node's own children starts.
+-- The first name token among a node's own children.
 fun firstToken (g : Tree) (i : Int) : [Int] =
   match V.find
     (\c -> G.isTokenAt g c and (G.kindAt g c == TokenUpperIdent or G.kindAt g c == TokenLowerIdent))
     (G.childSlots g i) with
-  | Just t -> [G.startAt g t]
+  | Just t -> [t]
   | None -> []
 
 -- What a type declaration declares, as it is written: its name over its
@@ -432,7 +653,7 @@ fun answered (fs : FileSyntax) (s : Study) (dump : String) read =
     match herePrograms s dump with
     | Just (a, root) ->
         V.foldl
-          (\w d -> walkDecl (Reading { a, text = fs.text, binders }) d w)
+          (\w d -> walkDecl (Reading { a, text = fs.text, file = dump, binders }) d w)
           noWalk
           (typedModuleDecls a root)
     | None -> noWalk
@@ -826,25 +1047,36 @@ fun ownType (t : Type) : Type =
 record Reading = {
   a : TypedArena,
   text : String,
+  file : String,
   binders : [Binder]
 }
 
 -- What the walk found: each expression's span and type; each call; the
 -- type of each value's and each constructor's mention, by the bytes its
 -- name is written over; each record field written, where, by its record's
--- canonical name and its own, with its type; and each top-level pattern's
--- type, by where it starts.
+-- canonical name and its own, with its type; each top-level pattern's
+-- type, by where it starts; and each effect operation a handler's arm
+-- names, by its binder, as a binder's uses are: which file, and where.
 record Walk = {
   exprs : [(Int, Int, Type)],
   calls : [(Int, Int, Int, Int, [(Int, Int, Type)])],
   values : HashMap (Int, Int) Type,
   ctors : HashMap (Int, Int) Type,
   fields : [(Int, Int, String, Type)],
-  defs : HashMap Int Type
+  defs : HashMap Int Type,
+  ops : HashMap Int [(String, Int, Int)]
 }
 
 def noWalk : Walk =
-  Walk { exprs = [], calls = [], values = H.empty, ctors = H.empty, fields = [], defs = H.empty }
+  Walk {
+    exprs = [],
+    calls = [],
+    values = H.empty,
+    ctors = H.empty,
+    fields = [],
+    defs = H.empty,
+    ops = H.empty
+  }
 
 fun noted (w : Walk) (span : (Int, Int)) (t : Type) : Walk =
   { w | exprs = V.pushBack w.exprs (fst span, snd span, t) }
@@ -877,13 +1109,19 @@ fun walkBind (cx : Reading) (b : TypedBind) (w : Walk) : Walk =
 fun spanOf (cx : Reading) (e : TypedExpr) : (Int, Int) =
   let m = metaTypedExpr cx.a e in
   match viewTypedExpr cx.a e with
-  | TypedExprView.Var r -> through m (metaTypedRef cx.a r.ref)
+  | TypedExprView.Var r -> through cx.text m (metaTypedRef cx.a r.ref)
   | _ -> (metaStart m, metaEnd m)
 
-fun through (m : Meta) (name : Meta) : (Int, Int) =
-  if metaStart name >= metaStart m and metaEnd name <= metaEnd m and metaEnd name > metaStart m then
-    (metaStart m, metaEnd name)
-  else (metaStart m, metaEnd m)
+fun through (text : String) (m : Meta) (name : Meta) : (Int, Int) =
+  let inside =
+    metaStart name >= metaStart m and metaEnd name <= metaEnd m and metaEnd name > metaStart m
+  in
+  let qualified =
+    metaStart name == metaStart m
+      or (metaStart name > 0 and stringSlice text (metaStart name - 1) (metaStart name) == ".")
+  in if inside and qualified then (metaStart m, metaEnd name) else (metaStart m, metaEnd m)
+
+fun spanned (span : (Int, Int)) (t : Type) : (Int, Int, Type) = (fst span, snd span, t)
 
 fun sameMeta (x : Meta) (y : Meta) : Bool = metaStart x == metaStart y and metaEnd x == metaEnd y
 
@@ -970,7 +1208,20 @@ fun walkExpr (cx : Reading) (e : TypedExpr) (w : Walk) : Walk =
       let body = walkExpr cx r.body (noted w (spanOf cx e) ty) in
       let arms =
         V.foldl
-          (\x h -> walkExpr cx (typedHArmBody a h) (walkPat cx (typedHArmParam a h) x))
+          (\(x : Walk) h ->
+            let op = typedHArmOpRef a h in
+            let id = typedRefId a op in
+            let m = metaTypedRef a op in
+            let named =
+              {
+                x
+                  | ops =
+                    H.insert
+                      id
+                      (V.pushBack (H.getOr [] id x.ops) (cx.file, metaStart m, metaEnd m))
+                      x.ops
+              }
+            in walkExpr cx (typedHArmBody a h) (walkPat cx (typedHArmParam a h) named))
           body
           r.arms
       in (match r.ret with
@@ -1063,7 +1314,7 @@ fun linksOf (cx : Reading) (f : TypedExpr) (w : Walk) : Walk =
 -- constructor's the same; anything else, itself.
 fun calleeOf (cx : Reading) (head : TypedExpr) : (Int, Int) =
   match viewTypedExpr cx.a head with
-  | TypedExprView.Cons r -> through (metaTypedExpr cx.a head) (metaTypedRef cx.a r.ref)
+  | TypedExprView.Cons r -> through cx.text (metaTypedExpr cx.a head) (metaTypedRef cx.a r.ref)
   | _ -> spanOf cx head
 
 -- A constructor `e`, given `args`: its type as a function of them is noted
@@ -1078,7 +1329,7 @@ fun consed (cx : Reading) (e : TypedExpr) (ref : TypedRef) (args : [TypedExpr]) 
   let ctor = func (V.map (\x -> typTypedExpr a x) args) ty in
   let here = { (noted w span ty) | ctors = H.insert (metaStart rm, metaEnd rm) ctor w.ctors } in
   let isInfix = V.any (\x -> fst (spanOf cx x) < metaStart rm) args in
-  let callee = if isInfix then (metaStart rm, metaEnd rm) else through m rm in
+  let callee = if isInfix then (metaStart rm, metaEnd rm) else through cx.text m rm in
   let called = if V.isEmpty args then here else calling here span callee (V.map (argOf cx) args) in
   V.foldl (\acc c -> walkExpr cx c acc) called args
 
@@ -1198,7 +1449,7 @@ fun exprsOf (fs : FileSyntax) (w : Walk) (jobs : [Job]) : ([(Int, Int, Int)], [J
       (\x ->
         match x with
         | (f, t, ty) -> answerable fs f t and not (referencesError ty))
-      w.exprs
+      (V.map (\x -> match x with | (f, t, ty) -> spanned (balanced fs (f, t)) ty) w.exprs)
   in
   let once =
     snd
@@ -1246,7 +1497,24 @@ fun callsOf (fs : FileSyntax) (w : Walk) (exprs : [(Int, Int, Int)]) (jobs : [Jo
             H.member (f, t) spans
               and isSpan fs.text cf ct
               and V.all (\x -> match x with | (af, at, _) -> isSpan fs.text af at) args)
-      w.calls
+      (V.map
+         (\c ->
+           match c with
+           | (f, t, cf, ct, args) ->
+               (match (balanced fs (f, t), balanced fs (cf, ct)) with
+                | ((f2, t2), (cf2, ct2)) ->
+                    (
+                      f2,
+                      t2,
+                      cf2,
+                      ct2,
+                      V.map
+                        (\x ->
+                          match x with
+                          | (af, at, ty) -> spanned (balanced fs (af, at)) ty)
+                        args
+                    )))
+         w.calls)
   in
   let ordered =
     V.map
@@ -1292,17 +1560,21 @@ fun callsOf (fs : FileSyntax) (w : Walk) (exprs : [(Int, Int, Int)]) (jobs : [Jo
 -- The text of each other file the file's names are declared in, by the
 -- name the study gives it.
 fun othersRead (s : Study) (dump : String) (w : Walk) read =
-  let mine = \(b : Binder) -> V.any (\u -> match u with | (f, _, _) -> f == dump) b.uses in
+  let mine =
+    \id (b : Binder) ->
+      H.member id w.ops or V.any (\u -> match u with | (f, _, _) -> f == dump) b.uses
+  in
   let files =
     V.foldl
-      (\acc (b : Binder) ->
-        if not (mine b) then acc
+      (\acc id ->
+        let b = V.getOr (emptyBinder ()) s.renamed.binders id in
+        if not (mine id b) then acc
         else
           match siteOf b with
           | Just (f, _) -> if f == dump or V.elem f acc then acc else V.pushBack acc f
           | None -> acc)
       []
-      s.renamed.binders
+      (V.range 0 (V.len s.renamed.binders))
   in
   let withFields =
     V.foldl
@@ -1382,30 +1654,38 @@ fun refsOf
               (H.lookup at (fst x)))
           (H.lookup file theirs)
   in
+  -- A name's uses in the file, and where a handler names it: not where it
+  -- is declared, which some binders count among their uses.
   let named =
     V.concatMap
-      (\(b : Binder) ->
-        let uses = V.filter (\u -> match u with | (f, _, _) -> f == dump) b.uses in
-        if V.isEmpty uses then []
-        else
-          match M.andThen (\site -> declOf (fst site) (snd site)) (siteOf b) with
-          | None -> []
-          | Just (id, module) ->
-              V.concatMap
-                (\u ->
-                  match u with
-                  | (_, from, to) ->
-                      let said =
-                        if isSpan fs.text from to then stringSlice fs.text from to else ""
-                      in if said == b.name or said == "(${b.name})" then
-                           (let ty =
-                              if b.kind == "v" then H.lookup (from, to) w.values
-                              else if b.kind == "c" then H.lookup (from, to) w.ctors
-                              else None
-                            in [(from, to, id, module, ty)])
-                         else [])
-                uses)
-      s.renamed.binders
+      (\bid ->
+        let b = V.getOr (emptyBinder ()) s.renamed.binders bid in
+        let uses =
+          V.filter
+            (\u ->
+              match u with
+              | (f, from, _) -> f == dump and not (H.member from fs.names))
+            (V.append b.uses (H.getOr [] bid w.ops))
+        in if V.isEmpty uses then []
+           else
+             match M.andThen (\site -> declOf (fst site) (snd site)) (siteOf b) with
+             | None -> []
+             | Just (id, module) ->
+                 V.concatMap
+                   (\u ->
+                     match u with
+                     | (_, from, to) ->
+                         let said =
+                           if isSpan fs.text from to then stringSlice fs.text from to else ""
+                         in if said == b.name or said == "(${b.name})" then
+                              (let ty =
+                                 if b.kind == "v" then H.lookup (from, to) w.values
+                                 else if b.kind == "c" then H.lookup (from, to) w.ctors
+                                 else None
+                               in [(from, to, id, module, ty)])
+                            else [])
+                   uses)
+      (V.range 0 (V.len s.renamed.binders))
   in
   let fielded =
     V.concatMap
@@ -1535,7 +1815,8 @@ fun withClass (nm : Namer) (v : Int) (kind : VarKind) : Namer =
     next = nm.next,
     classes = H.insert v kind nm.classes,
     classNext = nm.classNext,
-    boundKinds = nm.boundKinds
+    boundKinds = nm.boundKinds,
+    bracketed = nm.bracketed
   }
 
 fun kindedRow (kind : VarKind) (nm : Namer) (row : Type) : Namer =
@@ -1580,7 +1861,7 @@ fun roleText (role : String) : String =
 
 fun written (file : String) (fs : FileSyntax) (errors : [(Int, Int, String)]) (answer : Answer)
     : String =
-  let texts = rendered (namerOf answer.classes) answer.jobs in
+  let texts = rendered (signatureNamerOf answer.classes) answer.jobs in
   let typeOf =
     \n ->
       if n < 0 then "null"

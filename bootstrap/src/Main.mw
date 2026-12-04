@@ -1612,7 +1612,7 @@ fun parseFile (path : String) : Bool ! { Fs, Console | e } =
 -- `path`'s syntax tree as JSON (`Outline`), on one line: of the file, or
 -- of `bytes` bytes of standard input named `path`.
 fun syntaxFile (path : String) (bytes : Maybe Int) =
-  sourceWritten path bytes (\text -> syntaxText path text)
+  sourceWritten path bytes (\text -> Ok (syntaxText path text))
 
 -- `path`'s declarations, names and expressions, typed, as JSON (`TypeMap`),
 -- on one line: of the file, or of `bytes` bytes of standard input, studied
@@ -1623,8 +1623,9 @@ fun typesFile (path : String) (bytes : Maybe Int) =
 -- What `write` makes of the source at `path`, or of `bytes` bytes of
 -- standard input, written on a line of its own. Whatever is wrong in the
 -- source is in what is written; a source that cannot be read, or is not
--- UTF-8, fails with status 1, and a count that is negative, or more than
--- `mostRead`, is a mistake on the command line, status 2.
+-- UTF-8, or that `write` can make nothing of, fails with status 1, and a
+-- count that is negative, or more than `mostRead`, is a mistake on the
+-- command line, status 2.
 fun sourceWritten (path : String) (bytes : Maybe Int) write =
   match bytes with
   | Just n if n < 0 or not (countAsWritten n) ->
@@ -1647,7 +1648,10 @@ fun sourceWritten (path : String) (bytes : Maybe Int) write =
       in
       (match source with
        | Err why -> (let u = writeError "meadowboot: cannot read ${path}: ${why}\n" in exit 1)
-       | Ok text -> writeOutput (write text ++ "\n"))
+       | Ok text ->
+           (match write text with
+            | Ok written -> writeOutput (written ++ "\n")
+            | Err why -> (let u = writeError "meadowboot: ${why}\n" in exit 1)))
 
 -- What `--stdin` was given, as it was written: the argument after it, or
 -- what follows its `=`. The command line is read as `cli!` reads it: a `--`

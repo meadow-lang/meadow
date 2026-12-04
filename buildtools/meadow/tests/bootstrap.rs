@@ -6483,12 +6483,13 @@ fun main () =
     }
 
     /// The types of the file at `path`, checked against what the format
-    /// promises.
+    /// promises -- and against its `meadow-syntax/1` tree.
     fn types_of(dir: &Path, path: &Path) -> Value {
         let out = run("types", dir, &["--json".as_ref(), path.as_os_str()], None);
         let v = json_of(&out, &path.display().to_string());
         let source = std::fs::read(path).expect("the source");
-        let problems = problems_of(&source, &path.display().to_string(), &v);
+        let nodes = Nodes::of(&syntax_of(dir, path)["tree"]);
+        let problems = problems_of(&source, &path.display().to_string(), &v, Some(&nodes));
         assert!(
             problems.is_empty(),
             "{}:\n{}",
@@ -6496,6 +6497,70 @@ fun main () =
             problems.join("\n")
         );
         v
+    }
+
+    /// JSON however deep, read on a thread with room for it: a syntax tree
+    /// nests a level a rule.
+    fn deep_json(bytes: &[u8]) -> Option<Value> {
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn_scoped(s, || {
+                    use serde::Deserialize;
+                    let mut de = serde_json::Deserializer::from_slice(bytes);
+                    de.disable_recursion_limit();
+                    Value::deserialize(&mut de).ok()
+                })
+                .expect("a thread")
+                .join()
+                .expect("the JSON is read")
+        })
+    }
+
+    /// The `meadow-syntax/1` answer for the file at `path`.
+    fn syntax_of(dir: &Path, path: &Path) -> Value {
+        let out = run("syntax", dir, &["--json".as_ref(), path.as_os_str()], None);
+        assert!(out.status.success(), "syntax of {}", path.display());
+        deep_json(&out.stdout).expect("the syntax tree")
+    }
+
+    /// The spans of a syntax tree's nodes and tokens, trivia left out: each
+    /// whole, and where each starts and ends.
+    struct Nodes {
+        spans: HashSet<(usize, usize)>,
+        starts: HashSet<usize>,
+        ends: HashSet<usize>,
+    }
+
+    impl Nodes {
+        fn of(tree: &Value) -> Nodes {
+            let mut n = Nodes {
+                spans: HashSet::new(),
+                starts: HashSet::new(),
+                ends: HashSet::new(),
+            };
+            let mut todo = vec![tree];
+            while let Some(v) = todo.pop() {
+                if v.get("trivia") == Some(&Value::Bool(true)) {
+                    continue;
+                }
+                if let Some((a, b)) = span_of(&v["span"]) {
+                    n.spans.insert((a, b));
+                    n.starts.insert(a);
+                    n.ends.insert(b);
+                }
+                todo.extend(v["children"].as_array().into_iter().flatten());
+            }
+            n
+        }
+
+        /// Whether `span` is a node's -- or, as the format allows of a run
+        /// of a chain of operators, starts where one starts and ends where
+        /// one ends.
+        fn allow(&self, span: (usize, usize)) -> bool {
+            self.spans.contains(&span)
+                || (self.starts.contains(&span.0) && self.ends.contains(&span.1))
+        }
     }
 
     fn span_of(v: &Value) -> Option<(usize, usize)> {
@@ -6515,9 +6580,21 @@ fun main () =
     /// What is wrong with `v` as the types of `source`: each thing the
     /// format promises and it does not keep. Every span is in the text and
     /// on a character's boundary; `refs` and `exprs` are in the order of
-    /// where they start; a call's span is an expression's.
-    fn problems_of(source: &[u8], name: &str, v: &Value) -> Vec<String> {
+    /// where they start; a call's span is an expression's. And, given the
+    /// source's syntax tree, every span of `exprs` and `calls` is a node's,
+    /// or a run of a chain of operators from a node's start to a node's end.
+    fn problems_of(source: &[u8], name: &str, v: &Value, nodes: Option<&Nodes>) -> Vec<String> {
         let mut problems = Vec::new();
+        let node_ok = |what: &str, s: &Value, problems: &mut Vec<String>| {
+            if let (Some(n), Some(span)) = (nodes, span_of(s))
+                && !n.allow(span)
+            {
+                let text = String::from_utf8_lossy(source.get(span.0..span.1).unwrap_or(b""));
+                problems.push(format!(
+                    "{what} {s} is no node of the syntax tree: {text:?}"
+                ));
+            }
+        };
         let text = std::str::from_utf8(source).ok();
         let span_ok = |what: &str, s: &Value, empty: bool, problems: &mut Vec<String>| {
             let ok = span_of(s).is_some_and(|(a, b)| {
@@ -6596,6 +6673,7 @@ fun main () =
         let mut last = 0;
         for e in arr("exprs") {
             if span_ok("an expression", &e["span"], false, &mut problems) {
+                node_ok("an expression", &e["span"], &mut problems);
                 let s = span_of(&e["span"]).unwrap();
                 if s.0 < last {
                     problems.push(format!("an expression out of order: {e}"));
@@ -6615,12 +6693,17 @@ fun main () =
             {
                 problems.push(format!("a call that is no expression: {c}"));
             }
-            span_ok("a callee", &c["callee"], false, &mut problems);
+            node_ok("a call", &c["span"], &mut problems);
+            if span_ok("a callee", &c["callee"], false, &mut problems) {
+                node_ok("a callee", &c["callee"], &mut problems);
+            }
             for (i, a) in c["args"].as_array().into_iter().flatten().enumerate() {
                 if a["position"].as_u64() != Some(i as u64) {
                     problems.push(format!("an argument out of place: {c}"));
                 }
-                span_ok("an argument", &a["span"], false, &mut problems);
+                if span_ok("an argument", &a["span"], false, &mut problems) {
+                    node_ok("an argument", &a["span"], &mut problems);
+                }
                 type_ok("an argument", &a["type"], &mut problems);
             }
         }
@@ -6656,14 +6739,7 @@ fun main () =
                 go(c, out);
             }
         }
-        let out = run("syntax", dir, &["--json".as_ref(), path.as_os_str()], None);
-        assert!(out.status.success(), "syntax of {}", path.display());
-        let v: Value = {
-            use serde::Deserialize;
-            let mut de = serde_json::Deserializer::from_slice(&out.stdout);
-            de.disable_recursion_limit();
-            Value::deserialize(&mut de).expect("the syntax tree")
-        };
+        let v = syntax_of(dir, path);
         let mut ids = BTreeSet::new();
         go(&v["tree"], &mut ids);
         ids
@@ -6763,6 +6839,16 @@ fun main () =
         );
         assert_eq!(named("x", "type:Point/x")["type"], "Float");
         assert!(named("Shape", "type:Shape")["type"].is_null());
+        // Where a declaration writes its own name is no use of it.
+        let shape = span_of(&decl(&v, "type:Shape")["span"]).unwrap();
+        let area_at = span_of(&decl(&v, "value:area")["span"]).unwrap().0;
+        for r in refs {
+            let (a, _) = span_of(&r["span"]).unwrap();
+            assert!(
+                !(shape.0 <= a && a < shape.1) && a != area_at + 4,
+                "a declaration's own name: {r}"
+            );
+        }
         assert_eq!(named("double", "value:double")["type"], "Int -> Int");
 
         // Calls: a chain one call, an operator a call of it, a pipeline the
@@ -7037,7 +7123,7 @@ fun main () = println \"${after}\"
             ),
             "the edited text",
         );
-        assert!(problems_of(edited.as_bytes(), &path.display().to_string(), &v).is_empty());
+        assert!(problems_of(edited.as_bytes(), &path.display().to_string(), &v, None).is_empty());
         assert_eq!(decl(&v, "value:double")["type"], "f -> f");
         for n in ["-1", "18446744073709551616", "67108865"] {
             let out = run(
@@ -7067,6 +7153,180 @@ fun main () = println \"${after}\"
         assert!(bad.stdout.is_empty());
         let missing = run("types", &dir, &[dir.join("none.mw").as_os_str()], None);
         assert_eq!(missing.status.code(), Some(1));
+        // A file of no package whose name makes the package made for it
+        // impossible to write: said, not answered with nothing typed.
+        let long = dir.join(format!("{}.mw", "a".repeat(300)));
+        let out = run(
+            "types",
+            &dir,
+            &["--stdin".as_ref(), "10".as_ref(), long.as_os_str()],
+            Some(b"fun f = 1\n"),
+        );
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("cannot be typed"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Brackets are never cut: an operator applied to an operand in
+    /// brackets spans them, and so does an operator in brackets applied.
+    /// And the rest of what is not a plain name: an arrow's result that is
+    /// an arrow with an effect, in brackets; an effect's operation a handler
+    /// names, a use of it.
+    #[test]
+    fn spans_keep_their_brackets() {
+        let dir = meadow_scratch::scratch!("meadowboot-types-brackets-{}", std::process::id());
+        let src = "\
+use Std.Collections.Vector as V
+
+fun f a b c = (a + b) * c
+
+fun g a b = a * (b + 1)
+
+fun h x = -(x + 1)
+
+fun k = (+) 1 2
+
+fun m xs = (xs) |> (V.len)
+
+fun chain a b c = a + b + c
+
+fun adder : Int -> (Int -> Int ! e) ! e
+fun adder x = \\y -> x + y
+
+effect Ask { ask : () -> Int }
+
+fun asked () : Int ! { Ask | e } = ask ()
+
+fun answered = handle asked () with { ask u k -> k 1 }
+";
+        let path = package(&dir, "brackets", src);
+        let v = types_of(&dir, &path);
+        assert!(
+            v["errors"].as_array().unwrap().is_empty(),
+            "{}",
+            v["errors"]
+        );
+        let calls = v["calls"].as_array().unwrap();
+        let call = |whole: &str| {
+            calls
+                .iter()
+                .find(|c| at(src, &c["span"]) == whole)
+                .unwrap_or_else(|| panic!("no call `{whole}` in {calls:?}"))
+        };
+        let callee = |whole: &str| at(src, &call(whole)["callee"]).to_string();
+        let args = |whole: &str| -> Vec<String> {
+            call(whole)["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| at(src, &a["span"]).to_string())
+                .collect()
+        };
+        assert_eq!(callee("(a + b) * c"), "*");
+        assert_eq!(args("(a + b) * c"), ["a + b", "c"]);
+        assert_eq!(callee("a * (b + 1)"), "*");
+        assert_eq!(callee("-(x + 1)"), "-");
+        assert_eq!(callee("(+) 1 2"), "(+)");
+        assert_eq!(callee("(xs) |> (V.len)"), "V.len");
+        assert_eq!(args("(xs) |> (V.len)"), ["xs"]);
+        // A run of a chain: no node, but from an operand to an operand.
+        assert_eq!(args("a + b + c"), ["a + b", "c"]);
+        for e in v["exprs"].as_array().unwrap() {
+            let t = at(src, &e["span"]);
+            let open = t.matches('(').count();
+            assert_eq!(open, t.matches(')').count(), "brackets cut: {t:?}");
+        }
+        let adder: Vec<&Value> = v["decls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["id"] == "value:adder")
+            .collect();
+        for d in &adder {
+            assert_eq!(d["type"], "Int -> (Int -> Int ! e) ! e", "{d}");
+        }
+        assert_eq!(adder[1]["result"], "(Int -> Int ! e) ! e");
+        let refs = v["refs"].as_array().unwrap();
+        let handled = refs
+            .iter()
+            .filter(|r| at(src, &r["span"]) == "ask" && r["id"] == "effect:Ask/ask")
+            .count();
+        assert_eq!(handled, 2, "the call and the handler's arm: {refs:?}");
+        let ask = span_of(&decl(&v, "effect:Ask")["span"]).unwrap();
+        assert!(
+            refs.iter()
+                .all(|r| !(ask.0..ask.1).contains(&span_of(&r["span"]).unwrap().0)),
+            "a declaration's own name among the uses: {refs:?}"
+        );
+    }
+
+    /// A part that does not parse is blanked, and only it: the declaration
+    /// after a problem said where it begins is typed, and what used the part
+    /// blanked is not said to use what is not there. And a source of many
+    /// problems is answered about as fast as its tree is.
+    #[test]
+    fn a_parse_error_blanks_only_its_own_part() {
+        let dir = meadow_scratch::scratch!("meadowboot-types-blank-{}", std::process::id());
+        let src = "\
+fun good x = x + 1
+
+fun bad (y : Int) : Int = y ++ \"s\"
+
+fun broken a = (a +
+
+fun after = good 2
+
+fun last = bad 1 + after
+
+fun usesBroken = broken 1
+";
+        let path = package(&dir, "blank", src);
+        let v = types_of(&dir, &path);
+        assert!(decl(&v, "value:broken")["type"].is_null());
+        assert_eq!(decl(&v, "value:after")["type"], "n");
+        assert_eq!(decl(&v, "value:last")["type"], "Int");
+        for e in v["errors"].as_array().unwrap() {
+            let m = e["message"].as_str().unwrap();
+            assert!(
+                !m.contains("after") && !m.contains("broken"),
+                "said only for the blanking: {e}"
+            );
+        }
+        assert!(
+            v["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| at(src, &r["span"]) == "after" && r["type"] == "Int"),
+            "{}",
+            v["refs"]
+        );
+
+        let base = dir.join("Small.mw");
+        std::fs::write(&base, "fun ok = 1\n").expect("a file");
+        let many = dir.join("Many.mw");
+        let text = format!("fun ok = 1\n{}\nfun later = ok\n", ")".repeat(20000));
+        std::fs::write(&many, &text).expect("a file");
+        let timed = |sub: &str, file: &Path| {
+            let start = std::time::Instant::now();
+            let out = run(sub, &dir, &["--json".as_ref(), file.as_os_str()], None);
+            assert!(out.status.success(), "{sub} {}", file.display());
+            (start.elapsed(), out)
+        };
+        let (syntax, _) = timed("syntax", &many);
+        let (small, _) = timed("types", &base);
+        let (typed, out) = timed("types", &many);
+        let w = json_of(&out, "many problems");
+        assert_eq!(w["errors"].as_array().unwrap().len(), 20000);
+        assert_eq!(decl(&w, "value:ok")["type"], "n");
+        assert!(
+            typed < small + syntax * 5 + Duration::from_secs(5),
+            "{typed:?} to type, where the tree took {syntax:?} and a small file {small:?}"
+        );
     }
 
     /// A file's `file:` uri, as an editor writes one.
@@ -7100,13 +7360,16 @@ fun main () = println \"${after}\"
             let to = child.stdin.take().expect("its input");
             let mut out = BufReader::new(child.stdout.take().expect("its output"));
             let (send, from) = mpsc::channel();
-            std::thread::spawn(move || {
-                while let Some(m) = message(&mut out) {
-                    if send.send(m).is_err() {
-                        break;
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn(move || {
+                    while let Some(m) = message(&mut out) {
+                        if send.send(m).is_err() {
+                            break;
+                        }
                     }
-                }
-            });
+                })
+                .expect("a thread");
             let mut s = Server {
                 child,
                 to,
@@ -7174,6 +7437,21 @@ fun main () = println \"${after}\"
             )
         }
 
+        fn syntax(&mut self, path: &Path) -> Value {
+            self.request(
+                "meadowboot/syntax",
+                serde_json::json!({"textDocument": {"uri": uri(path)}}),
+            )
+        }
+
+        fn change(&mut self, path: &Path, text: &str, version: u64) {
+            self.notify(
+                "textDocument/didChange",
+                serde_json::json!({"textDocument": {"uri": uri(path), "version": version},
+                    "contentChanges": [{"text": text}]}),
+            );
+        }
+
         fn stop(mut self) {
             self.request("shutdown", Value::Null);
             self.notify("exit", Value::Null);
@@ -7206,7 +7484,10 @@ fun main () = println \"${after}\"
         }
         let mut body = vec![0; length?];
         from.read_exact(&mut body).ok()?;
-        serde_json::from_slice(&body).ok()
+        use serde::Deserialize;
+        let mut de = serde_json::Deserializer::from_slice(&body);
+        de.disable_recursion_limit();
+        Value::deserialize(&mut de).ok()
     }
 
     /// `meadowboot/types` answers an open document as `meadowboot types`
@@ -7230,7 +7511,7 @@ fun main () = println \"${after}\"
         assert!(answer.get("error").is_none(), "{answer}");
         assert_eq!(missing["result"], Value::Null, "{missing}");
         let name = v["file"].as_str().unwrap_or("").to_string();
-        let problems = problems_of(edited.as_bytes(), &name, v);
+        let problems = problems_of(edited.as_bytes(), &name, v, None);
         assert!(problems.is_empty(), "{problems:?}");
         let len = edited.len().to_string();
         let cli = json_of(
@@ -7248,6 +7529,58 @@ fun main () = println \"${after}\"
         assert_eq!(decl(v, "value:area")["type"], "Shape -> Float");
     }
 
+    /// What another module of the package declares is found as the editor
+    /// holds it, edits not yet saved included -- where its binders were
+    /// declared, as the study read it. And a document that does not parse
+    /// is answered for the parts that do.
+    #[test]
+    fn the_language_server_reads_other_modules_as_the_editor_holds_them() {
+        let dir = meadow_scratch::scratch!("meadowboot-types-modules-{}", std::process::id());
+        let main = "mod Helper\n\nuse Lq.Helper (helper)\n\nfun g = helper 1\n";
+        let disk = "@pub fun other (x : Int) : Int = x\n@pub fun helper (x : Int) : Int = x\n";
+        let held = "@pub fun helper (x : Int) : Int = x\n@pub fun other (x : Int) : Int = x\n";
+        let path = package(&dir, "Lq", main);
+        let helper = path.with_file_name("Helper.mw");
+        std::fs::write(&helper, disk).expect("a module");
+        let broken = path.with_file_name("Broken.mw");
+        let broken_text = "fun f x = )\nfun g = 3\nfun h = g\n";
+        let mut server = Server::start(&dir);
+        server.open(&path, main);
+        server.open(&helper, held);
+        let first = server.types(&path);
+        let moved = format!("\n\n-- moved\n{held}");
+        server.change(&helper, &moved, 2);
+        let second = server.types(&path);
+        server.open(&broken, broken_text);
+        let third = server.types(&broken);
+        server.stop();
+        // The use in `g`, not the name the `use` brings.
+        let used = main.rfind("helper").unwrap();
+        for (answer, what) in [(&first, "reordered"), (&second, "moved down")] {
+            let refs = answer["result"]["refs"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{answer}"));
+            let r = refs
+                .iter()
+                .find(|r| span_of(&r["span"]) == Some((used, used + "helper".len())))
+                .unwrap_or_else(|| panic!("{what}: no use of `helper` in {refs:?}"));
+            assert_eq!(r["id"], "value:helper", "{what}: {r}");
+            assert_eq!(r["module"], "Lq.Helper", "{what}: {r}");
+            assert_eq!(r["type"], "Int -> Int", "{what}: {r}");
+        }
+        let v = &third["result"];
+        assert!(third.get("error").is_none(), "{third}");
+        assert!(decl(v, "value:f")["type"].is_null());
+        assert_eq!(decl(v, "value:g")["type"], "n");
+        assert_eq!(decl(v, "value:h")["type"], "n");
+        for e in v["errors"].as_array().unwrap() {
+            assert!(
+                !e["message"].as_str().unwrap().contains("undefined"),
+                "said only for the blanking: {e}"
+            );
+        }
+    }
+
     /// The package a source is in: the nearest directory above it with a
     /// manifest.
     fn package_of(file: &Path) -> Option<PathBuf> {
@@ -7261,8 +7594,8 @@ fun main () = println \"${after}\"
     /// opened in a language server, its types asked, and closed -- each
     /// package's files of one server, which studies the package once. No
     /// answer is an error, every one is the format's, its spans in the
-    /// text and on characters' boundaries, its names and expressions in
-    /// order.
+    /// text and on characters' boundaries and those of its expressions and
+    /// calls its syntax tree's nodes', its names and expressions in order.
     #[test]
     fn every_source_is_answered_by_meadowboot_types() {
         let files: Vec<PathBuf> = super::syntax_json::every_source();
@@ -7295,6 +7628,7 @@ fun main () = println \"${after}\"
                             };
                             server.open(path, text);
                             let answer = server.types(path);
+                            let tree = server.syntax(path);
                             server.close(path);
                             let mut bad = Vec::new();
                             if let Some(e) = answer.get("error") {
@@ -7302,7 +7636,8 @@ fun main () = println \"${after}\"
                             } else {
                                 let v = &answer["result"];
                                 let name = v["file"].as_str().unwrap_or("").to_string();
-                                bad.extend(problems_of(&source, &name, v));
+                                let nodes = Nodes::of(&tree["result"]["tree"]);
+                                bad.extend(problems_of(&source, &name, v, Some(&nodes)));
                             }
                             let mut found = found.lock().unwrap();
                             found.1 += 1;
