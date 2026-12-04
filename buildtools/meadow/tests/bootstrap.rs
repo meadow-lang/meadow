@@ -4779,6 +4779,44 @@ fn a_program_that_is_wrong_is_refused_by_meadowboot_with_what_is_wrong() {
             "fun f x = let u = print \"a\" in x\n\ndef result = f 1\n",
             "a top-level `def` cannot perform effects, and this one performs `Console`",
         ),
+        // A record's labels, built, updated and matched: one it does not
+        // have, one left out, one twice. The first two built a record
+        // without the field, which failed when it was matched.
+        (
+            "label",
+            "record P = { x : Int }\n\ndef result = P { x = 1, z = 2 }\n",
+            "Main.mw:3:25: `P` has no field `z`",
+        ),
+        (
+            "unlabelled",
+            "record P = { x : Int, y : Int }\n\ndef result = P { x = 1 }\n",
+            "Main.mw:3:14: missing field `y` for `P`",
+        ),
+        (
+            "label-twice",
+            "record P = { x : Int }\n\ndef result = P { x = 1, x = 2 }\n",
+            "Main.mw:3:25: field `x` given twice",
+        ),
+        (
+            "update-label",
+            "record P = { x : Int }\n\nfun f (p : P) : P = { p | z = 1 }\n\ndef result = 1\n",
+            "Main.mw:3:27: `P` has no field `z`",
+        ),
+        (
+            "update-twice",
+            "record P = { x : Int }\n\nfun f (p : P) : P = { p | x = 1, x = 2 }\n\ndef result = 1\n",
+            "Main.mw:3:34: field `x` is updated twice",
+        ),
+        (
+            "pattern-label",
+            "record P = { x : Int }\n\nfun f (p : P) : Int = match p with | P { z = a } -> 1\n\ndef result = 1\n",
+            "Main.mw:3:42: `P` has no field `z`",
+        ),
+        (
+            "pattern-twice",
+            "record P = { x : Int }\n\nfun f (p : P) : Int = match p with | P { x = a, x = b } -> a\n\ndef result = 1\n",
+            "Main.mw:3:49: field `x` bound twice",
+        ),
     ];
     for (name, source, why) in wrong {
         let said = said_of(&format!("wrong-{name}"), source);
@@ -4796,6 +4834,110 @@ fn a_program_that_is_wrong_is_refused_by_meadowboot_with_what_is_wrong() {
         right.contains("\ncut 0\n") && !right.contains("not compiled"),
         "{right}"
     );
+}
+
+/// What each compiler says is wrong in a build, each where it is: the line,
+/// the column and the message -- the Rust `meadow`'s from its reports, each
+/// `Error: <message>` over the place it is, and MeadowBoot's from its lines,
+/// `<file>:<line>:<column>: <message>`.
+fn build_errors(rust: &str, boot: &str) -> [std::collections::BTreeSet<(String, String)>; 2] {
+    let mut theirs = std::collections::BTreeSet::new();
+    let lines: Vec<&str> = rust.lines().collect();
+    for (k, line) in lines.iter().enumerate() {
+        let Some(message) = line.strip_prefix("Error: ") else {
+            continue;
+        };
+        let place = lines
+            .get(k + 1)
+            .and_then(|l| l.trim_end().strip_suffix(" ]"))
+            .and_then(|l| {
+                let mut parts = l.rsplitn(3, ':');
+                let column = parts.next()?;
+                let line = parts.next()?;
+                Some(format!("{line}:{column}"))
+            })
+            .unwrap_or_default();
+        theirs.insert((place, message.to_string()));
+    }
+    let mut ours = std::collections::BTreeSet::new();
+    for line in boot.lines() {
+        let Some(at) = line.find("Main.mw:") else {
+            continue;
+        };
+        let mut parts = line[at + "Main.mw:".len()..].splitn(3, ':');
+        if let (Some(l), Some(c), Some(message)) = (parts.next(), parts.next(), parts.next())
+            && l.parse::<u32>().is_ok()
+            && c.parse::<u32>().is_ok()
+        {
+            ours.insert((format!("{l}:{c}"), message.trim_start().to_string()));
+        }
+    }
+    [theirs, ours]
+}
+
+/// A record built, updated or matched with labels it does not have, with
+/// one twice, or built without one, is refused by MeadowBoot as the Rust
+/// `meadow` refuses it: the same messages, at the same places. MeadowBoot
+/// refused none of the construction's or the pattern's, and built a record
+/// without the field, which failed when it was matched.
+#[test]
+fn a_record_s_labels_are_checked_by_meadowboot_as_by_meadow() {
+    let programs = [
+        (
+            "built",
+            "record Point = { z : Float, y : Float }\n\
+             \n\
+             fun x0 (p : Point) : Float = p.z\n\
+             \n\
+             fun mk () : Point = Point { x = 1.0, y = 2.0, y = 3.0 }\n\
+             \n\
+             fun main () = println (x0 (mk ()))\n",
+        ),
+        (
+            "updated",
+            "record Point = { x : Float, y : Float }\n\
+             \n\
+             fun up (p : Point) : Point = { p | z = 3.0, x = 1.0, x = 2.0 }\n\
+             \n\
+             fun main () = println 1\n",
+        ),
+        (
+            "matched",
+            "record Point = { x : Float, y : Float }\n\
+             \n\
+             fun f (p : Point) : Float =\n\
+             \x20 match p with\n\
+             \x20 | Point { z = a, x = b, x = c } -> b\n\
+             \n\
+             fun main () = println 1\n",
+        ),
+    ];
+    let dir = meadow_scratch::scratch!("meadowboot-labels-{}", std::process::id());
+    let offline: &std::ffi::OsStr = "--offline".as_ref();
+    for (name, main) in programs {
+        let root = dir.join(name);
+        std::fs::create_dir_all(root.join("src")).expect("a package directory");
+        std::fs::write(
+            root.join("Meadow.toml"),
+            "[package]\nname = \"Labels\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("a manifest");
+        std::fs::write(root.join("src").join("Main.mw"), main).expect("a source");
+        let [(rust_code, _, rust_err), (boot_code, boot_out, boot_err)] =
+            both_said(&["build".as_ref(), offline, root.as_os_str()]);
+        assert_ne!(rust_code, Some(0), "{name}: meadow built it:\n{rust_err}");
+        assert_ne!(
+            boot_code,
+            Some(0),
+            "{name}: MeadowBoot built it:\n{boot_out}{boot_err}"
+        );
+        let [theirs, ours] = build_errors(&rust_err, &format!("{boot_out}{boot_err}"));
+        assert!(!theirs.is_empty(), "{name}: nothing read from:\n{rust_err}");
+        assert_eq!(
+            ours, theirs,
+            "{name}:\nmeadow:\n{rust_err}\nMeadowBoot:\n{boot_out}{boot_err}"
+        );
+    }
 }
 
 /// A package for `includeStr`, its `src/Main.mw` being `main`: beside it
@@ -7583,6 +7725,164 @@ fun main () = println \"${after}\"
                 .iter()
                 .any(|c| at(src, &c["span"]) == "x + 1")
         );
+    }
+
+    /// A record's field is used wherever its label is written: in `p.x`, in
+    /// an update, and in the braces of its constructor, built, matched, and
+    /// given by its name alone. A field renamed by its refs was missed in
+    /// the braces of a record built, which were left out.
+    #[test]
+    fn a_record_s_labels_are_uses_of_its_fields_wherever_they_are_written() {
+        let dir = meadow_scratch::scratch!("meadowboot-types-labels-{}", std::process::id());
+        let src = "\
+record Point = { x : Float, y : Float }
+
+def y : Float = 0.0
+
+fun x0 (p : Point) : Float = p.x
+
+fun mk () : Point = Point { x = 1.0, y = 2.0 }
+
+fun up (p : Point) : Point = { p | x = 3.0 }
+
+fun ys (p : Point) : Float =
+  match p with
+  | Point { y = b } -> b
+
+fun xs (p : Point) : Float =
+  match p with
+  | Point { x, y = _ } -> x
+
+fun pun (x : Float) : Point = Point { x, y }
+
+fun main () = println (x0 (mk ()))
+";
+        let path = package(&dir, "labels", src);
+        let v = types_of(&dir, &path);
+        assert!(
+            v["errors"].as_array().unwrap().is_empty(),
+            "{}",
+            v["errors"]
+        );
+        // Where the label is in each piece of the source.
+        let label = |piece: &str, offset: usize| {
+            let at = src.find(piece).unwrap_or_else(|| panic!("no `{piece}`")) + offset;
+            (at, at + 1)
+        };
+        let uses = |id: &str| -> BTreeSet<(usize, usize)> {
+            v["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["id"] == id)
+                .map(|r| {
+                    assert_eq!(r["module"], Value::Null, "{r}");
+                    assert_eq!(r["type"], "Float", "{r}");
+                    span_of(&r["span"]).unwrap()
+                })
+                .collect()
+        };
+        assert_eq!(
+            uses("type:Point/x"),
+            BTreeSet::from([
+                label("p.x", 2),
+                label("Point { x = 1.0", 8),
+                label("{ p | x", 6),
+                label("Point { x, y = _ }", 8),
+                label("Point { x, y }", 8),
+            ]),
+        );
+        assert_eq!(
+            uses("type:Point/y"),
+            BTreeSet::from([
+                label("y = 2.0", 0),
+                label("Point { y = b }", 8),
+                label("y = _", 0),
+                label("Point { x, y }", 11),
+            ]),
+        );
+        // A field given by its name alone is a use of the value of that name
+        // too, where there is one.
+        assert!(
+            v["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == "value:y"
+                    && span_of(&r["span"]) == Some(label("Point { x, y }", 11))),
+            "{}",
+            v["refs"]
+        );
+    }
+
+    /// A record built, updated or matched with a label its type does not
+    /// have, with one twice, or -- built -- without one, is wrong, and each
+    /// is said where it is: a label at the label, one left out at the
+    /// constructor. MeadowBoot took the first two for nothing, built the
+    /// record without the field, and the program failed when it ran.
+    #[test]
+    fn a_label_a_record_does_not_have_or_has_twice_is_said_where_it_is() {
+        let dir = meadow_scratch::scratch!("meadowboot-types-badlabels-{}", std::process::id());
+        let src = "\
+record Point = { x : Float, y : Float }
+
+fun unknown () : Point = Point { z = 1.0, x = 1.0, y = 2.0 }
+
+fun missing () : Point = Point { x = 1.0 }
+
+fun twice () : Point = Point { x = 1.0, x = 2.0, y = 3.0 }
+
+fun upd (p : Point) : Point = { p | z = 1.0 }
+
+fun upd2 (p : Point) : Point = { p | x = 1.0, x = 2.0 }
+
+fun pat (p : Point) : Float =
+  match p with
+  | Point { z = a } -> 1.0
+
+fun pat2 (p : Point) : Float =
+  match p with
+  | Point { x = a, x = b } -> a
+
+fun main () = println 1
+";
+        let path = package(&dir, "badlabels", src);
+        let v = types_of(&dir, &path);
+        let said: BTreeSet<(usize, String)> = v["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                let (a, b) = span_of(&e["span"]).unwrap();
+                assert_eq!(a, b, "{e}");
+                (a, e["message"].as_str().unwrap().to_string())
+            })
+            .collect();
+        let at = |piece: &str, offset: usize| {
+            src.find(piece).unwrap_or_else(|| panic!("no `{piece}`")) + offset
+        };
+        let wanted = BTreeSet::from([
+            (
+                at("Point { z = 1.0", 8),
+                "`Point` has no field `z`".to_string(),
+            ),
+            (
+                at("Point { x = 1.0 }", 0),
+                "missing field `y` for `Point`".to_string(),
+            ),
+            (
+                at("x = 2.0, y = 3.0", 0),
+                "field `x` given twice".to_string(),
+            ),
+            (at("{ p | z", 6), "`Point` has no field `z`".to_string()),
+            (at("x = 2.0 }", 0), "field `x` is updated twice".to_string()),
+            (
+                at("Point { z = a }", 8),
+                "`Point` has no field `z`".to_string(),
+            ),
+            (at("x = b", 0), "field `x` bound twice".to_string()),
+        ]);
+        assert_eq!(said, wanted);
     }
 
     /// A parse error is said as `meadow-syntax/1` says it, and what parsed
