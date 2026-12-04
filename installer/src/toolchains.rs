@@ -925,7 +925,14 @@ impl<'a> Manager<'a> {
                 removed: Vec::new(),
                 notes: Vec::new(),
             };
-            if !have.default && (role == Become::Default || !had_default) {
+            // The default named, whose copy is not the one in `bin`: a remove
+            // that stopped part way left it so, and it is put there now.
+            let stale = have.default && !in_bin(&self.home, &have);
+            if stale {
+                self.make_default(lang, &have.name, false)?;
+                self.info(back_in_bin(lang, &have.name));
+                outcome.changed = true;
+            } else if !have.default && (role == Become::Default || !had_default) {
                 self.make_default(lang, &have.name, !updating)?;
                 if let Some(c) = follow.or(have.channel()) {
                     set_channel(&self.home, lang, c)?;
@@ -937,7 +944,8 @@ impl<'a> Manager<'a> {
                 ));
                 outcome.build.default = true;
                 outcome.changed = true;
-            } else if let Some(c) = follow
+            }
+            if let Some(c) = follow
                 && have.default
             {
                 set_channel(&self.home, lang, c)?;
@@ -1521,7 +1529,13 @@ impl<'a> Manager<'a> {
             )
             .cloned();
             return match pick {
-                Some(b) if b.default => Ok(Some(b)),
+                Some(b) if b.default && in_bin(&self.home, &b) => Ok(Some(b)),
+                // The default named, but not what `bin` holds: put there.
+                Some(b) if b.default => {
+                    self.make_default(lang, &b.name, false)?;
+                    self.info(back_in_bin(lang, &b.name));
+                    Ok(Some(b))
+                }
                 Some(b) => {
                     self.make_default(lang, &b.name, true)?;
                     self.info(format!("the default {} is {} now", lang.name(), b.name));
@@ -1663,22 +1677,50 @@ impl<'a> Manager<'a> {
             let bin = self.bin();
             for stem in lang.info().binaries {
                 if let Err(e) = toolchain::remove(&bin.join(exe(stem))) {
-                    self.warn(format!(
-                        "{e}: it is still on your PATH, though no {lang} is installed. \
-                         Close the {lang} that is running, then run \
-                         `meadowup remove {lang} legacy`",
-                        lang = lang.name()
-                    ));
+                    self.warn(stuck_in_bin(lang, &bin, &e, cfg!(windows)));
                 }
             }
             if let Some(file) = link_file(lang) {
                 let _ = std::fs::remove_file(bin.join(file));
             }
             let _ = std::fs::remove_file(default_file(&self.home, lang));
+        } else if let Some(default) = default_build(&self.home, lang)
+            && !in_bin(&self.home, &default)
+        {
+            // Another than the default was taken away, and `bin` does not
+            // hold the default: a remove ended after it named the default,
+            // before it put it there. It is put there now.
+            self.make_default(lang, &default.name, false)?;
+            self.info(back_in_bin(lang, &default.name));
         }
         self.relink();
         Ok(())
     }
+}
+
+/// What is said of a default that was named, but that `bin` did not hold,
+/// once it is put there.
+fn back_in_bin(lang: Lang, name: &str) -> String {
+    format!(
+        "{} {name} is the default, and is put back in bin, which held another",
+        lang.name()
+    )
+}
+
+/// The warning for the last toolchain's copy in `bin`, which could not be
+/// taken away (`e`): on Windows because a program of it is running, and
+/// elsewhere because `bin` cannot be written.
+fn stuck_in_bin(lang: Lang, bin: &Path, e: &str, windows: bool) -> String {
+    let lang = lang.name();
+    let first = if windows {
+        format!("close the {lang} that is running")
+    } else {
+        format!("make {} writable", bin.display())
+    };
+    format!(
+        "{e}: it is still on your PATH, though no {lang} is installed. First {first}, \
+         then run `meadowup remove {lang} legacy`"
+    )
 }
 
 /// What becomes `b`'s language's default when `b`, the default, is taken

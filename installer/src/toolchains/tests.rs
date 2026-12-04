@@ -1842,11 +1842,17 @@ fn a_remove_that_cannot_move_the_toolchain_aside_changes_nothing() {
     assert_unchanged_after_a_failed_remove(&h, done);
 }
 
-/// What is left after a remove whose promotion failed, and how `meadowup
-/// default` puts it right: the one to take the removed one's place is the
+/// A remove of the default nightly whose promotion of the stable fails, as
+/// `bin` cannot be written, and is writable again after: the stable is the
 /// default named -- never the removed one, taken for one only in `bin` --
-/// and once `bin` can be written, `default` puts it there.
-fn assert_promotion_put_right(fake: &Fake, h: &mut Home, done: Result<(), String>) {
+/// while `bin` still holds what was removed. `None` where the failure
+/// cannot be made: on Unix, run as root.
+fn failed_promotion(which: &str) -> Option<(Fake, Home)> {
+    let (fake, mut h) = two_idylls(which);
+    let bin = h.bin();
+    let done = blocking_bin(&bin, || {
+        h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_NIGHTLY, false))
+    })?;
     let err = done.unwrap_err();
     assert!(
         err.contains(&format!("`meadowup default idyll {IDYLL_STABLE}`")),
@@ -1854,52 +1860,116 @@ fn assert_promotion_put_right(fake: &Fake, h: &mut Home, done: Result<(), String
     );
     assert_eq!(h.names(Lang::Idyll), [IDYLL_STABLE]);
     assert_eq!(h.default_name(Lang::Idyll).as_deref(), Some(IDYLL_STABLE));
-    h.run(fake, |m| m.set_default(Lang::Idyll, IDYLL_STABLE))
-        .unwrap();
-    assert_eq!(
-        read(&h.bin().join(exe("idyll"))),
-        "idyll stable 0.1.0-alpha 2026-11-30 1234abc"
-    );
-    assert!(!toolchain_dir(&h.home, Lang::Idyll, "legacy").exists());
-    assert_eq!(h.names(Lang::Idyll), [IDYLL_STABLE]);
+    assert_ne!(read(&h.bin().join(exe("idyll"))), IDYLL_STABLE_SAYS);
+    Some((fake, h))
 }
 
+const IDYLL_STABLE_SAYS: &str = "idyll stable 0.1.0-alpha 2026-11-30 1234abc";
+
+/// Run `f` while `bin/idyll` can be neither replaced nor moved aside: on
+/// Unix, `bin` and it read-only; on Windows, it and the one moved aside
+/// before it running.
 #[cfg(unix)]
-#[test]
-fn a_remove_whose_promotion_fails_names_the_next_default_and_default_puts_it_in_bin() {
+fn blocking_bin<T>(bin: &Path, f: impl FnOnce() -> T) -> Option<T> {
     use std::os::unix::fs::PermissionsExt;
-    let (fake, mut h) = two_idylls("idyll-promotion-fails");
-    let bin = h.bin();
     let set = |mode| {
         std::fs::set_permissions(
             bin.join(exe("idyll")),
             std::fs::Permissions::from_mode(mode),
         )
         .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(mode | 0o111)).unwrap();
+        std::fs::set_permissions(bin, std::fs::Permissions::from_mode(mode | 0o111)).unwrap();
     };
     set(0o444);
     if std::fs::write(bin.join("probe"), "").is_ok() {
         set(0o644);
-        return; // run as root
+        return None; // run as root
     }
-    let done = h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_NIGHTLY, false));
+    let done = f();
     set(0o644);
-    assert_promotion_put_right(&fake, &mut h, done);
+    Some(done)
 }
 
 #[cfg(windows)]
-#[test]
-fn a_remove_whose_promotion_fails_names_the_next_default_and_default_puts_it_in_bin() {
-    let (fake, mut h) = two_idylls("idyll-promotion-fails");
-    let in_bin = h.bin().join(exe("idyll"));
-    // The idyll in bin, and one moved aside before it, both running: the
-    // one cannot be moved aside nor replaced.
+fn blocking_bin<T>(bin: &Path, f: impl FnOnce() -> T) -> Option<T> {
+    let in_bin = bin.join(exe("idyll"));
     let held = (
         Running::from(&in_bin),
         Running::from(&crate::backup_path(&in_bin)),
     );
-    let done = h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_NIGHTLY, false));
+    let done = f();
     drop(held);
-    assert_promotion_put_right(&fake, &mut h, done);
+    Some(done)
+}
+
+/// After [`failed_promotion`], what puts it right put the stable in `bin`,
+/// and took nothing removed for a toolchain.
+fn assert_put_right(h: &Home) {
+    assert_eq!(read(&h.bin().join(exe("idyll"))), IDYLL_STABLE_SAYS);
+    assert!(!toolchain_dir(&h.home, Lang::Idyll, "legacy").exists());
+    assert_eq!(h.names(Lang::Idyll), [IDYLL_STABLE]);
+    assert_eq!(h.default_name(Lang::Idyll).as_deref(), Some(IDYLL_STABLE));
+}
+
+#[test]
+fn after_a_failed_promotion_default_by_name_puts_the_default_in_bin() {
+    let Some((fake, mut h)) = failed_promotion("idyll-promotion-name") else {
+        return;
+    };
+    h.run(&fake, |m| m.set_default(Lang::Idyll, IDYLL_STABLE))
+        .unwrap();
+    assert_put_right(&h);
+}
+
+#[test]
+fn after_a_failed_promotion_default_by_channel_puts_the_default_in_bin() {
+    let Some((fake, mut h)) = failed_promotion("idyll-promotion-channel") else {
+        return;
+    };
+    h.run(&fake, |m| m.set_default(Lang::Idyll, "stable"))
+        .unwrap();
+    assert_put_right(&h);
+}
+
+#[test]
+fn after_a_failed_promotion_update_puts_the_default_in_bin() {
+    let Some((fake, mut h)) = failed_promotion("idyll-promotion-update") else {
+        return;
+    };
+    let out = h.update(&fake, Lang::Idyll).unwrap();
+    assert!(out.changed, "an update said nothing changed");
+    assert_put_right(&h);
+}
+
+#[test]
+fn removing_another_toolchain_puts_back_a_default_bin_does_not_hold() {
+    // A run ended after it named the stable the default, before the
+    // nightly in bin was moved aside: then the nightly is removed again.
+    let (fake, mut h) = two_idylls("idyll-promotion-killed");
+    write_default(&h.home, Lang::Idyll, IDYLL_STABLE).unwrap();
+    assert_eq!(h.default_name(Lang::Idyll).as_deref(), Some(IDYLL_STABLE));
+    h.run(&fake, |m| m.remove(Lang::Idyll, IDYLL_NIGHTLY, false))
+        .unwrap();
+    assert_put_right(&h);
+    assert!(h.said().contains("put back in bin"), "{}", h.said());
+}
+
+#[test]
+fn what_keeps_the_last_idyll_in_bin_is_said_as_it_is_on_each_system() {
+    let bin = Path::new("/h/.meadow/bin");
+    let on_windows = stuck_in_bin(Lang::Idyll, bin, "could not remove x", true);
+    assert!(
+        on_windows.contains("close the idyll that is running"),
+        "{on_windows}"
+    );
+    let elsewhere = stuck_in_bin(Lang::Idyll, bin, "could not remove x", false);
+    assert!(
+        elsewhere.contains("make /h/.meadow/bin writable"),
+        "{elsewhere}"
+    );
+    assert!(!elsewhere.contains("running"), "{elsewhere}");
+    for said in [on_windows, elsewhere] {
+        assert!(said.starts_with("could not remove x"), "{said}");
+        assert!(said.contains("`meadowup remove idyll legacy`"), "{said}");
+    }
 }
