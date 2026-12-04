@@ -37,7 +37,7 @@ use MeadowBoot.Compiler (
   setCompilerSource
 )
 use MeadowBoot.Core (CoreProgram, prettyDefs, coreArena, coreRoot, coreFileDefs, coreDefId)
-use MeadowBoot.Unit (packageOf, absolute)
+use MeadowBoot.Unit (packageOf, absolute, scratchDir)
 use MeadowBoot.Rename (Binder)
 use MeadowBoot.Scopes (Source, Declared, Item, Export, Vis, builtinTyconNames)
 use MeadowBoot.Infer
@@ -178,11 +178,7 @@ fun openedAt (ed : Editor) (file : Int) (uri : String) =
 -- directory of its own, named for the document's path, in the scratch
 -- directory.
 fun aloneRoot (path : String) =
-  let tmp =
-    match getEnv "TEMP" with
-    | Just t -> t
-    | None -> M.unwrapOr "." (getEnv "TMP")
-  in
+  let tmp = scratchDir () in
   let safe = S.fromChars (V.map (\c -> if C.isAlphaNum c then c else '_') (S.chars (keyOf path))) in
   Path.joinAll [tmp, "meadowboot-lsp", safe]
 
@@ -1365,12 +1361,7 @@ fun meadowExe () = rustMeadow ()
 fun formattingOf (ed : Editor) (a : Asked) =
   if a.file < 0 then J.jNull ()
   else
-    let tmp =
-      match getEnv "TEMP" with
-      | Just t -> t
-      | None -> M.unwrapOr "." (getEnv "TMP")
-    in
-    let scratch = Path.join tmp "meadowboot-lsp-${show a.file}.mw" in
+    let scratch = Path.join (scratchDir ()) "meadowboot-lsp-${show a.file}.mw" in
     let w = writeString (scratch, a.text) in
     match Proc.run (meadowExe ()) ["fmt", "--stdout", scratch] with
     | Ok (code, out, _) -> if code == 0 then J.jArray (edits a.text out) else J.jArray []

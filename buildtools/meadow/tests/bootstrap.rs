@@ -6260,6 +6260,13 @@ pattern Zero = 0
         let small = dir.join("Small.mw");
         std::fs::write(&deep, &deep_text).expect("a file");
         std::fs::write(&small, small_text).expect("a file");
+        // The server's scratch is the system's temporary directory, never the
+        // directory it is run in: with no `TEMP` or `TMP`, as on Unix, it is
+        // `TMPDIR`.
+        let tmp = dir.join("tmp");
+        let run_in = dir.join("cwd");
+        std::fs::create_dir_all(&tmp).expect("a directory");
+        std::fs::create_dir_all(&run_in).expect("a directory");
         let uri = |p: &Path| {
             let s = p.display().to_string();
             let s = s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/");
@@ -6271,6 +6278,10 @@ pattern Zero = 0
         };
         let mut child = Command::new(meadowboot_exe())
             .arg("lsp")
+            .current_dir(&run_in)
+            .env_remove("TEMP")
+            .env_remove("TMP")
+            .env("TMPDIR", &tmp)
             .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
             .env("MEADOW", meadow())
             .stdin(Stdio::piped())
@@ -6369,6 +6380,14 @@ pattern Zero = 0
         assert_eq!(
             ids(&serde_json::json!({"tree": small_answer["tree"].clone()})),
             [("value:f".to_string(), "definition".to_string())]
+        );
+        assert!(
+            !run_in.join("meadowboot-lsp").exists(),
+            "the server made its scratch in the directory it was run in"
+        );
+        assert!(
+            tmp.join("meadowboot-lsp").is_dir(),
+            "the server made no scratch in `TMPDIR`"
         );
     }
 }

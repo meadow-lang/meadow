@@ -213,9 +213,18 @@ fun hashedSelf (exe : String) (stamp : String) (len : Int) (kept : String)
 -- Where what the program at `exe` hashes to is kept: a file in the
 -- temporary directory, named by where the program is.
 fun selfKeyFile (exe : String) : String ! { Process | e } =
-  let tmp =
-    M.unwrapOr (M.unwrapOr (M.unwrapOr "/tmp" (getEnv "TMPDIR")) (getEnv "TMP")) (getEnv "TEMP")
-  in Path.join tmp "meadowboot-self-${show (hash exe)}.key"
+  Path.join (scratchDir ()) "meadowboot-self-${show (hash exe)}.key"
+
+-- The system's directory for temporary files: Windows's `TEMP` or `TMP`,
+-- Unix's `TMPDIR`, and `/tmp` where none is set -- never the directory a
+-- program is run in, which is a user's, and may be a source tree.
+@pub fun scratchDir () : String ! { Process | e } =
+  match getEnv "TEMP" with
+  | Just t -> t
+  | None ->
+      (match getEnv "TMP" with
+       | Just t -> t
+       | None -> M.unwrapOr "/tmp" (getEnv "TMPDIR"))
 
 -- What the Rust compiler's macros expanded to in the unit at `dir`, if that
 -- was written down: `Pkg.json` where `MEADOWBOOT_EXPANSIONS` says. MeadowBoot

@@ -70,7 +70,7 @@ use MeadowBoot.Compiler (
 use MeadowBoot.Rename (Binder)
 use MeadowBoot.Scopes (Source, Export)
 use MeadowBoot.Shown (typesIn, classesIn, typeText, isTypeVariable)
-use MeadowBoot.Unit (packageOf, absolute)
+use MeadowBoot.Unit (packageOf, absolute, scratchDir)
 use Std.Collections.Vector as V
 use Std.Collections.HashMap as H
 use Std.Collections.HashMap (HashMap)
@@ -425,11 +425,7 @@ fun rootOf (given : String) =
 -- Where the package made for a file of no package is: a directory of its
 -- own, named for the file's path, in the scratch directory.
 fun aloneRoot (path : String) =
-  let tmp =
-    match getEnv "TEMP" with
-    | Just t -> t
-    | None -> M.unwrapOr "/tmp" (getEnv "TMPDIR")
-  in
+  let tmp = scratchDir () in
   let safe = S.fromChars (V.map (\c -> if C.isAlphaNum c then c else '_') (S.chars (keyOf path))) in
   Path.joinAll [tmp, "meadowboot-dap", safe]
 
