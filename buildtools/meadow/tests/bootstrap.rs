@@ -7392,9 +7392,13 @@ fun main () = println \"${after}\"
 
     /// An editor's buffer for a file of a package's `src/` that is not on
     /// the disk yet is a module of that package, as it will be once saved:
-    /// studied with what the package depends on, not alone -- however its
-    /// path is written, and from wherever it is asked. A file of the
-    /// package outside its `src/` is still no module of it.
+    /// studied with what the package depends on, not alone -- whether its
+    /// path is absolute or relative. A relative path is read from where the
+    /// shell's `PWD` says it is, so each run here is given one: MeadowBoot
+    /// reads it, not the directory it is started in. A file the package's
+    /// build would not read -- outside its `src/`, under a `target`
+    /// directory there, or not ending in a lowercase `.mw` -- is still no
+    /// module of it, and is studied alone.
     #[test]
     fn an_unsaved_file_is_studied_with_its_package() {
         let dir = meadow_scratch::scratch!("meadowboot-types-unsaved-{}", std::process::id());
@@ -7446,11 +7450,25 @@ fun main () = println \"${after}\"
         );
         let tree = json_of(&out, "its syntax");
         assert_eq!(tree["errors"], serde_json::json!([]), "{tree}");
-        // Outside `src/`, the file is studied alone, as before.
-        let notes = dir.join("Fresh").join("Notes.mw");
-        let alone = typed(&notes, &dir, "fun f = 1\n");
-        assert_eq!(alone["errors"], serde_json::json!([]), "{alone}");
-        assert_eq!(decl(&alone, "value:f")["type"], "n");
+        // What the build would not read is studied alone, as before: typed,
+        // but without the package's dependencies.
+        for alone in [
+            dir.join("Fresh").join("Notes.mw"),
+            src.join("target").join("Built.mw"),
+            src.join("Shouted.MW"),
+        ] {
+            let v = typed(&alone, &dir, UNSAVED);
+            let errors = v["errors"].as_array().expect("its errors");
+            assert!(
+                errors.len() == 1
+                    && errors[0]["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("no module `Mira`")),
+                "{}: {v}",
+                alone.display()
+            );
+            assert_eq!(decl(&v, "value:g")["type"], "a", "{}", alone.display());
+        }
         assert!(!path.exists(), "nothing writes the file");
     }
 
@@ -7885,9 +7903,14 @@ fun usesBroken = broken 1
         }
 
         fn open(&mut self, path: &Path, text: &str) {
+            self.open_uri(&uri(path), text);
+        }
+
+        /// A document opened at `uri`, written as the editor writes it.
+        fn open_uri(&mut self, uri: &str, text: &str) {
             self.notify(
                 "textDocument/didOpen",
-                serde_json::json!({"textDocument": {"uri": uri(path), "languageId": "meadow",
+                serde_json::json!({"textDocument": {"uri": uri, "languageId": "meadow",
                     "version": 1, "text": text}}),
             );
         }
@@ -7924,9 +7947,13 @@ fun usesBroken = broken 1
         }
 
         fn types(&mut self, path: &Path) -> Value {
+            self.types_uri(&uri(path))
+        }
+
+        fn types_uri(&mut self, uri: &str) -> Value {
             self.request(
                 "meadowboot/types",
-                serde_json::json!({"textDocument": {"uri": uri(path)}}),
+                serde_json::json!({"textDocument": {"uri": uri}}),
             )
         }
 
@@ -8227,6 +8254,56 @@ fun usesBroken = broken 1
         assert!(answer.get("error").is_none(), "{answer}");
         greets(&answer["result"], "the language server");
         assert!(!path.exists(), "nothing writes the file");
+    }
+
+    /// An unsaved module of a package, opened at a path the editor spells
+    /// otherwise than the package is spelt -- the drive's letter in lower
+    /// case and escaped, a directory above `src/` in upper case, as the
+    /// disk on Windows allows -- is the module its path from `src/` names:
+    /// another module that uses it finds it, and it is typed.
+    #[cfg(windows)]
+    #[test]
+    fn an_unsaved_module_spelled_otherwise_is_its_package_s() {
+        let dir = meadow_scratch::scratch!("meadowboot-types-lsp-cased-{}", std::process::id());
+        let main = "use Cased.Helper (helper)\n\nfun g = helper 1\n";
+        let held = "@pub fun helper (x : Int) : Int = x\n";
+        let path = package(&dir, "Cased", main);
+        let helper = path.with_file_name("Helper.mw");
+        let written = uri(&helper);
+        let (scheme, rest) = written.split_at("file:///".len());
+        let mut cs = rest.chars();
+        let drive = cs.next().expect("a drive").to_ascii_lowercase();
+        assert_eq!(cs.next(), Some(':'), "{written}");
+        let shouted =
+            format!("{scheme}{drive}%3A{}", cs.as_str()).replace("/Cased/src/", "/CASED/src/");
+        assert!(shouted.contains("/CASED/src/Helper.mw"), "{shouted}");
+        let mut server = Server::start(&dir);
+        server.open(&path, main);
+        server.open_uri(&shouted, held);
+        let using = server.types(&path);
+        let own = server.types_uri(&shouted);
+        server.stop();
+        let v = &using["result"];
+        assert!(
+            v["errors"].as_array().is_some_and(|e| e.is_empty()),
+            "{using}"
+        );
+        let used = main.rfind("helper").unwrap();
+        let refs = v["refs"].as_array().unwrap_or_else(|| panic!("{using}"));
+        let r = refs
+            .iter()
+            .find(|r| span_of(&r["span"]) == Some((used, used + "helper".len())))
+            .unwrap_or_else(|| panic!("no use of `helper` in {refs:?}"));
+        assert_eq!(r["id"], "value:helper", "{r}");
+        assert_eq!(r["module"], "Cased.Helper", "{r}");
+        assert_eq!(r["type"], "Int -> Int", "{r}");
+        let w = &own["result"];
+        assert!(
+            w["errors"].as_array().is_some_and(|e| e.is_empty()),
+            "{own}"
+        );
+        assert_eq!(decl(w, "value:helper")["type"], "Int -> Int");
+        assert!(!helper.exists(), "nothing writes the file");
     }
 
     /// The package a source is in: the nearest directory above it with a

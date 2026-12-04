@@ -348,25 +348,44 @@ fun studiedOver (ed : Editor) (g : Given Interface) (over : Maybe (String, Strin
       texts
   in studyUnitOf db (V.map snd (unitImports g)) (V.map fst (unitImports g))
 
--- Whether `path` is a source of the package at `root`: a `.mw` file under
--- its `src/`, on the disk or not.
-fun isSourceIn (root : String) (path : String) : Bool =
-  S.endsWith ".mw" (keyOf path) and S.startsWith (keyOf (Path.join root "src") ++ "/") (keyOf path)
+-- Where `path` is under the `src/` of the package at `root`, as `path`
+-- spells it, if it is a source the package's build would read there, on
+-- the disk or not: what `Unit.under` lists -- a file ending in `.mw`,
+-- written so, in no directory named `target`. The directory it is under
+-- is found as the disk finds it, without telling `C:` from `c:`.
+fun sourceUnder (root : String) (path : String) : Maybe String =
+  let src = keyOf (Path.join root "src") in
+  -- `path` as `keyOf` has it before it is lowered, so that `src` is as
+  -- many bytes of it as of its key.
+  let p = Path.normalize (S.join "/" (S.split "\\" path)) in
+  if S.endsWith ".mw" p and S.startsWith (src ++ "/") (S.toLower p) then
+    (let rest = S.drop p (stringByteLength src + 1) in
+     let segs = S.split "/" rest in
+     if V.elem "target" (V.take segs (V.len segs - 1)) then None else Just rest)
+  else None
+
+-- Whether `path` is a source of the package at `root` (`sourceUnder`).
+fun isSourceIn (root : String) (path : String) : Bool = M.isSome (sourceUnder root path)
 
 -- Unit `g` with each of `texts` -- the files the editor holds, by path --
 -- that is a source of it but not one it was built from among its sources:
 -- a file not yet on the disk is a module of its package as one saved is,
 -- named by its path and studied with what the package depends on, not
--- alone.
+-- alone. Its path is the unit's directory as the unit spells it and the
+-- rest as the editor does, which is what its module is named from: an
+-- editor that writes the drive or a directory above `src/` otherwise
+-- names the same module.
 fun withHeld (g : Given Interface) (texts : [(String, String)]) : Given Interface =
   let built = V.map (\x -> keyOf (fst x)) (unitSources g) in
   let added =
     V.foldl
       (\acc x ->
-        if isSourceIn (unitDir g) (fst x)
-          and not (V.elem (keyOf (fst x)) built)
-          and not (V.any (\y -> keyOf (fst y) == keyOf (fst x)) acc) then V.pushBack acc x
-        else acc)
+        match sourceUnder (unitDir g) (fst x) with
+        | Just rest ->
+            if V.elem (keyOf (fst x)) built or V.any (\y -> keyOf (fst y) == keyOf (fst x)) acc then
+              acc
+            else V.pushBack acc (Path.joinAll [unitDir g, "src", rest], snd x)
+        | None -> acc)
       []
       texts
   in if V.isEmpty added then g
