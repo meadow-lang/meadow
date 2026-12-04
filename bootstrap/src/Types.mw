@@ -691,18 +691,30 @@ fun lastIndexOf (needle : String) (hay : String) : Maybe Int =
     (V.reverse (V.range 0 (stringByteLength hay - n + 1)))
 
 -- Names given so far, by variable; how many plain ones; the kinds of free
--- variables that are not plain; how many of each kind have been named; and
--- the enclosing scheme's quantifiers' kinds.
+-- variables that are not plain; how many of each kind have been named; the
+-- enclosing scheme's quantifiers' kinds; and whether an arrow whose result
+-- is an arrow with an effect, and which has one itself, brackets that
+-- result, as a signature is written: `a -> (b -> c ! e) ! e`, where
+-- `meadow build --types` writes `a -> b -> c ! e ! e`, as the Rust
+-- compiler does.
 @pub record Namer = {
   names : HashMap Int String,
   next : Int,
   classes : HashMap Int VarKind,
   classNext : HashMap String Int,
-  boundKinds : [VarKind]
+  boundKinds : [VarKind],
+  bracketed : Bool
 }
 
 @pub def newNamer : Namer =
-  Namer { names = H.empty, next = 0, classes = H.empty, classNext = H.empty, boundKinds = [] }
+  Namer {
+    names = H.empty,
+    next = 0,
+    classes = H.empty,
+    classNext = H.empty,
+    boundKinds = [],
+    bracketed = False
+  }
 
 fun kindKey (k : VarKind) : String =
   match k with
@@ -787,9 +799,16 @@ fun writeType (nm : Namer) (t : Type) (prec : Int) (hidden : [Int]) : (String, N
          else
            (match writeEach nm args top hidden ", " with
             | (s, n2) -> ("(" ++ s ++ ")", n2)))
+      in
+      let bracketed =
+        nm.bracketed
+          and eff != RowEmpty
+          and (match ret with
+           | Fun _ _ inner -> inner != RowEmpty
+           | _ -> False)
       in (match params with
           | (ps, n2) ->
-              (match writeType n2 ret top hidden with
+              (match writeType n2 ret (if bracketed then arrow else top) hidden with
                | (r, n3) ->
                    (match effectSuffix n3 eff hidden with
                     | (e, n4) -> (wrapped (prec >= arrow) (ps ++ " -> " ++ r ++ e), n4))))
@@ -930,7 +949,14 @@ fun writeRowFrom (nm : Namer) (row : Type) (hidden : [Int]) (first : Bool) (acc 
 -- A function's result after its last arrow: the type it answers, and the
 -- arrow's effect if it has one (`Renderer::render_result`).
 @pub fun renderResultIn (nm : Namer) (ret : Type) (eff : Type) : (String, Namer) =
-  match writeType nm ret top [] with
+  let bracketed =
+    nm.bracketed
+      and eff != RowEmpty
+      and (match ret with
+       | Fun _ _ inner -> inner != RowEmpty
+       | _ -> False)
+  in
+  match writeType nm ret (if bracketed then arrow else top) [] with
   | (r, n2) -> (match effectSuffix n2 eff [] with | (e, n3) -> (r ++ e, n3))
 
 -- The same, each of `classes` -- a variable that is no plain type's -- named
@@ -940,7 +966,11 @@ fun writeRowFrom (nm : Namer) (row : Type) (hidden : [Int]) (first : Bool) (acc 
 
 -- A namer that names each of `classes` by its kind.
 @pub fun namerOf (classes : HashMap Int VarKind) : Namer =
-  Namer { names = H.empty, next = 0, classes, classNext = H.empty, boundKinds = [] }
+  Namer { names = H.empty, next = 0, classes, classNext = H.empty, boundKinds = [], bracketed = False }
+
+-- The same, writing types as a signature writes them (`Namer.bracketed`).
+@pub fun signatureNamerOf (classes : HashMap Int VarKind) : Namer =
+  Namer { names = H.empty, next = 0, classes, classNext = H.empty, boundKinds = [], bracketed = True }
 
 -- An effect quantifier that is written once and is no labelled row's tail
 -- says nothing, and is left out: `forall a e. a -> a ! e` is `forall a. a -> a`.
