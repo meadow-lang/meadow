@@ -7615,7 +7615,9 @@ fun s5 p = match p with | Pair a b -> a + b
     /// after a problem said where it begins is typed, and what used the part
     /// blanked is not said to use what is not there. And a source of many
     /// problems is answered in time proportional to its tree, not to the
-    /// square of its problems.
+    /// square of its problems. (This input is blanked by the first pass, which
+    /// blanks every part that is no declaration, so the round-by-round
+    /// fallback is not timed here.)
     #[test]
     fn a_parse_error_blanks_only_its_own_part() {
         let dir = meadow_scratch::scratch!("meadowboot-types-blank-{}", std::process::id());
@@ -7657,7 +7659,8 @@ fun usesBroken = broken 1
         let base = dir.join("Small.mw");
         std::fs::write(&base, "fun ok = 1\n").expect("a file");
         let many = dir.join("Many.mw");
-        let text = format!("fun ok = 1\n{}\nfun later = ok\n", ")".repeat(20000));
+        let problems = 100_000;
+        let text = format!("fun ok = 1\n{}\nfun later = ok\n", ")".repeat(problems));
         std::fs::write(&many, &text).expect("a file");
         let timed = |sub: &str, file: &Path| {
             let start = std::time::Instant::now();
@@ -7669,13 +7672,15 @@ fun usesBroken = broken 1
         let (small, _) = timed("types", &base);
         let (typed, out) = timed("types", &many);
         let w = json_of(&out, "many problems");
-        assert_eq!(w["errors"].as_array().unwrap().len(), 20000);
+        assert_eq!(w["errors"].as_array().unwrap().len(), problems);
         assert_eq!(decl(&w, "value:ok")["type"], "n");
-        // Recovery that went back over the parts already read would take
-        // minutes here; a loaded runner only stretches every run alike, and
-        // once took 33s for what the bound before this one allowed 32s, with
-        // a one-line file taking 22s of it. So the bound is twice the work
-        // of a small file and the tree, with room besides.
+        // Linear recovery types this in about a second and a half more than
+        // the tree takes to read. Recovery that walks every part for each
+        // problem took 8 to 10 seconds at 20000 problems and grows with the
+        // square, so at 100000 it takes minutes, far past the bound. The bound
+        // is twice the work of a small file and the tree, with room besides,
+        // so that a loaded runner, which stretches every run alike, stays
+        // under it: one once took 22 seconds for a one-line file.
         assert!(
             typed < (small + syntax * 5) * 2 + Duration::from_secs(20),
             "{typed:?} to type, where the tree took {syntax:?} and a small file {small:?}"
