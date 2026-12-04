@@ -7614,8 +7614,8 @@ fun s5 p = match p with | Pair a b -> a + b
     /// A part that does not parse is blanked, and only it: the declaration
     /// after a problem said where it begins is typed, and what used the part
     /// blanked is not said to use what is not there. And a source of many
-    /// problems is answered in time proportional to its tree, not to the
-    /// square of its problems. (This input is blanked by the first pass, which
+    /// problems is answered in time proportional to its problems, not to their
+    /// square. (This input is blanked by the first pass, which
     /// blanks every part that is no declaration, so the round-by-round
     /// fallback is not timed here.)
     #[test]
@@ -7658,33 +7658,40 @@ fun usesBroken = broken 1
 
         let base = dir.join("Small.mw");
         std::fs::write(&base, "fun ok = 1\n").expect("a file");
-        let many = dir.join("Many.mw");
-        let problems = 100_000;
-        let text = format!("fun ok = 1\n{}\nfun later = ok\n", ")".repeat(problems));
-        std::fs::write(&many, &text).expect("a file");
-        let timed = |sub: &str, file: &Path| {
+        let source = |name: &str, problems: usize| {
+            let file = dir.join(name);
+            let text = format!("fun ok = 1\n{}\nfun later = ok\n", ")".repeat(problems));
+            std::fs::write(&file, &text).expect("a file");
+            file
+        };
+        let (fewer, more) = (20_000, 100_000);
+        let few = source("Few.mw", fewer);
+        let many = source("Many.mw", more);
+        let timed = |file: &Path| {
             let start = std::time::Instant::now();
-            let out = run(sub, &dir, &["--json".as_ref(), file.as_os_str()], None);
-            assert!(out.status.success(), "{sub} {}", file.display());
+            let out = run("types", &dir, &["--json".as_ref(), file.as_os_str()], None);
+            assert!(out.status.success(), "types {}", file.display());
             (start.elapsed(), out)
         };
-        let (syntax, _) = timed("syntax", &many);
-        let (small, _) = timed("types", &base);
-        let (typed, out) = timed("types", &many);
+        let (small, _) = timed(&base);
+        let (few_typed, _) = timed(&few);
+        let (many_typed, out) = timed(&many);
         let w = json_of(&out, "many problems");
-        assert_eq!(w["errors"].as_array().unwrap().len(), problems);
+        assert_eq!(w["errors"].as_array().unwrap().len(), more);
         assert_eq!(decl(&w, "value:ok")["type"], "n");
-        // Linear recovery types this in about a second more than the tree
-        // takes to read. Recovery that walks every part for each problem on
-        // the path this input takes (the first pass) took 8 to 10 seconds at
-        // 20000 problems and grows with the square, so at 100000 it takes
-        // minutes, far past the bound. The bound
-        // is twice the work of a small file and the tree, with room besides,
-        // so that a loaded runner, which stretches every run alike, stays
-        // under it: one once took 22 seconds for a one-line file.
+        // What the problems cost is the time past a one-line file's. Five
+        // times the problems cost about five times as much when recovery is
+        // linear, and twenty-five times when it walks every part for each
+        // problem on the path this input takes (the first pass): measured,
+        // 8 to 10 seconds at 20000 problems and minutes at 100000. A runner
+        // stretches both runs alike, so the ratio holds where a fixed bound
+        // did not: on CI a one-line file has taken 22 seconds. Twelve times,
+        // with room for noise, sits between the two.
+        let cost = |t: Duration| t.saturating_sub(small);
         assert!(
-            typed < (small + syntax * 5) * 2 + Duration::from_secs(20),
-            "{typed:?} to type, where the tree took {syntax:?} and a small file {small:?}"
+            cost(many_typed) < cost(few_typed) * 12 + Duration::from_secs(15),
+            "{many_typed:?} to type {more} problems and {few_typed:?} to type {fewer}, \
+             where a one-line file took {small:?}"
         );
     }
 
