@@ -29,7 +29,7 @@ use Std.Collections.Vector as V
 use Std.String as S
 use Std.Char as C
 use Std.Maybe.Maybe.*
-use Std.Process (Process, isTerminal, getEnv, setEnv, removeEnv)
+use Std.Process (Process, isTerminal, getEnv, command, withArgs, withEnv, spawn)
 
 -- --- whether there is colour -----------------------------------------------------
 
@@ -52,13 +52,15 @@ use Std.Process (Process, isTerminal, getEnv, setEnv, removeEnv)
        | Just v -> v != "0"
        | None -> True)
 
--- No colour from here on, for this process and for every run it starts:
--- what a language server or a debug adapter writes goes to an editor, and
--- so does what the runs it starts write -- a build's error, drawn, becomes
--- a message the editor shows -- and an editor draws no escapes.
-@pub fun noColourFromHere () : () ! { Process | e } =
-  let a = removeEnv "CLICOLOR_FORCE" in
-  setEnv ("NO_COLOR", "1")
+-- `program` run with `args` to its end, what it wrote kept, and told
+-- `NO_COLOR`, which wins over `CLICOLOR_FORCE`: a run a language server or
+-- a debug adapter starts, whose output reaches an editor -- a build's error,
+-- drawn, becomes the message a refused launch shows -- and an editor draws
+-- no escapes. Only the run is told: the server's own environment, which a
+-- program being debugged in it reads, is left as it was given.
+@pub fun runUncoloured (program : String) (args : [String])
+    : Result String (Int, String, String) ! { Process | e } =
+  command program |> withArgs args |> withEnv ("NO_COLOR", "1") |> spawn
 
 -- A variable set as such a flag is: to something, and not to `0`.
 fun envFlag (name : String) : Bool ! { Process | e } =
@@ -205,10 +207,15 @@ use Std.Test (assertEq)
   assertEq (S.contains "\u{1b}[33m" (drawn True "m.mw" t ds)) True "the other label yellow"
 
 @test fun aSignatureColoursItsKeywordsAsKeywords () =
-  assertEq
-    (signature True "f" "forall a. a -> a ! { e }")
-    "\u{1b}[1mf\u{1b}[0m : forall a. a -> a ! { e }"
-    "`forall` is a name to the lexer"
+  let a =
+    assertEq
+      (signature True "f" "index in user use M.in")
+      "\u{1b}[1mf\u{1b}[0m : index \u{1b}[1;35min\u{1b}[0m user \u{1b}[1;35muse\u{1b}[0m \u{1b}[36mM\u{1b}[0m.\u{1b}[1;35min\u{1b}[0m"
+      "a keyword bold magenta, a name that starts with one as it is"
+  in assertEq
+       (signature True "f" "forall a. a -> a ! { e }")
+       "\u{1b}[1mf\u{1b}[0m : forall a. a -> a ! { e }"
+       "`forall` is a name to the lexer"
 
 @test fun aSignatureColoursItsTypes () =
   let a =

@@ -5217,14 +5217,8 @@ fn uncoloured(s: &str) -> String {
     out
 }
 
-/// MeadowBoot run on `args`, coloured as `colour` says, with `input` for its
-/// standard input where there is any: how it ended, its standard output and
-/// its standard error.
-fn coloured_run(
-    args: &[&str],
-    colour: Colour,
-    input: Option<&Path>,
-) -> (Option<i32>, String, String) {
+/// MeadowBoot, to run on `args`, coloured as `colour` says.
+fn coloured_command(args: &[&str], colour: Colour) -> Command {
     let mut c = plain_command(meadowboot_exe());
     c.args(args)
         .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
@@ -5240,6 +5234,18 @@ fn coloured_run(
             c.env("CLICOLOR_FORCE", "1").env("NO_COLOR", "1");
         }
     }
+    c
+}
+
+/// MeadowBoot run on `args`, coloured as `colour` says, with `input` for its
+/// standard input where there is any: how it ended, its standard output and
+/// its standard error.
+fn coloured_run(
+    args: &[&str],
+    colour: Colour,
+    input: Option<&Path>,
+) -> (Option<i32>, String, String) {
+    let mut c = coloured_command(args, colour);
     match input {
         Some(file) => {
             c.stdin(std::fs::File::open(file).expect("the input"));
@@ -5417,19 +5423,11 @@ fn meadowboot_s_prompt_is_coloured_where_meadow_s_was() {
     }
 }
 
-/// A debug adapter writes for an editor, which draws no escapes: under
-/// `CLICOLOR_FORCE` too, what it says -- here the error a launch is refused
-/// with, which is the build's own drawing, made by another run of MeadowBoot
-/// -- has no colour in it, raw or escaped as JSON writes it.
-#[test]
-fn a_debug_adapter_says_nothing_coloured_whatever_it_is_told() {
-    let dir = meadow_scratch::scratch!("meadowboot-colour-dap-{}", std::process::id());
-    let root = dir.join("Td");
-    colour_package(
-        &root,
-        "Td",
-        "fun main () = println (show (1 == 1 == True))\n",
-    );
+/// What `meadowboot dap`, told `CLICOLOR_FORCE`, writes for a session that
+/// launches the package at `root` -- initialized, launched and, unless the
+/// launch is refused, run to its end -- before it is told to disconnect.
+fn dap_session(root: &Path) -> String {
+    use std::io::{Read, Write};
     let message = |seq: u32, command: &str, arguments: serde_json::Value| {
         let body = serde_json::json!({
             "seq": seq,
@@ -5440,31 +5438,104 @@ fn a_debug_adapter_says_nothing_coloured_whatever_it_is_told() {
         .to_string();
         format!("Content-Length: {}\r\n\r\n{body}", body.len())
     };
-    let typed = dir.join("requests.txt");
-    std::fs::write(
-        &typed,
-        [
-            message(
-                1,
-                "initialize",
-                serde_json::json!({ "adapterID": "meadow", "linesStartAt1": true }),
-            ),
-            message(
-                2,
-                "launch",
-                serde_json::json!({ "program": root.display().to_string() }),
-            ),
-            message(3, "disconnect", serde_json::json!({})),
-        ]
-        .concat(),
-    )
-    .expect("the requests");
-    let (_, out, _) = coloured_run(&["dap"], Colour::Forced, Some(&typed));
+    let mut child = coloured_command(&["dap"], Colour::Forced)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the adapter starts");
+    let mut stdout = child.stdout.take().expect("its output");
+    let (tx, said) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0
+                || tx
+                    .send(String::from_utf8_lossy(&buf[..n]).into_owned())
+                    .is_err()
+            {
+                return;
+            }
+        }
+    });
+    let mut stdin = child.stdin.take().expect("its input");
+    let requests = [
+        message(
+            1,
+            "initialize",
+            serde_json::json!({ "adapterID": "meadow", "linesStartAt1": true }),
+        ),
+        message(
+            2,
+            "launch",
+            serde_json::json!({ "program": root.display().to_string(), "stopOnEntry": false }),
+        ),
+        message(3, "configurationDone", serde_json::json!({})),
+    ]
+    .concat();
+    stdin.write_all(requests.as_bytes()).expect("the requests");
+    stdin.flush().expect("the requests");
+    // Until the program ends, or the launch is refused: the input stays open
+    // meanwhile, since an adapter whose input ends stops what it runs.
+    let mut out = String::new();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(900);
+    while !(out.contains("\"terminated\"") || out.contains("\"success\":false")) {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        match said.recv_timeout(left) {
+            Ok(text) => out.push_str(&text),
+            Err(_) => break,
+        }
+    }
+    let _ = stdin.write_all(message(4, "disconnect", serde_json::json!({})).as_bytes());
+    drop(stdin);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let _ = child.kill();
+    let _ = child.wait();
+    while let Ok(text) = said.try_recv() {
+        out.push_str(&text);
+    }
+    out
+}
+
+/// A debug adapter writes for an editor, which draws no escapes: under
+/// `CLICOLOR_FORCE` too, what it says -- here the error a launch is refused
+/// with, which is the build's own drawing, made by another run of MeadowBoot
+/// -- has no colour in it, raw or escaped as JSON writes it. And that is the
+/// run's to be told, not the program's: what is debugged runs in the
+/// adapter's process, and sees the environment it was started with, as it
+/// does under `meadow run`.
+#[test]
+fn a_debug_adapter_says_nothing_coloured_whatever_it_is_told() {
+    let dir = meadow_scratch::scratch!("meadowboot-colour-dap-{}", std::process::id());
+    let refused = dir.join("Td");
+    colour_package(
+        &refused,
+        "Td",
+        "fun main () = println (show (1 == 1 == True))\n",
+    );
+    let out = dap_session(&refused);
     assert!(out.contains("did not compile"), "no refusal in:\n{out}");
     assert!(out.contains("does not group"), "no drawing in:\n{out}");
     assert!(
         !out.contains('\x1b') && !out.to_lowercase().contains("\\u001b"),
         "colour in what the adapter said:\n{out:?}"
+    );
+
+    let told = dir.join("Tv");
+    colour_package(
+        &told,
+        "Tv",
+        "use Std.Process (getEnv)\n\n\
+         fun main () = println \"force=${show (getEnv \"CLICOLOR_FORCE\")} no=${show (getEnv \"NO_COLOR\")}\"\n",
+    );
+    let out = dap_session(&told);
+    assert!(
+        out.contains(r#"force=Just \"1\""#),
+        "the program was not told CLICOLOR_FORCE:\n{out}"
+    );
+    assert!(
+        out.contains("no=None"),
+        "the program was told NO_COLOR:\n{out}"
     );
 }
 

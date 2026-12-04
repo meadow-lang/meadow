@@ -76,7 +76,7 @@ use MeadowBoot.Types (
   Arena, newArena, fresh, freshQuantifiers, substBound, snapshot, rollback, unify, func
 )
 use Std.Char as C
-use MeadowBoot.Paint (errorLine)
+use MeadowBoot.Paint (errorLine, runUncoloured)
 
 lsp! {
   pub Server "meadow" for Editor
@@ -192,7 +192,7 @@ fun load (ed : Editor) (root : String) =
   else
     -- The build is another run of this program: what it says goes to it,
     -- and not to the editor.
-    let built = Proc.run (Proc.currentExe ()) ["units", root] in
+    let built = runUncoloured (Proc.currentExe ()) ["units", root] in
     let given = givenUnits "debug" root root in
     setRef ed.loaded (H.insert (keyOf root) (Loaded { root, given }) (getRef ed.loaded))
 
