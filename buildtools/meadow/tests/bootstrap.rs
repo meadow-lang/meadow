@@ -5173,3 +5173,979 @@ fn every_glade_case_evaluates_as_the_cek_machine_evaluates_it() {
             .join("\n\n")
     );
 }
+
+// --- the syntax tree, as JSON ---------------------------------------------------
+
+/// `meadowboot syntax --json`: one source's lossless syntax tree, as the
+/// `meadow-syntax/1` format `bootstrap/src/Outline.mw` describes, for an
+/// editor that shows a file as it is. What is checked here is what that
+/// format promises: every byte of every source in the repository is in
+/// exactly one leaf, in order; the spans nest and follow on; the ids of the
+/// top-level declarations are what their syntax says; and what is wrong in a
+/// source is said, the tree still written.
+mod syntax_json {
+    use super::{meadow, meadowboot_exe, repo};
+    use serde_json::Value;
+    use std::collections::{BTreeSet, HashSet};
+    use std::ffi::OsStr;
+    use std::io::{BufRead, BufReader, Write};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output, Stdio};
+
+    /// The kinds the format has besides the grammar's rules and tokens.
+    const OWN_KINDS: &[&str] = &["whitespace", "comment", "Unknown", "ErrorNode"];
+
+    /// The format's version, which goes up whenever `PINNED` changes: the
+    /// two are pinned together, the list by its fingerprint, so that one
+    /// changed without the other fails `syntax_kinds_are_pinned`.
+    const FORMAT: &str = "meadow-syntax/1";
+    const PINNED_FINGERPRINT: (&str, u64) = ("meadow-syntax/1", 0x576221e8e755b8ff);
+
+    /// Every rule and token name of `bootstrap/src/Syntax.mw`, as of
+    /// `meadow-syntax/1`. A tree's kinds are these names, and whoever reads
+    /// the output matches on them: renaming one is a new version of the
+    /// format. When this list has to change, raise `syntaxFormat` in
+    /// `Outline.mw` and `FORMAT` above with it.
+    const PINNED: &str = "\
+AndE AndTail AnySeg Annot Arg ArgPath ArgSeg Arm ArrE ArrParam ArrPat Arrow AsExpr AsTail AssocDecl \
+AssocEff AssocEffValue AssocValue Atom Attr AttrArgs AttrName BackPipe Base Body Bound BraceE \
+BraceGroup BraceItem BraceTail BraceTailBody BrackBody BrackE BrackGroup BrackParam BrackPat \
+BrackPatBody BrackPatTail BrackTail Clause ClosedAtom ClosedPrim CommaItem CommaPat Complete \
+CompleteName ConPat ConsTail DataDecl Decl DefItem Elem EffAnnot EffRow EffectAlias EffectBody \
+EffectDecl Expr FieldTail FieldTy FieldValue File FixOp Fixity FunBind FunItem Group Guard HArm \
+HandleE Head HeadRow HeadTy Hole HoleE IfE Implies ImplDecl InfixOp InfixTail InnerAttr InterpE \
+InterpMid Item LamE LetBind LetE ListPatTail ListTail LitE LowAtom MacAtom MacCall MacPath \
+MacroDecl MacroRule MatchE Member Meta MetaRest MetaValue ModDecl NullCon OpName OpRef OpenPrim \
+OpenTail Operand Ops OrE OrTail PAtom PField PFieldValue Param Parg Paren ParenAnnot ParenGroup \
+ParenOp Pat PatBind PatParen PatternDecl PatternForm Pipe PipeL QualAtom QualHead QualTail \
+RangeTail RecPat RecTy RecordDecl RowBraces RowLabel RowTail Seg SemiItem SemiPat SynBuilder \
+Synonym Supers TArray TAtom TBrack TCon THead TParen TQual TailExpr TraitDecl Tt TtToken Type TypeDecl \
+UpdBare UpdBares UpdField UpdFields UpdSet UpdValue UseAlias UseDecl UseGlob UseItem UseName \
+UseNames UsePath VarE Variant VecPatTail VecTail Vid ViewTail WhereBounds \
+And As At Backslash Backtick Bang Bar Caret Char ColonColon Colon Comma ConOpIdent Data DebugFmt \
+DeclBang Def Dollar DotStar DoublePeriod DoublePeriodEq Effect Else Eq EqEq Error FatArrow Fun \
+Geq Gt Handle Hash If Impl In Infix Infixl Infixr InnerAt Int InterpEnd InterpMid InterpStart \
+LArrow LBrace LBrack LParen LPipe Leq Let LineLower LineUpper LowerIdent Lt MacLower MacUpper \
+Macro Match Minus Mod Neq OpIdent Or Pattern Percent Period Plus RArrow RBrace RBrack RParen \
+RPipe Real Rec Record SemiColon Slash Star Str Subtrait Then Trait Type UpperIdent Use \
+Where Wildcard With";
+
+    fn pinned() -> BTreeSet<String> {
+        PINNED.split_whitespace().map(str::to_string).collect()
+    }
+
+    /// FNV-1a of the pinned names, sorted, a space between each.
+    fn fingerprint(names: &BTreeSet<String>) -> u64 {
+        let joined = names.iter().cloned().collect::<Vec<_>>().join(" ");
+        joined.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        })
+    }
+
+    /// The rule names of `Syntax.mw`'s grammar and the names of its tokens'
+    /// kinds, read off the source as `syntax!` reads them: a rule is a line
+    /// `Name = …` in `grammar`; a token's kind is the constructor its pattern
+    /// starts with, or the name it is given with `as`, and a `context`
+    /// token's is its quoted name in capitals, `line_lower` as `LineLower`.
+    fn grammar_names() -> BTreeSet<String> {
+        let text = std::fs::read_to_string(repo().join("bootstrap/src/Syntax.mw"))
+            .expect("the grammar");
+        let mut names = BTreeSet::new();
+        let mut block = "";
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with("tokens {") {
+                block = "tokens";
+                continue;
+            }
+            if t.starts_with("context {") {
+                block = "context";
+                continue;
+            }
+            if t.starts_with("grammar {") {
+                block = "grammar";
+                continue;
+            }
+            if t == "}" && block != "grammar" {
+                block = "";
+                continue;
+            }
+            match block {
+                "tokens" if t.starts_with('"') => {
+                    let after_quote = t[1..].find('"').map(|i| &t[i + 2..]).unwrap_or("");
+                    let name = if let Some(rest) = after_quote.trim().strip_prefix("as ") {
+                        rest.split_whitespace().next().unwrap_or("")
+                    } else {
+                        after_quote
+                            .trim()
+                            .trim_start_matches('=')
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                    };
+                    names.insert(name.trim_end_matches(',').to_string());
+                }
+                "context" if t.starts_with('"') => {
+                    let quoted = t[1..].split('"').next().unwrap_or("");
+                    let name: String = quoted
+                        .split('_')
+                        .map(|w| {
+                            let mut cs = w.chars();
+                            cs.next()
+                                .map(|c| c.to_uppercase().chain(cs).collect::<String>())
+                                .unwrap_or_default()
+                        })
+                        .collect();
+                    names.insert(name);
+                }
+                "grammar" => {
+                    let mut words = t.split_whitespace();
+                    if let (Some(rule), Some("=")) = (words.next(), words.next())
+                        && rule.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        && rule.chars().all(|c| c.is_ascii_alphanumeric())
+                        && line.starts_with("    ")
+                        && !line.starts_with("     ")
+                    {
+                        names.insert(rule.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        names
+    }
+
+    /// The format pins the grammar's names: a rule or a token renamed fails
+    /// here until the format's version goes up with the list above.
+    #[test]
+    fn syntax_kinds_are_pinned() {
+        let ours = grammar_names();
+        let pinned = pinned();
+        let added: Vec<_> = ours.difference(&pinned).collect();
+        let gone: Vec<_> = pinned.difference(&ours).collect();
+        assert!(
+            added.is_empty() && gone.is_empty(),
+            "the grammar's names are not those `{FORMAT}` pins: new {added:?}, gone {gone:?}. \
+             A kind is part of the format: raise `syntaxFormat` in `bootstrap/src/Outline.mw` \
+             and `FORMAT` here, and update `PINNED`"
+        );
+        // The list and the version go together: a list changed is a new
+        // version, and the version is what MeadowBoot writes.
+        assert_eq!(
+            PINNED_FINGERPRINT,
+            (FORMAT, fingerprint(&pinned)),
+            "`PINNED` changed: a kind list is a version of the format. Raise \
+             `syntaxFormat` in `bootstrap/src/Outline.mw` and `FORMAT` here, and pin \
+             the new list's fingerprint with the new version"
+        );
+        let v = tree_of("Version.mw", "def x = 1\n");
+        assert_eq!(v["format"], FORMAT, "what MeadowBoot writes is not the version pinned");
+    }
+
+    /// `meadowboot syntax` with `args`, `input` on its standard input.
+    fn run(args: &[&OsStr], input: Option<&[u8]>) -> Output {
+        let mut c = Command::new(meadowboot_exe());
+        c.arg("syntax").args(args);
+        c.stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = c.spawn().expect("MeadowBoot runs");
+        if let Some(bytes) = input {
+            let mut stdin = child.stdin.take().expect("its input");
+            stdin.write_all(bytes).expect("the source is written");
+        }
+        child.wait_with_output().expect("MeadowBoot runs")
+    }
+
+    /// `bytes` as JSON, however deep: a tree nests a level a rule, and an
+    /// expression is a dozen rules deep, so a source's tree is often deeper
+    /// than the 128 levels `serde_json` reads by default. Read on a thread
+    /// with room for that.
+    fn parsed(bytes: &[u8]) -> Result<Value, String> {
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn_scoped(s, || {
+                    use serde::Deserialize;
+                    let mut de = serde_json::Deserializer::from_slice(bytes);
+                    de.disable_recursion_limit();
+                    let v = Value::deserialize(&mut de).map_err(|e| e.to_string())?;
+                    de.end().map_err(|e| e.to_string())?;
+                    Ok(v)
+                })
+                .expect("a thread")
+                .join()
+                .expect("the JSON is read")
+        })
+    }
+
+    fn json_of(out: &Output, what: &str) -> Value {
+        assert!(
+            out.status.success(),
+            "`meadowboot syntax` failed for {what}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        parsed(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "`meadowboot syntax` wrote no JSON for {what}: {e}\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+    }
+
+    /// The tree of `source`, given on standard input and named `name`.
+    fn tree_of(name: &str, source: &str) -> Value {
+        let len = source.len().to_string();
+        let out = run(
+            &["--json".as_ref(), "--stdin".as_ref(), len.as_ref(), name.as_ref()],
+            Some(source.as_bytes()),
+        );
+        let v = json_of(&out, name);
+        let problems = problems_of(source.as_bytes(), name, &v);
+        assert!(problems.is_empty(), "{name}:\n{}", problems.join("\n"));
+        v
+    }
+
+    fn span_of(v: &Value) -> Option<(usize, usize)> {
+        let s = v.get("span")?.as_array()?;
+        Some((s.first()?.as_u64()? as usize, s.get(1)?.as_u64()? as usize))
+    }
+
+    /// What is wrong with `v` as the tree of `source`: each thing the format
+    /// promises and it does not keep.
+    fn problems_of(source: &[u8], name: &str, v: &Value) -> Vec<String> {
+        let mut problems = Vec::new();
+        if v["format"] != FORMAT {
+            problems.push(format!("format is {}", v["format"]));
+        }
+        if v["file"] != name {
+            problems.push(format!("file is {}", v["file"]));
+        }
+        if v["bytes"].as_u64() != Some(source.len() as u64) {
+            problems.push(format!("bytes is {}, not {}", v["bytes"], source.len()));
+        }
+        for e in v["errors"].as_array().into_iter().flatten() {
+            match span_of(e) {
+                Some((a, b)) if a <= b && b <= source.len() => {}
+                _ => problems.push(format!("an error's span is wrong: {e}")),
+            }
+            if !e["message"].is_string() {
+                problems.push(format!("an error has no message: {e}"));
+            }
+        }
+        let tree = &v["tree"];
+        if tree["kind"] != "File" || span_of(tree) != Some((0, source.len())) {
+            problems.push(format!(
+                "the root is {} over {:?}",
+                tree["kind"],
+                span_of(tree)
+            ));
+        }
+        let mut text = Vec::new();
+        walk(source, tree, &mut text, &mut problems);
+        if text != source {
+            let at = text
+                .iter()
+                .zip(source)
+                .position(|(a, b)| a != b)
+                .unwrap_or(text.len().min(source.len()));
+            problems.push(format!(
+                "the leaves are not the file: they differ at byte {at} ({} bytes, not {})",
+                text.len(),
+                source.len()
+            ));
+        }
+        problems.truncate(10);
+        problems
+    }
+
+    fn walk(source: &[u8], v: &Value, text: &mut Vec<u8>, problems: &mut Vec<String>) {
+        let Some(kind) = v["kind"].as_str() else {
+            problems.push(format!("no kind: {v}"));
+            return;
+        };
+        let Some((from, to)) = span_of(v) else {
+            problems.push(format!("no span: {kind}"));
+            return;
+        };
+        if let Some(children) = v.get("children").and_then(Value::as_array) {
+            if v.get("text").is_some() {
+                problems.push(format!("{kind} at {from} has children and text"));
+            }
+            let mut at = from;
+            for c in children {
+                match span_of(c) {
+                    Some((a, b)) if a == at && a <= b => at = b,
+                    s => problems.push(format!(
+                        "{} at {s:?} in {kind} {from}..{to} does not follow on from {at}",
+                        c["kind"]
+                    )),
+                }
+                walk(source, c, text, problems);
+            }
+            if at != to {
+                problems.push(format!("{kind} {from}..{to} ends at {at}"));
+            }
+        } else {
+            let Some(t) = v["text"].as_str() else {
+                problems.push(format!("{kind} at {from} has neither children nor text"));
+                return;
+            };
+            if source.get(from..to) != Some(t.as_bytes()) {
+                problems.push(format!("{kind} {from}..{to} is not its text {t:?}"));
+            }
+            text.extend_from_slice(t.as_bytes());
+            let trivia = v.get("trivia") == Some(&Value::Bool(true));
+            let ok = match kind {
+                "whitespace" => trivia && !t.is_empty() && t.bytes().all(|b| b" \t\r\n".contains(&b)),
+                "comment" => trivia && t.starts_with("--") && !t.contains('\n'),
+                "Unknown" => trivia,
+                _ => !trivia && v.get("trivia").is_none(),
+            };
+            if !ok {
+                problems.push(format!("{kind} {t:?} at {from} is not what its kind says"));
+            }
+        }
+    }
+
+    /// Every kind under `v`.
+    fn kinds(v: &Value, out: &mut BTreeSet<String>) {
+        if let Some(k) = v["kind"].as_str() {
+            out.insert(k.to_string());
+        }
+        for c in v["children"].as_array().into_iter().flatten() {
+            kinds(c, out);
+        }
+    }
+
+    /// The top-level declarations' ids and roles, in order.
+    fn ids(v: &Value) -> Vec<(String, String)> {
+        v["tree"]["children"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["kind"] == "Decl")
+            .map(|c| {
+                (
+                    c["id"].as_str().unwrap_or("").to_string(),
+                    c["role"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// Every node with an id under `v`, as `id role`, in order.
+    fn all_ids(v: &Value, out: &mut Vec<String>) {
+        if let Some(id) = v["id"].as_str() {
+            out.push(format!("{id} {}", v["role"].as_str().unwrap_or("")).trim_end().to_string());
+        }
+        for c in v["children"].as_array().into_iter().flatten() {
+            all_ids(c, out);
+        }
+    }
+
+    /// Every `.mw` file in the repository: what a build or an editor wrote
+    /// left out.
+    fn every_source() -> Vec<PathBuf> {
+        fn go(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            let mut entries: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for p in entries {
+                let name = p.file_name().and_then(OsStr::to_str).unwrap_or("");
+                if p.is_dir() {
+                    if name == "target" || name == "node_modules" || name.starts_with('.') {
+                        continue;
+                    }
+                    go(&p, out);
+                } else if name.ends_with(".mw") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        go(&repo(), &mut out);
+        out
+    }
+
+    /// Every source in the repository round-trips: its tree's leaves are the
+    /// file, byte for byte, its spans nest and follow on, its kinds are the
+    /// pinned ones, and -- where it has nothing wrong -- each top-level
+    /// declaration has an id, no two the same but a signature's and its
+    /// definition's.
+    #[test]
+    fn every_source_round_trips_through_meadowboot_syntax() {
+        let files: Vec<PathBuf> = every_source();
+        assert!(files.len() > 150, "only {} sources found", files.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let found = std::sync::Mutex::new((Vec::<String>::new(), BTreeSet::<String>::new(), 0usize));
+        std::thread::scope(|s| {
+            for _ in 0..jobs {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(path) = files.get(i) else { break };
+                        let source = std::fs::read(path).expect("a source");
+                        let name = path.display().to_string();
+                        let out = run(&["--json".as_ref(), path.as_os_str()], None);
+                        let mut bad = Vec::new();
+                        let mut seen = BTreeSet::new();
+                        // A source that is not UTF-8 is refused, as the
+                        // format says, and nothing is written.
+                        if std::str::from_utf8(&source).is_err() {
+                            if out.status.code() != Some(1) || !out.stdout.is_empty() {
+                                bad.push(format!("not UTF-8, and not refused: {:?}", out.status));
+                            }
+                            let mut found = found.lock().unwrap();
+                            found.2 += 1;
+                            if !bad.is_empty() {
+                                found.0.push(format!("{name}:\n  {}", bad.join("\n  ")));
+                            }
+                            continue;
+                        }
+                        match parsed(&out.stdout) {
+                            Err(e) if out.status.success() => bad.push(format!("not JSON: {e}")),
+                            Err(_) => bad.push(format!(
+                                "failed: {}",
+                                String::from_utf8_lossy(&out.stderr)
+                            )),
+                            Ok(v) => {
+                                bad.extend(problems_of(&source, &name, &v));
+                                kinds(&v["tree"], &mut seen);
+                                let clean = v["errors"].as_array().is_some_and(|e| e.is_empty());
+                                if clean {
+                                    for (id, _) in ids(&v) {
+                                        if id.is_empty() {
+                                            bad.push("a declaration has no id".to_string());
+                                        }
+                                    }
+                                    // Every id, members' too, once a role.
+                                    let mut every = Vec::new();
+                                    all_ids(&v["tree"], &mut every);
+                                    let mut once = HashSet::new();
+                                    for id in every {
+                                        if !once.insert(id.clone()) {
+                                            bad.push(format!("`{id}` twice"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mut found = found.lock().unwrap();
+                        found.1.extend(seen);
+                        if !bad.is_empty() {
+                            found.0.push(format!("{name}:\n  {}", bad.join("\n  ")));
+                        }
+                    }
+                });
+            }
+        });
+        let (bad, seen, not_utf8) = found.into_inner().unwrap();
+        eprintln!("{} sources, {not_utf8} of them not UTF-8 and refused", files.len());
+        assert!(
+            bad.is_empty(),
+            "{} of {} sources:\n\n{}",
+            bad.len(),
+            files.len(),
+            bad.iter().take(20).cloned().collect::<Vec<_>>().join("\n\n")
+        );
+        let known: BTreeSet<String> = pinned()
+            .into_iter()
+            .chain(OWN_KINDS.iter().map(|k| k.to_string()))
+            .collect();
+        let unknown: Vec<_> = seen.difference(&known).collect();
+        assert!(unknown.is_empty(), "kinds the format does not have: {unknown:?}");
+        for k in ["File", "Decl", "FunItem", "Vid", "LowerIdent", "whitespace", "comment"] {
+            assert!(seen.contains(k), "no `{k}` anywhere: {seen:?}");
+        }
+    }
+
+    /// The leaves of `v`, in order, as `kind text`.
+    fn leaves(v: &Value, out: &mut Vec<String>) {
+        if let Some(t) = v["text"].as_str() {
+            out.push(format!("{} {t:?}", v["kind"].as_str().unwrap_or("")));
+        }
+        for c in v["children"].as_array().into_iter().flatten() {
+            leaves(c, out);
+        }
+    }
+
+    /// Comments are trivia leaves of their own, beside the whitespace around
+    /// them, in the node that was open when they were read: those before a
+    /// declaration are the file's. A line ends before its `\r\n`.
+    #[test]
+    fn comments_before_a_declaration_are_leaves_of_their_own() {
+        let source = "-- greeting\r\n-- more\n\n@pub fun main () = () -- after\n";
+        let v = tree_of("Main.mw", source);
+        let top = v["tree"]["children"].as_array().expect("children");
+        let first: Vec<String> = top
+            .iter()
+            .take(5)
+            .map(|c| format!("{} {} {:?}", c["kind"], c["span"], c["text"].as_str()))
+            .collect();
+        assert_eq!(
+            first,
+            [
+                r#""comment" [0,11] Some("-- greeting")"#,
+                r#""whitespace" [11,13] Some("\r\n")"#,
+                r#""comment" [13,20] Some("-- more")"#,
+                r#""whitespace" [20,22] Some("\n\n")"#,
+                r#""Decl" [22,43] None"#,
+            ]
+        );
+        assert_eq!(top[4]["id"], "value:main");
+        assert_eq!(top[4]["role"], "definition");
+        let mut all = Vec::new();
+        leaves(&v["tree"], &mut all);
+        assert!(all.contains(&r#"comment "-- after""#.to_string()), "{all:?}");
+        assert!(v["errors"].as_array().unwrap().is_empty(), "{}", v["errors"]);
+        // Meadow has no block comments: `{-` is two tokens.
+        let v = tree_of("Block.mw", "{- x -}\n");
+        let mut all = Vec::new();
+        leaves(&v["tree"], &mut all);
+        assert!(!all.iter().any(|l| l.starts_with("comment")), "{all:?}");
+    }
+
+    /// A source that does not parse still has its tree, every byte of it,
+    /// with what is wrong said at where it is; and it is written with
+    /// status 0.
+    #[test]
+    fn a_parse_error_is_said_and_the_tree_still_written() {
+        let source = "fun f x = )\nfun g = 1\n";
+        let v = tree_of("Wrong.mw", source);
+        let errors = v["errors"].as_array().expect("errors");
+        assert!(!errors.is_empty(), "no error said");
+        assert!(
+            errors.iter().all(|e| span_of(e).is_some_and(|(a, _)| a >= 10)),
+            "{errors:?}"
+        );
+        let mut seen = BTreeSet::new();
+        kinds(&v["tree"], &mut seen);
+        assert!(seen.contains("ErrorNode"), "{seen:?}");
+        // The declaration after it is read as it would be anyway.
+        assert!(ids(&v).contains(&("value:g".to_string(), "definition".to_string())), "{:?}", ids(&v));
+    }
+
+    /// What the lexer cannot read is a leaf of its own, `Error`, and its
+    /// problem one of the errors, spanning what it covers.
+    #[test]
+    fn a_lex_error_is_a_leaf_and_an_error() {
+        let source = "def s = 1\ndef t = \"never closed\n";
+        let v = tree_of("Lex.mw", source);
+        let errors = v["errors"].as_array().expect("errors");
+        let unclosed = errors
+            .iter()
+            .find(|e| e["message"] == "this string is never closed")
+            .unwrap_or_else(|| panic!("{errors:?}"));
+        assert_eq!(span_of(unclosed), Some((18, source.len())));
+        let mut all = Vec::new();
+        leaves(&v["tree"], &mut all);
+        assert!(all.contains(&r#"Error "\"never closed\n""#.to_string()), "{all:?}");
+        let v = tree_of("Char.mw", "def c = 1 \u{7}\n");
+        let errors = v["errors"].as_array().expect("errors");
+        assert_eq!(span_of(&errors[0]), Some((10, 11)), "{errors:?}");
+        assert_eq!(errors[0]["message"], "Invalid token: \u{7}");
+        let mut all = Vec::new();
+        leaves(&v["tree"], &mut all);
+        assert!(all.contains(&r#"Error "\u{7}""#.to_string()), "{all:?}");
+    }
+
+    /// Ids from syntax alone: a namespace and a name, a pattern's names, an
+    /// impl's trait and types, the text of what has no name; a signature's
+    /// shared with its definition's, a key met again numbered; members under
+    /// their declaration's.
+    #[test]
+    fn declarations_have_ids_from_their_syntax() {
+        let source = "\
+use Std.Maybe
+use Std.Collections.Vector as V
+mod Lex
+fun f : Int -> Int
+fun f x = x
+def (a, { b, c = d }) = (1, { b = 2, c = 3 })
+@pub data Shape = Circle Int | Square Int
+record Point = { x : Int }
+type Name = String
+impl Show (List   a) where Show a {
+  fun show xs = \"\"
+}
+effect Ask { ask : () -> Int }
+trait Pretty a { fun pretty : a -> String }
+fun g = 1
+fun g = 2
+infixl 6 <+>, (<->)
+fun (<+>) a b = a
+macro twice | ($e) -> ($e)
+twice! (1)
+pattern Zero = 0
+";
+        let v = tree_of("Ids.mw", source);
+        assert!(v["errors"].as_array().unwrap().is_empty(), "{}", v["errors"]);
+        let mut got = Vec::new();
+        all_ids(&v["tree"], &mut got);
+        assert_eq!(
+            got,
+            [
+                "use:Std.Maybe",
+                "use:Std.Collections.Vector as V",
+                "mod:Lex",
+                "value:f signature",
+                "value:f definition",
+                "value:a,b,d definition",
+                "type:Shape",
+                "type:Shape/Circle",
+                "type:Shape/Square",
+                "type:Point",
+                "type:Name",
+                "impl:Show (List a)",
+                "impl:Show (List a)/show definition",
+                "effect:Ask",
+                "effect:Ask/ask",
+                "trait:Pretty",
+                "trait:Pretty/pretty signature",
+                "value:g definition",
+                "value:g#2 definition",
+                "infixl:<+>,<->",
+                "value:(<+>) definition",
+                "macro:twice",
+                "call:twice",
+                "pattern:Zero",
+            ]
+        );
+        // However they are spaced, the same tokens are the same ids.
+        let spaced = |source: &str| {
+            let v = tree_of("Spaced.mw", source);
+            assert!(v["errors"].as_array().unwrap().is_empty(), "{}", v["errors"]);
+            let mut got = Vec::new();
+            all_ids(&v["tree"], &mut got);
+            got
+        };
+        let canonical = [
+            "use:Std.Maybe (a, b)",
+            "use:Std.Maybe.Maybe.*",
+            "use:Lingua (cli!, Name)",
+            "impl:Show (List a) Int",
+            "impl:Show (List a) Int/show definition",
+            "impl:Rows #[a] { St s | e }",
+            "call:Lingua.cli",
+        ];
+        assert_eq!(
+            spaced(
+                "use Std.Maybe(a,b)\nuse Std.Maybe . Maybe .*\nuse Lingua ( cli!,Name )\n\
+                 impl Show( List a )Int {\n  fun show x = \"\"\n}\n\
+                 impl Rows #[ a ] {St s|e} {}\nLingua.cli! {}\n"
+            ),
+            canonical
+        );
+        assert_eq!(
+            spaced(
+                "use Std.Maybe (a, b)\nuse Std.Maybe.Maybe.*\nuse Lingua (cli!, Name)\n\
+                 impl Show (List a) Int {\n  fun show x = \"\"\n}\n\
+                 impl Rows #[a] { St s | e } {}\nLingua.cli! {}\n"
+            ),
+            canonical
+        );
+    }
+
+    /// Spans are bytes, not characters, and the text is the source's own,
+    /// escaped as JSON escapes it.
+    #[test]
+    fn spans_are_bytes_and_text_is_escaped() {
+        let source = "-- héllo ✓\ndef s = \"naïve \\\"q\\\" \\\\ \t✓\"\n";
+        let v = tree_of("Utf8.mw", source);
+        assert_eq!(v["bytes"], source.len());
+        let top = v["tree"]["children"].as_array().expect("children");
+        assert_eq!(top[0]["kind"], "comment");
+        assert_eq!(span_of(&top[0]), Some((0, "-- héllo ✓".len())));
+        let mut all = Vec::new();
+        leaves(&v["tree"], &mut all);
+        let string = format!("Str {:?}", "\"naïve \\\"q\\\" \\\\ \t✓\"");
+        assert!(all.contains(&string), "{all:?}");
+        assert!(v["errors"].as_array().unwrap().is_empty(), "{}", v["errors"]);
+    }
+
+    /// A file and the same text on standard input are the same tree; a file
+    /// that cannot be read, or input that ends early, is a failure.
+    #[test]
+    fn a_file_and_its_text_on_standard_input_are_one_tree() {
+        let path = repo().join("bootstrap/src/Outline.mw");
+        let source = std::fs::read(&path).expect("a source");
+        let name = path.display().to_string();
+        let from_file = json_of(&run(&[path.as_os_str()], None), "the file");
+        let len = source.len().to_string();
+        let from_input = json_of(
+            &run(&["--stdin".as_ref(), len.as_ref(), path.as_os_str()], Some(&source)),
+            "its text",
+        );
+        assert_eq!(from_file, from_input);
+        assert!(problems_of(&source, &name, &from_file).is_empty());
+        let missing = run(&[repo().join("no-such-file.mw").as_os_str()], None);
+        assert!(!missing.status.success());
+        let short = run(&["--stdin".as_ref(), "100".as_ref(), "x.mw".as_ref()], Some(b"fun f = 1"));
+        assert_eq!(short.status.code(), Some(1));
+        assert!(short.stdout.is_empty());
+        // A count too big for an `Int` is refused, not read wrapped round.
+        for n in ["-1", "-100", "18446744073709551616", "18446744073709551626", "010"] {
+            let negative = run(&["--stdin".as_ref(), n.as_ref(), "x.mw".as_ref()], Some(b""));
+            assert_eq!(negative.status.code(), Some(2), "--stdin {n}");
+            assert!(negative.stdout.is_empty());
+        }
+        let empty = json_of(&run(&["--stdin".as_ref(), "0".as_ref(), "x.mw".as_ref()], Some(b"")), "nothing");
+        assert_eq!(empty["bytes"], 0);
+    }
+
+    /// Bytes that are not UTF-8 are refused -- from a file and from standard
+    /// input alike, and whatever they are cut short of or stand for -- and
+    /// what is UTF-8 is read as it is, a U+FFFD in it included.
+    #[test]
+    fn a_source_that_is_not_utf8_is_refused() {
+        let dir = meadow_scratch::scratch!("meadowboot-syntax-utf8-{}", std::process::id());
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let refused: &[&[u8]] = &[
+            b"\xc3",
+            b"def s = \"\xff\"\n",
+            b"-- \xf0\x9f\x98A\n",
+            b"-- \xed\xa0\x80\n",
+            b"-- \xc0\xaf\n",
+            b"-- \xf4\x90\x80\x80\n",
+        ];
+        for (i, bytes) in refused.iter().enumerate() {
+            let len = bytes.len().to_string();
+            let out = run(&["--stdin".as_ref(), len.as_ref(), "t.mw".as_ref()], Some(bytes));
+            assert_eq!(out.status.code(), Some(1), "{bytes:?} on standard input");
+            assert!(out.stdout.is_empty(), "{bytes:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("not UTF-8"), "{bytes:?}");
+            let path = dir.join(format!("bad{i}.mw"));
+            std::fs::write(&path, bytes).expect("a file");
+            let out = run(&[path.as_os_str()], None);
+            assert_eq!(out.status.code(), Some(1), "{bytes:?} in a file");
+            assert!(out.stdout.is_empty(), "{bytes:?}");
+        }
+        let fine = "-- \u{FFFD} é \u{10FFFF}\r\ndef x = 1\n";
+        let v = tree_of("Fine.mw", fine);
+        assert_eq!(v["bytes"], fine.len());
+    }
+
+    /// The text of every `"text"` member of `json`, in order, and how deep
+    /// its brackets nest: read along the bytes without recursion, for a
+    /// tree deeper than any recursive reader has stack for. The brackets
+    /// must balance and each string must be JSON's.
+    fn texts_and_depth(json: &[u8]) -> Result<(Vec<u8>, usize), String> {
+        let mut stack = Vec::new();
+        let mut deepest = 0;
+        let mut out = Vec::new();
+        let mut key_next = false;
+        let mut text_next = false;
+        let mut after_colon = false;
+        let mut i = 0;
+        while i < json.len() {
+            let c = json[i];
+            match c {
+                b'{' | b'[' => {
+                    stack.push(c);
+                    deepest = deepest.max(stack.len());
+                    key_next = c == b'{';
+                    (text_next, after_colon) = (false, false);
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    let open = stack.pop().ok_or(format!("unbalanced at {i}"))?;
+                    if (open == b'{') != (c == b'}') {
+                        return Err(format!("mismatched at {i}"));
+                    }
+                    (key_next, text_next, after_colon) = (false, false, false);
+                    i += 1;
+                }
+                b',' => {
+                    key_next = stack.last() == Some(&b'{');
+                    after_colon = false;
+                    i += 1;
+                }
+                b':' => {
+                    after_colon = true;
+                    i += 1;
+                }
+                b'"' => {
+                    let mut end = i + 1;
+                    while end < json.len() && json[end] != b'"' {
+                        end += if json[end] == b'\\' { 2 } else { 1 };
+                    }
+                    let s: String = serde_json::from_slice(json.get(i..=end).ok_or("a string")?)
+                        .map_err(|e| format!("a string at {i}: {e}"))?;
+                    if key_next {
+                        text_next = s == "text";
+                        key_next = false;
+                    } else if after_colon && text_next {
+                        out.extend_from_slice(s.as_bytes());
+                        text_next = false;
+                    }
+                    after_colon = false;
+                    i = end + 1;
+                }
+                b' ' | b'\n' | b'\r' | b'\t' => i += 1,
+                _ => {
+                    while i < json.len() && !b",}]: \n\r\t".contains(&json[i]) {
+                        i += 1;
+                    }
+                    (text_next, after_colon) = (false, false);
+                }
+            }
+        }
+        if !stack.is_empty() {
+            return Err("unclosed".to_string());
+        }
+        Ok((out, deepest))
+    }
+
+    /// However deep a source nests, its tree is written, every byte of it:
+    /// the writer walks the tree's slots in a loop, and nothing recurses on
+    /// its depth. (Twenty thousand brackets once overflowed the stack.)
+    #[test]
+    fn a_source_nested_however_deep_is_written() {
+        for (name, source) in [
+            ("Brackets.mw", format!("def x = {}\n", "[".repeat(20000))),
+            ("Parens.mw", format!("def x = {}\n", "(".repeat(30000))),
+            ("Closed.mw", format!("def x = {}1{}\n", "(".repeat(5000), ")".repeat(5000))),
+        ] {
+            let len = source.len().to_string();
+            let out = run(
+                &["--stdin".as_ref(), len.as_ref(), name.as_ref()],
+                Some(source.as_bytes()),
+            );
+            assert!(
+                out.status.success(),
+                "{name}: {:?} {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let (text, depth) = texts_and_depth(&out.stdout).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(text == source.as_bytes(), "{name}: the leaves are not the source");
+            assert!(depth > 50000, "{name}: only {depth} deep");
+            assert!(out.stdout.starts_with(br#"{"format":"meadow-syntax/1","#), "{name}");
+        }
+    }
+
+    /// One message of the language server's, read off its output.
+    fn lsp_message(from: &mut impl BufRead) -> Option<Value> {
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            if from.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(n) = line.strip_prefix("Content-Length:") {
+                length = n.trim().parse::<usize>().ok();
+            }
+        }
+        let mut body = vec![0; length?];
+        from.read_exact(&mut body).ok()?;
+        parsed(&body).ok()
+    }
+
+    /// `meadowboot/syntax` answers an open document's tree, and a document
+    /// too deep for the server to answer is refused with an error -- the
+    /// server still there to answer the next request.
+    #[test]
+    fn the_language_server_answers_a_document_s_tree_and_refuses_one_too_deep() {
+        let dir = meadow_scratch::scratch!("meadowboot-syntax-lsp-{}", std::process::id());
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let deep_text = format!("def x = {}\n", "[".repeat(20000));
+        let small_text = "-- hi\nfun f x = x\n";
+        let deep = dir.join("Deep.mw");
+        let small = dir.join("Small.mw");
+        std::fs::write(&deep, &deep_text).expect("a file");
+        std::fs::write(&small, small_text).expect("a file");
+        let uri = |p: &Path| {
+            let s = p.display().to_string();
+            let s = s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/");
+            if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
+        };
+        let mut child = Command::new(meadowboot_exe())
+            .arg("lsp")
+            .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
+            .env("MEADOW", meadow())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the server starts");
+        let mut to = child.stdin.take().expect("its input");
+        let mut from = BufReader::new(child.stdout.take().expect("its output"));
+        let child = std::sync::Arc::new(std::sync::Mutex::new(child));
+        // A server that never answers is stopped, rather than the test.
+        let (done, stop) = std::sync::mpsc::channel::<()>();
+        let watched = child.clone();
+        let watchdog = std::thread::spawn(move || {
+            let late = stop.recv_timeout(std::time::Duration::from_secs(600)).is_err();
+            if late {
+                let _ = watched.lock().unwrap().kill();
+            }
+            late
+        });
+        let mut send = |msg: Value| {
+            let body = msg.to_string();
+            write!(to, "Content-Length: {}\r\n\r\n{body}", body.len()).expect("a message");
+            to.flush().expect("a message");
+        };
+        send(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"processId": null, "rootUri": null, "capabilities": {}}}));
+        send(serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}));
+        for (path, text) in [(&deep, deep_text.as_str()), (&small, small_text)] {
+            send(serde_json::json!({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri(path), "languageId": "meadow",
+                    "version": 1, "text": text}}}));
+        }
+        send(serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "meadowboot/syntax",
+            "params": {"textDocument": {"uri": uri(&deep)}}}));
+        send(serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "meadowboot/syntax",
+            "params": {"textDocument": {"uri": uri(&small)}}}));
+        let mut answers = std::collections::HashMap::new();
+        while answers.len() < 2 {
+            let Some(m) = lsp_message(&mut from) else { break };
+            if let Some(id @ (2 | 3)) = m["id"].as_u64() {
+                answers.insert(id, m);
+            }
+        }
+        send(serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"}));
+        send(serde_json::json!({"jsonrpc": "2.0", "method": "exit"}));
+        drop(to);
+        // The watchdog stays armed until the server has gone: one that heeds
+        // neither `exit` nor the end of its input is killed, not waited for.
+        // Its status is asked without holding the lock, so that the watchdog
+        // can take it to kill.
+        let exited = loop {
+            if let Ok(Some(status)) = child.lock().unwrap().try_wait() {
+                break Some(status);
+            }
+            if watchdog.is_finished() {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let _ = done.send(());
+        let killed = watchdog.join().unwrap_or(true);
+        let _ = child.lock().unwrap().wait();
+        assert!(exited.is_some() && !killed, "the server did not exit and was killed");
+        let deep_answer = answers.get(&2).expect("the deep document is answered");
+        assert_eq!(deep_answer["error"]["code"], -32803, "{deep_answer}");
+        assert!(
+            deep_answer["error"]["message"].as_str().is_some_and(|m| m.contains("levels deep")),
+            "{deep_answer}"
+        );
+        let small_answer = &answers.get(&3).expect("the server answers after it")["result"];
+        assert_eq!(small_answer["format"], FORMAT);
+        let problems = problems_of(small_text.as_bytes(), small_answer["file"].as_str().unwrap_or(""), small_answer);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(ids(&serde_json::json!({"tree": small_answer["tree"].clone()})), [("value:f".to_string(), "definition".to_string())]);
+    }
+}

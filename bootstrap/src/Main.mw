@@ -25,6 +25,7 @@ mod Precompile
 mod Cek
 mod Syntax
 mod Parse
+mod Outline
 mod Fixity
 mod Unit
 mod Compiler
@@ -59,6 +60,7 @@ use MeadowBoot.Tests as Tests
 use MeadowBoot.Testing (Asked, runTests)
 use MeadowBoot.Precompile (precompileStd)
 use MeadowBoot.Parse (parsed, checked)
+use MeadowBoot.Outline (syntaxText)
 use MeadowBoot.Fixity (chainsOf)
 use MeadowBoot.Unit (
   packageOf, absolute, packageName, rustMeadow, rustFallback, profileManifest, profileIn, fetches
@@ -429,6 +431,18 @@ cli! {
     | parse "Parse each file, and write the abstract syntax it is" {
       files : [String] "the files to read"
     }
+    | syntax
+      "Write a file's lossless syntax tree as JSON, `meadow-syntax/1` (`src/Outline.mw`): every token, space and comment with its bytes, an id on each top-level declaration, and what is wrong in it. A kind in it is a rule or token of `src/Syntax.mw` by name, so renaming one is a new version of the format"
+      {
+        file : String "the file; with `--stdin`, only the name the output gives it"
+        json : Flag "Write JSON: the one format there is, and what is written without it"
+        stdin
+          : Option
+            Int
+            "Read the source from standard input, exactly BYTES bytes of UTF-8: an editor's buffer, saved or not"
+            value
+            "BYTES"
+      }
     | fixity
       "Group each file's operators by every fixity its unit knows, and write how each chain grouped"
       {
@@ -564,6 +578,7 @@ fun run (every : CliOptions) (cli : Cli) =
   | Cli.Lex r -> finish (V.foldl (\ok p -> lexFile p and ok) True r.files)
   | Cli.Eval r -> finish (V.foldl (\ok p -> evalFile p and ok) True r.files)
   | Cli.Parse r -> finish (V.foldl (\ok p -> parseFile p and ok) True r.files)
+  | Cli.Syntax r -> syntaxFile r.file r.stdin
   | Cli.Fixity r -> finish (fixityFiles r.files)
   | Cli.Rename r -> finish (renameFiles r.files)
   | Cli.Infer r -> finish (inferFiles r.files)
@@ -1577,6 +1592,203 @@ fun parseFile (path : String) : Bool ! { Fs, Console | e } =
       (match parsed text with
        | Ok tree -> (let u = writeOutput ("== ${path}\n" ++ tree) in True)
        | Err _ -> (let u = writeOutput "== ${path}\nparse failed\n" in True))
+
+-- `path`'s syntax tree as JSON (`Outline`), on one line: of the file, or
+-- of `bytes` bytes of standard input named `path`. Whatever is wrong in the
+-- source is in what is written; a source that cannot be read, or is not
+-- UTF-8, fails with status 1, and a negative count is a mistake on the
+-- command line, status 2.
+fun syntaxFile (path : String) (bytes : Maybe Int) =
+  match bytes with
+  | Just n if n < 0 or not (countAsWritten n) ->
+      (let u =
+         writeError
+           "meadowboot: `--stdin` takes a count of bytes, and `${countWritten ()}` is not one\n"
+       in
+       exit 2)
+  | _ ->
+      let source =
+        match bytes with
+        | Just n -> stdinText n
+        | None -> readToString path
+      in
+      (match source with
+       | Err why -> (let u = writeError "meadowboot: cannot read ${path}: ${why}\n" in exit 1)
+       | Ok text -> writeOutput (syntaxText path text ++ "\n"))
+
+-- What `--stdin` was given, as it was written: after it, or after its `=`.
+fun countWritten () =
+  let args = Proc.argv () in
+  match V.find (\i -> V.get args i == Just "--stdin") (V.range 0 (V.len args)) with
+  | Just i -> M.unwrapOr "" (V.get args (i + 1))
+  | None ->
+      (match V.find (\a -> S.startsWith "--stdin=" a) args with
+       | Just a -> S.drop a 8
+       | None -> "")
+
+-- Whether the count read is the number written: the command line reads a
+-- number too big for an `Int` as another, wrapped round.
+fun countAsWritten (n : Int) = S.fromInt n == countWritten ()
+
+-- --- standard input, as bytes ---------------------------------------------------
+--
+-- `Console.readExact` makes text of what it reads whatever it is, a byte
+-- that is not UTF-8 becoming U+FFFD -- which shifts every span after it, and
+-- which no check of the text afterwards can tell from a U+FFFD that was
+-- there. So `--stdin` reads bytes, through the system's own call by
+-- `Std.Ffi`, a chunk at a time, and makes text of them only once they are
+-- seen to be UTF-8, as a file's are.
+--
+-- Which call is decided by the system this program was built for, never by
+-- looking for a library: a library opened by a bare name is searched for,
+-- and one planted where the search looks would run. Windows's is
+-- `ReadFile`, in `kernel32.dll`, a known DLL the loader never searches for.
+-- Elsewhere it is C's `read`, in a C library opened where it cannot be
+-- planted: macOS's by its absolute path; glibc's by its soname,
+-- `libc.so.6`, which `dlopen` answers with the copy every process has
+-- loaded already, before it searches anywhere (`_dl_map_object` matches
+-- the name against each loaded object's soname first); Android's the same,
+-- `libc.so`.
+
+-- `n` bytes of standard input, as text.
+fun stdinText (n : Int) =
+  match stdinReader () with
+  | Err why -> Err why
+  | Ok readSome ->
+      Ffi.withBuffer
+        chunk
+        (\buf ->
+          match readChunks readSome buf n [] 0 with
+          | Err why -> Err why
+          | Ok (pieces, got) ->
+              if got < n then
+                Err "standard input ended after ${S.fromInt got} of ${S.fromInt n} bytes"
+              else
+                (let bytes = V.concat pieces in
+                 if isUtf8 bytes 0 n then Ok (S.fromBytes (V.toArray (V.map toUInt8 bytes)))
+                 else Err "standard input is not UTF-8"))
+
+-- How much is read at once: never more than this is asked of the system,
+-- nor held in C's memory.
+def chunk : Int = 65536
+
+-- Chunks of standard input into `pieces`, until `n` bytes are read or it
+-- ends; the pieces, and how many bytes they hold.
+fun readChunks readSome buf (n : Int) (pieces : [[Int]]) (got : Int) =
+  if got >= n then Ok (pieces, got)
+  else
+    let want = (if n - got < chunk then n - got else chunk) in
+    match readSome buf want with
+    | Err why -> Err why
+    | Ok k ->
+        if k <= 0 then Ok (pieces, got)
+        else
+          (match Ffi.readUnsigned buf 1 k with
+           | Err why -> Err why
+           | Ok bs -> readChunks readSome buf n (V.pushBack pieces bs) (got + k))
+
+-- A function that reads at most `want` bytes of standard input to `p` and
+-- says how many it read, 0 at its end.
+fun stdinReader () =
+  if hostOs == "windows" then
+    (match Ffi.open "kernel32.dll" with
+     | Err why -> Err why
+     | Ok kernel -> windowsReader kernel)
+  else
+    let libcAt =
+      (if hostOs == "macos" then "/usr/lib/libSystem.B.dylib"
+       else if hostOs == "android" then "libc.so"
+       else "libc.so.6")
+    in
+    let errnoAt =
+      (if hostOs == "macos" then "__error"
+       else if hostOs == "android" then "__errno"
+       else "__errno_location")
+    in
+    match Ffi.open libcAt with
+    | Err why -> Err why
+    | Ok libc ->
+        (match (Ffi.function libc "read", Ffi.function libc errnoAt) with
+         | (Ok rd, Ok errno) -> Ok (\p want -> readRetrying rd errno p want)
+         | (Err why, _) -> Err why
+         | (_, Err why) -> Err why)
+
+-- C's `read` of standard input, again where a signal stopped it before it
+-- read anything (`EINTR`, 4 on every Unix this runs on), as C programs do.
+fun readRetrying rd errno p (want : Int) =
+  match Ffi.callInt rd [Arg.Int 0, Arg.Ptr p, Arg.Int want] with
+  | Err why -> Err why
+  | Ok k ->
+      if k >= 0 then Ok k
+      else
+        (match M.andThen (\at -> Res.toMaybe (Ffi.readInts at 4 1)) (Res.toMaybe (Ffi.callPtr errno [])) with
+         | Just xs ->
+             (let e = V.getOr 0 xs 0 in
+              if e == 4 then readRetrying rd errno p want
+              else Err "reading standard input failed: error ${S.fromInt e}")
+         | None -> Err "reading standard input failed")
+
+-- `ReadFile` on the standard input's handle: what it read is written to a
+-- `DWORD`, and a pipe at its end fails with none read, which is 0 too.
+fun windowsReader kernel =
+  match (Ffi.function kernel "GetStdHandle", Ffi.function kernel "ReadFile") with
+  | (Ok getHandle, Ok readFile) ->
+      (match Ffi.callInt getHandle [Arg.Int (0 - 10)] with
+       | Err why -> Err why
+       | Ok stdinHandle ->
+           Ok
+             (\p want ->
+               Ffi.withBuffer
+                 8
+                 (\count ->
+                   let cleared = Ffi.writeInts count 4 [0] in
+                   let called =
+                     Ffi.callInt
+                       readFile
+                       [Arg.Int stdinHandle, Arg.Ptr p, Arg.Int want, Arg.Ptr count, Arg.Int 0]
+                   in
+                   match called with
+                   | Err why -> Err why
+                   | Ok _ -> Res.map (\xs -> V.getOr 0 xs 0) (Ffi.readUnsigned count 4 1))))
+  | (Err why, _) -> Err why
+  | (_, Err why) -> Err why
+
+-- Whether `bytes` from `i` to `n` are UTF-8 as Unicode defines it (its
+-- table 3-7): no overlong form, no surrogate, nothing past U+10FFFF, no
+-- sequence cut short.
+fun isUtf8 (bytes : [Int]) (i : Int) (n : Int) : Bool =
+  if i >= n then True
+  else
+    let b = V.getOr 0 bytes i in
+    if b < 128 then isUtf8 bytes (i + 1) n
+    else
+      match leadOf b with
+      | (0, _, _) -> False
+      | (more, lo, hi) ->
+          let second = V.getOr 0 bytes (i + 1) in
+          if i + more >= n then False
+          else if second < lo or second > hi then False
+          else if not (continuing bytes (i + 2) (i + more)) then False
+          else isUtf8 bytes (i + more + 1) n
+
+-- How many bytes follow a lead byte `b`, and the range the first of them
+-- must be in; 0 for a byte that leads nothing.
+fun leadOf (b : Int) : (Int, Int, Int) =
+  if b >= 194 and b <= 223 then (1, 128, 191)
+  else if b == 224 then (2, 160, 191)
+  else if b == 237 then (2, 128, 159)
+  else if b >= 225 and b <= 239 then (2, 128, 191)
+  else if b == 240 then (3, 144, 191)
+  else if b >= 241 and b <= 243 then (3, 128, 191)
+  else if b == 244 then (3, 128, 143)
+  else (0, 0, 0)
+
+-- Whether the bytes from `i` to `last` are each a continuation byte.
+fun continuing (bytes : [Int]) (i : Int) (last : Int) : Bool =
+  if i > last then True
+  else
+    let b = V.getOr 0 bytes i in
+    if b < 128 or b > 191 then False else continuing bytes (i + 1) last
 
 -- Each of `files`, its operators grouped by the fixities of the unit it is in
 -- -- a package, built with the units it depends on first (`Compiler`) --

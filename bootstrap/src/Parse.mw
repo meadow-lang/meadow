@@ -51,6 +51,13 @@ use Lingua.Green (Green)
 
 -- The same, as the tree itself: what a query keeps.
 @pub fun checkedTree (input : String) : Result [(Int, String)] (Green Surface) =
+  match treeAndProblems input with
+  | (g, wrong) -> if not (V.isEmpty wrong) then Err wrong else Ok g
+
+-- `input`'s tree whatever is wrong with it, and what is, each at the byte it
+-- is said at: the parser's errors, and what `checkedTree` refuses besides.
+-- What an editor is shown (`Outline`), which has a tree to show either way.
+@pub fun treeAndProblems (input : String) : (Green Surface, [(Int, String)]) =
   match parseSurface input with
   | (g, errs) ->
       let top = R.root g in
@@ -60,7 +67,7 @@ use Lingua.Green (Green)
           V.concatMap parenPatProblems (descendants NodePatParen top),
           declProblems top
         ]
-      in if not (V.isEmpty wrong) then Err wrong else Ok g
+      in (g, wrong)
 
 -- The tree `top` of `input`, written as `parsed` writes it.
 @pub fun dumped (input : String) (top : Syntax Surface) : String =

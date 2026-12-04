@@ -51,6 +51,7 @@ use Lingua.Lang (metaStart, metaEnd)
 use Lingua.Lsp (byteIn)
 use MeadowBoot.Types.Type.*
 use MeadowBoot.Tests (testsIn)
+use MeadowBoot.Outline (syntaxTextWithin, deepestServed)
 use MeadowBoot.Lex (lex, Lexed, Token, Problem)
 use Std.Result as Res
 use Std.Json as J
@@ -125,7 +126,10 @@ record Loaded = {
   -- How often the standard library's sources write each word, once counted.
   corpus : Ref (Maybe (HashMap String Int)),
   -- Each package's core, with the count of its changes it was made at.
-  cores : Ref (HashMap String (Int, Maybe CoreProgram))
+  cores : Ref (HashMap String (Int, Maybe CoreProgram)),
+  -- The syntax tree `meadowboot/syntax` was last found able to answer, of
+  -- which document and text, until it answers it (`syntaxRefused`).
+  syntaxAnswer : Ref (Maybe (Int, String, Json))
 }
 
 @pub fun newEditor () =
@@ -136,7 +140,8 @@ record Loaded = {
     studies = newRef H.empty,
     views = newRef H.empty,
     corpus = newRef None,
-    cores = newRef H.empty
+    cores = newRef H.empty,
+    syntaxAnswer = newRef None
   }
 
 -- A path as the server compares it: the disk does not tell `C:` from `c:`,
@@ -712,7 +717,8 @@ def editorRequests =
     ("textDocument/rename", \ed (a : Asked) -> renameOf ed a),
     ("textDocument/semanticTokens/full", \ed (a : Asked) -> tokensOf ed a),
     ("meadow/ir", \ed (a : Asked) -> irOf ed a),
-    ("meadowboot/view", \ed (a : Asked) -> viewDump ed a)
+    ("meadowboot/view", \ed (a : Asked) -> viewDump ed a),
+    ("meadowboot/syntax", \ed (a : Asked) -> syntaxOf ed a)
   ]
 
 -- What the server says it can do, over what Lingua says of the requests
@@ -1018,7 +1024,8 @@ fun prepareRenameOf (ed : Editor) (a : Asked) =
 -- reason -- what is at the position is not the package's to rename, or the
 -- new name is not one it could be.
 fun refusalOf (ed : Editor) (a : Asked) =
-  if a.method != "textDocument/rename" then None
+  if a.method == "meadowboot/syntax" then syntaxRefused ed a
+  else if a.method != "textDocument/rename" then None
   else M.map (\why -> (requestFailed, why)) (renameRefused ed a)
 
 fun renameRefused (ed : Editor) (a : Asked) =
@@ -1913,6 +1920,47 @@ fun plainPath (p : String) : String =
   if S.startsWith "\\\\?\\UNC\\" p then "\\\\" ++ S.drop p 8
   else if S.startsWith "\\\\?\\" p then S.drop p 4
   else p
+
+-- `meadowboot/syntax`: the document's lossless syntax tree as it stands in
+-- the editor, as `meadowboot syntax` writes a file's (`Outline`); `null` for
+-- a document the server does not have.
+--
+-- A request is answered with a value, and an error only by refusing it
+-- first (`refuse`), so the work is done there: the tree is written, and
+-- read back as the value answered, which is kept for the answer. What can
+-- go wrong is then an error, not an answer: a tree deeper than
+-- `Outline.deepestServed`, since the server writes a value by recursion and
+-- would overflow its stack; or text that does not read back as JSON, a
+-- fault of the writer's.
+fun syntaxRefused (ed : Editor) (a : Asked) =
+  if a.file < 0 then None
+  else
+    match syntaxTextWithin deepestServed (pathOf (uriOf a.docs a.file)) a.text with
+    | Err depth ->
+        Just
+          (
+            requestFailed,
+            "the document's syntax tree is ${S.fromInt depth} levels deep, deeper than the ${S.fromInt deepestServed} the server answers: `meadowboot syntax` writes it"
+          )
+    | Ok written ->
+        (match J.parse written with
+         | Err why -> Just (internalError, "the syntax tree written is not JSON: ${why}")
+         | Ok v -> (let u = setRef ed.syntaxAnswer (Just (a.file, a.text, v)) in None))
+
+def internalError : Int = 0 - 32603
+
+-- The tree `syntaxRefused` kept for this document and text -- or, where
+-- another request came between, worked out again.
+fun syntaxOf (ed : Editor) (a : Asked) =
+  if a.file < 0 then J.jNull ()
+  else
+    match getRef ed.syntaxAnswer with
+    | Just (file, text, v) if file == a.file and text == a.text ->
+        (let u = setRef ed.syntaxAnswer None in v)
+    | _ ->
+        (match syntaxRefused ed a with
+         | None -> syntaxOf ed a
+         | Just _ -> J.jNull ())
 
 -- --- not yet answered as the Rust server answers ------------------------------
 

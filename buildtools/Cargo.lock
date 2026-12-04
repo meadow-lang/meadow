@@ -980,6 +980,7 @@ dependencies = [
  "postcard",
  "ratatui",
  "rustyline",
+ "serde",
  "serde_json",
  "yansi",
  "yaxpeax-arch",
