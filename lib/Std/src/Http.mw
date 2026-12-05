@@ -92,14 +92,15 @@ use Std.Num.Int (max)
 -- A response's body as text.
 @pub fun bodyText (r : Response) : String = bytesToString r.body
 
--- The phrase a status is said with: the one IANA's registry gives it, from
--- RFC 9110 and the RFCs since (6585's 428, 429, 431 and 511; 103, 425,
--- 451). A status the registry has no phrase for is said with its class's
--- name, `Client Error` for a 499.
+-- The phrase a status is said with: the one IANA's registry gives it, for
+-- every status it names (RFC 9110's, RFC 6585's, WebDAV's and the rest).
+-- One it has not assigned is said with its class's name, `Client Error`
+-- for a 499, and one outside 100 to 599, which is no status, with nothing.
 @pub fun reason (status : Int) : String =
   match status with
   | 100 -> "Continue"
   | 101 -> "Switching Protocols"
+  | 102 -> "Processing"
   | 103 -> "Early Hints"
   | 200 -> "OK"
   | 201 -> "Created"
@@ -108,6 +109,9 @@ use Std.Num.Int (max)
   | 204 -> "No Content"
   | 205 -> "Reset Content"
   | 206 -> "Partial Content"
+  | 207 -> "Multi-Status"
+  | 208 -> "Already Reported"
+  | 226 -> "IM Used"
   | 300 -> "Multiple Choices"
   | 301 -> "Moved Permanently"
   | 302 -> "Found"
@@ -136,6 +140,8 @@ use Std.Num.Int (max)
   | 417 -> "Expectation Failed"
   | 421 -> "Misdirected Request"
   | 422 -> "Unprocessable Content"
+  | 423 -> "Locked"
+  | 424 -> "Failed Dependency"
   | 425 -> "Too Early"
   | 426 -> "Upgrade Required"
   | 428 -> "Precondition Required"
@@ -148,9 +154,14 @@ use Std.Num.Int (max)
   | 503 -> "Service Unavailable"
   | 504 -> "Gateway Timeout"
   | 505 -> "HTTP Version Not Supported"
+  | 506 -> "Variant Also Negotiates"
+  | 507 -> "Insufficient Storage"
+  | 508 -> "Loop Detected"
+  | 510 -> "Not Extended"
   | 511 -> "Network Authentication Required"
   | _ ->
-      if status < 200 then "Informational"
+      if status < 100 or status > 599 then ""
+      else if status < 200 then "Informational"
       else if status < 300 then "Successful"
       else if status < 400 then "Redirection"
       else if status < 500 then "Client Error"
@@ -540,7 +551,16 @@ use Std.Test (assertEq, assertTrue)
   let j = assertEq (reason 299) "Successful" "an unregistered 2xx" in
   let k = assertEq (reason 399) "Redirection" "an unregistered 3xx" in
   let l = assertEq (reason 499) "Client Error" "an unregistered 4xx" in
-  assertEq (reason 599) "Server Error" "an unregistered 5xx"
+  let m = assertEq (reason 599) "Server Error" "an unregistered 5xx" in
+  let n = assertEq (reason 102) "Processing" "WebDAV's 102" in
+  let o = assertEq (reason 207) "Multi-Status" "207" in
+  let p = assertEq (reason 226) "IM Used" "226" in
+  let q = assertEq (reason 423) "Locked" "423" in
+  let r = assertEq (reason 507) "Insufficient Storage" "507" in
+  let s = assertEq (reason 510) "Not Extended" "510" in
+  let t = assertEq (reason 0) "" "no status" in
+  let u = assertEq (reason 99) "" "below 100" in
+  assertEq (reason 600) "" "above 599"
 
 @test fun aUrlIsTakenApart () =
   let a =

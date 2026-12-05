@@ -79,42 +79,60 @@ fun grown base d m =
   | None -> None
   | Just n -> if n > (9223372036854775807 - d) / base then None else Just (n * base + d)
 
+-- `n * base - d`, or `None` past `Int`'s bottom (-9223372036854775808): a
+-- negative number counted down, as the bottom has no positive counterpart.
+fun shrunk base d m =
+  match m with
+  | None -> None
+  | Just n -> if n < (0 - 9223372036854775807 - 1 + d) / base then None else Just (n * base - d)
+
 -- The digits of `chunk` in `base`, or `None` for a number an `Int` cannot
 -- hold, rather than whatever it would wrap round to.
 fun digitsIn base chunk =
   chunk |> P.chunkToTokens |> V.foldl (\acc c -> grown base (digitOf c) acc) (Just 0)
 
-fun valueIn base ds =
-  match digitsIn base ds with
-  | Just n -> P.pure n
-  | None -> P.fail "a number too large for an Int"
+-- The same, negated.
+fun negativeDigitsIn base chunk =
+  chunk |> P.chunkToTokens |> V.foldl (\acc c -> shrunk base (digitOf c) acc) (Just 0)
 
--- The number `run`'s digits write in `base`. One too large for an `Int` fails.
-fun wholeIn base run = P.bind run (valueIn base)
+fun valueOf start read ds =
+  match read ds with
+  | Just n -> P.pure n
+  | None -> P.failAt start "a number too large for an Int"
+
+-- The number `run`'s digits write, by `read`. One an `Int` cannot hold fails,
+-- with the error where its digits start.
+fun wholeBy read run = P.bind P.getOffset (\start -> P.bind run (valueOf start read))
 
 fun digits = P.takeWhile1P "a digit" Ch.isDigit
 
 -- A decimal integer, without a sign: `42`. See `signed` for one with. One
 -- past `Int`'s top fails rather than wrapping round.
-@pub fun decimal : Stream s => Parser s Int | decimal = digits |> wholeIn 10 |> P.label "an integer"
+@pub fun decimal : Stream s => Parser s Int
+  | decimal = digits |> wholeBy (digitsIn 10) |> P.label "an integer"
 
--- A binary integer, without its `0b`: `1011`.
+-- A binary integer, without its `0b`: `1011`. The result is a signed `Int`,
+-- so 64 digits starting with a 1 are past its top and fail, rather than
+-- reading as a negative number.
 @pub fun binary : Stream s => Parser s Int
   | binary =
     let run = P.takeWhile1P "a binary digit" (\c -> c == '0' or c == '1') in
-    run |> wholeIn 2 |> P.label "a binary integer"
+    run |> wholeBy (digitsIn 2) |> P.label "a binary integer"
 
 -- An octal integer, without its `0o`: `755`.
 @pub fun octal : Stream s => Parser s Int
   | octal =
     let run = P.takeWhile1P "an octal digit" (Ch.isBetween '0' '7') in
-    run |> wholeIn 8 |> P.label "an octal integer"
+    run |> wholeBy (digitsIn 8) |> P.label "an octal integer"
 
--- A hexadecimal integer in either case, without its `0x`: `ff`.
+-- A hexadecimal integer in either case, without its `0x`: `ff`. The result
+-- is a signed `Int`, so `7fffffffffffffff` is the most it reads:
+-- `8000000000000000` and `ffffffffffffffff` fail, rather than reading as
+-- negative numbers.
 @pub fun hexadecimal : Stream s => Parser s Int
   | hexadecimal =
     let run = P.takeWhile1P "a hexadecimal digit" Ch.isHexDigit in
-    run |> wholeIn 16 |> P.label "a hexadecimal integer"
+    run |> wholeBy (digitsIn 16) |> P.label "a hexadecimal integer"
 
 fun digitText chunk = charsToString (V.toArray (P.chunkToTokens chunk))
 
@@ -162,9 +180,17 @@ fun signBy neg = P.alt (P.mapTo (\x -> x) (C.char '+')) (P.mapTo neg (C.char '-'
 -- the two: `signed sc decimal` reads `-12` and `+ 3`. For integers; floats
 -- have `signedFloat`. The sign is applied after `p`, so `Int`'s bottom,
 -- -9223372036854775808, is out of `signed sc decimal`'s reach: `decimal`
--- stops at the top, one less.
+-- stops at the top, one less. `signedDecimal` reads it.
 @pub fun signed (sc : Parser s a) (p : Parser s n) : Parser s n =
   signBy (\x -> 0 - x) |> lexeme sc |> P.option (\x -> x) |> P.keep p
+
+fun decimalSigned negative = wholeBy (if negative then negativeDigitsIn 10 else digitsIn 10) digits
+
+-- `signed sc decimal`, but a negative number is counted down rather than
+-- negated, so that it reads every `Int`, -9223372036854775808 too.
+@pub fun signedDecimal (sc : Parser s a) : Parser s Int =
+  let minus = P.alt (P.mapTo False (C.char '+')) (P.mapTo True (C.char '-')) in
+  P.bind (minus |> lexeme sc |> P.option False) decimalSigned |> P.label "an integer"
 
 -- `signed`, for a floating-point `p`.
 @pub fun signedFloat (sc : Parser s a) (p : Parser s f) : Parser s f =
@@ -181,10 +207,13 @@ fun byCode n =
 -- too large for an `Int`.
 fun codeOf ds = match digitsIn 16 ds with | Just n -> n | None -> 0 - 1
 
--- `\x41`: two hexadecimal digits.
+-- The code a list of hexadecimal digits writes.
+fun codeOfList cs = V.foldl (\n c -> n * 16 + digitOf c) 0 cs
+
+-- `\x41`: two hexadecimal digits, and nothing else.
 fun hexEscape =
-  let two = P.takeP "two hexadecimal digits" 2 in
-  two |> P.map (\ds -> charFromCode (codeOf ds)) |> P.skipThen (C.char 'x')
+  let two = P.count 2 C.hexDigitChar in
+  two |> P.map (\cs -> charFromCode (codeOfList cs)) |> P.skipThen (C.char 'x')
 
 -- `\u{1F600}`: any number of them, in braces.
 fun unicodeEscape =
@@ -387,6 +416,39 @@ fun ok p text = P.runParser (P.thenSkip p P.eof) text
   let g = assertFalse (isOk (ok binary (S.concat "1" (S.repeat "0" 64)))) "binary past the top" in
   let str = P.skipThen (C.char '"') (P.manyTill charLiteral (C.char '"')) in
   assertFalse (isOk (ok str "\"\\u{10000000000000041}\"")) "an escape that wraps to `A`"
+
+@test fun aSignedTypeStopsAtItsTop () =
+  let a = assertFalse (isOk (ok hexadecimal "8000000000000000")) "not the least Int" in
+  let b = assertFalse (isOk (ok hexadecimal "ffffffffffffffff")) "not -1" in
+  assertFalse (isOk (ok binary (S.repeat "1" 64))) "nor in binary"
+
+-- Where `p` failed on `text`, if it did.
+fun failedAt p text =
+  match ok p text with
+  | Err e -> Just (P.errorOffset e)
+  | Ok _ -> None
+
+@test fun aNumberTooLargeIsBlamedWhereItStarts () =
+  let a = assertEq (failedAt decimal "99999999999999999999") (Just 0) "at the start" in
+  let p = P.skipThen (C.string "x = ") decimal in
+  assertEq (failedAt p "x = 99999999999999999999") (Just 4) "after what came before"
+
+@test fun signedDecimalReadsEveryInt () =
+  let least = 0 - 9223372036854775807 - 1 in
+  let a = assertEq (ok (signedDecimal sc) "-9223372036854775808") (Ok least) "the least Int" in
+  let b =
+    assertEq (ok (signedDecimal sc) "9223372036854775807") (Ok 9223372036854775807) "the top"
+  in
+  let c = assertEq (ok (signedDecimal sc) "- 7") (Ok (0 - 7)) "space after the sign" in
+  let d = assertEq (ok (signedDecimal sc) "+7") (Ok 7) "a plus sign" in
+  let e = assertFalse (isOk (ok (signedDecimal sc) "-9223372036854775809")) "past the bottom" in
+  assertFalse (isOk (ok (signedDecimal sc) "9223372036854775808")) "past the top"
+
+@test fun aHexEscapeIsTwoHexDigits () =
+  let str = P.skipThen (C.char '"') (P.manyTill charLiteral (C.char '"')) in
+  let a = assertEq (ok str "\"\\x7e\"") (Ok ['~']) "two digits" in
+  let b = assertFalse (isOk (ok str "\"\\xzz\"")) "not NUL" in
+  assertFalse (isOk (ok str "\"\\x4g\"")) "one digit is not enough"
 
 @test fun floatsNeedAFractionOrAnExponent () =
   let a = assertEq (ok float "1.5") (Ok 1.5) "a fraction" in

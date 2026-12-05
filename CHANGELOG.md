@@ -1046,17 +1046,30 @@ last release is under _Unreleased_.
   id that differs as text could read as another. `-9223372036854775808`,
   the least `Int`, still reads. `Std.Http`'s `Content-Length`, status and
   port go through it. `Std.String.Parse.Lexer`'s `decimal`, `binary`,
-  `octal` and `hexadecimal` fail on such a number in the same way, and so
-  does a `\u{…}` escape in `charLiteral`, which read
-  `\u{10000000000000041}` as `A`.
+  `octal` and `hexadecimal` fail on such a number in the same way, with the
+  error where its digits start (by the new `Std.String.Parse.failAt`, a
+  `fail` at an offset of your own); the result is a signed `Int`, so
+  `hexadecimal` reads `ffffffffffffffff` as nothing rather than -1. A
+  `\u{…}` escape in `charLiteral` that large, which read
+  `\u{10000000000000041}` as `A`, is not a Unicode scalar value. The new
+  `Std.String.Parse.Lexer.signedDecimal` reads every `Int`, the least too,
+  which `signed sc decimal` cannot.
+
+- `Std.String.fromInt` writes the least value of a signed type:
+  `fromInt (toInt8 (0 - 128))` came out as garbage rather than `-128`, as
+  it did for the least `Int`, since negating it gives it back.
+
+- `charLiteral`'s `\x` escape takes two hexadecimal digits: `\xzz` read as
+  NUL.
 
 - `Std.Http.reason` gives each status the phrase IANA's registry gives it,
-  for every status of RFC 9110, RFC 6585's `428`, `429`, `431` and `511`,
-  and `103`, `425` and `451`. It knew 27 of them and said the rest by class,
-  wrongly for some: `101` was `OK`, `431` `Client Error` and `505`
-  `Server Error`. A status the registry has no phrase for is said with its
-  class's name: `Informational`, `Successful`, `Redirection`,
-  `Client Error` or `Server Error`.
+  for all 61 it names, from RFC 9110, RFC 6585, WebDAV and the rest. It
+  knew 27 and said the rest by class, wrongly for some: `101` was `OK`,
+  `431` `Client Error` and `505` `Server Error`. A status the registry has
+  not assigned is said with its class's name, `Informational`,
+  `Successful`, `Redirection`, `Client Error` or `Server Error`, and one
+  outside 100 to 599 with nothing, where `0` was `Informational` and `600`
+  `Server Error`.
 
 ## 0.4.0 - 2026-10-24
 
