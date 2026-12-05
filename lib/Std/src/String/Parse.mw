@@ -341,6 +341,12 @@ use Parser.*
 @pub fun fail (message : String) : Parser s a =
   Parser (\input off -> Failed False (Fancy off [message]))
 
+-- `fail`, with the error at `offset` rather than where the parser is: at
+-- the start of something read and then found wanting, which `getOffset`
+-- gave before it was read (megaparsec's `setOffset` then `fail`).
+@pub fun failAt (offset : Int) (message : String) : Parser s a =
+  Parser (\input off -> Failed False (Fancy offset [message]))
+
 -- Fail without consuming, without an opinion about what was wanted: the
 -- identity of `choice`.
 @pub def empty : Parser s a = Parser (\input off -> Failed False (Trivial off None []))

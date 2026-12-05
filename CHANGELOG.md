@@ -1040,6 +1040,43 @@ last release is under _Unreleased_.
   `no_handler_in_the_thread_catches_the_cancel` in CI. Both now look again
   under that lock.
 
+- `Std.String.toInt` is `None` for a number an `Int` cannot hold, rather
+  than what it wraps round to: `toInt "18446744073709551617"` was `Just 1`
+  and `toInt "9223372036854775808"` was `Just -9223372036854775808`, so an
+  id that differs as text could read as another. `-9223372036854775808`,
+  the least `Int`, still reads. `Std.Http`'s `Content-Length`, status and
+  port go through it. `Std.String.Parse.Lexer`'s `decimal`, `binary`,
+  `octal` and `hexadecimal` fail on such a number in the same way, with the
+  error where its digits start (by the new `Std.String.Parse.failAt`, a
+  `fail` at an offset of your own); the result is a signed `Int`, so
+  `hexadecimal` reads `ffffffffffffffff` as nothing rather than -1. A
+  `\u{…}` escape in `charLiteral` that large, which read
+  `\u{10000000000000041}` as `A`, is not a Unicode scalar value. The new
+  `Std.String.Parse.Lexer.signedDecimal` reads every `Int`, the least too,
+  which `signed sc decimal` cannot.
+
+- `Std.String.fromInt` writes the least value of a signed type:
+  `fromInt (toInt8 (0 - 128))` came out as garbage rather than `-128`, as
+  it did for the least `Int`, since negating it gives it back.
+
+- `charLiteral`'s `\x` escape takes two hexadecimal digits: `\xzz` read as
+  NUL.
+
+- `Std.Http.reason` gives each status the phrase IANA's registry gives it,
+  for all 61 it names, from RFC 9110, RFC 6585, WebDAV and the rest. It
+  knew 27 and said the rest by class, wrongly for some: `101` was `OK`,
+  `431` `Client Error` and `505` `Server Error`. A status the registry has
+  not assigned is said with its class's name, `Informational`,
+  `Successful`, `Redirection`, `Client Error` or `Server Error`, and one
+  outside 100 to 599 with nothing, where `0` was `Informational` and `600`
+  `Server Error`.
+
+- `meadow` draws a mistake on its command line, such as a value that is not
+  a number, on standard error with status 2, as it does every other
+  mistake. It drew it on standard output, where an editor that runs
+  `meadow syntax --json` or `meadow types --json` reads the answer. Help and
+  completion scripts are still written to standard output.
+
 ## 0.4.0 - 2026-10-24
 
 Meadow on phones: Silo builds a program, or a library an app loads, for
