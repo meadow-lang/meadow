@@ -8123,6 +8123,152 @@ fun main () = println (pat (make 1.0))
         );
     }
 
+    /// A record's constructor is a use of its own record, not of another
+    /// type of that name: a record named as a type the language knows
+    /// (`Time`, `FileMeta`) has the same bare canonical name as `Std.Time`'s
+    /// effect and `Std.Fs`'s record, and its constructor was taken for
+    /// theirs. A variant with named fields keeps its own id. A type named
+    /// through a module however it is spaced, `G . Point`, spans the name
+    /// alone. And a record of another module that only a pattern names,
+    /// `Point {}`, is found: that module's file is read for it.
+    #[test]
+    fn a_record_s_constructor_is_a_use_of_its_own_record() {
+        let dir = meadow_scratch::scratch!("meadowboot-types-ownrec-{}", std::process::id());
+        let uses = |v: &Value, src: &str, id: &str| -> BTreeMap<(usize, usize), (Value, Value)> {
+            v["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["id"] == id)
+                .map(|r| {
+                    let span = span_of(&r["span"]).unwrap();
+                    assert!(src[span.0..span.1].trim().len() == span.1 - span.0, "{r}");
+                    (span, (r["module"].clone(), r["type"].clone()))
+                })
+                .collect()
+        };
+        let at = |src: &str, piece: &str, offset: usize, name: &str| {
+            let a = src.find(piece).unwrap_or_else(|| panic!("no `{piece}`")) + offset;
+            assert_eq!(&src[a..a + name.len()], name, "`{piece}`");
+            (a, a + name.len())
+        };
+        let mine = |ty: Option<&str>| (Value::Null, ty.map_or(Value::Null, Value::from));
+        let geo = "@pub record Point = { x : Float }\n";
+
+        let src = "\
+use Std.Time (millisPerSecond)
+use Geo as G
+
+record Time = { ms : Int }
+
+record FileMeta = { tag : Int }
+
+data Foo = Foo { a : Int }
+
+fun t (n : Int) : Time = Time { ms = n + millisPerSecond }
+
+fun ms (x : Time) : Int =
+  match x with
+  | Time { ms } -> ms
+
+fun fm (n : Int) : FileMeta = FileMeta { tag = n }
+
+fun foo (n : Int) : Foo = Foo { a = n }
+
+fun unfoo (f : Foo) : Int =
+  match f with
+  | Foo { a } -> a
+
+fun s1 (p : G . Point) : G .Point = p
+
+fun s2 (p : G. Point) : G.
+  Point = p
+
+fun main () = println (ms (t 1))
+";
+        let path = package(&dir, "own", src);
+        std::fs::write(path.with_file_name("Geo.mw"), geo).expect("a module");
+        let v = types_of(&dir, &path);
+        assert!(
+            v["errors"].as_array().unwrap().is_empty(),
+            "{}",
+            v["errors"]
+        );
+        let time = Some("{ ms : Int } -> Time");
+        assert_eq!(
+            uses(&v, src, "type:Time"),
+            BTreeMap::from([
+                (at(src, ": Time =", 2, "Time"), mine(None)),
+                (at(src, "Time { ms = n", 0, "Time"), mine(time)),
+                (at(src, "(x : Time)", 5, "Time"), mine(None)),
+                (at(src, "Time { ms }", 0, "Time"), mine(time)),
+            ]),
+            "{}",
+            v["refs"]
+        );
+        assert_eq!(
+            uses(&v, src, "type:FileMeta"),
+            BTreeMap::from([
+                (at(src, ": FileMeta =", 2, "FileMeta"), mine(None)),
+                (
+                    at(src, "FileMeta { tag", 0, "FileMeta"),
+                    mine(Some("{ tag : Int } -> FileMeta"))
+                ),
+            ]),
+            "{}",
+            v["refs"]
+        );
+        let foo = Some("{ a : Int } -> Foo");
+        assert_eq!(
+            uses(&v, src, "type:Foo/Foo"),
+            BTreeMap::from([
+                (at(src, "Foo { a = n", 0, "Foo"), mine(foo)),
+                (at(src, "Foo { a }", 0, "Foo"), mine(foo)),
+            ]),
+            "{}",
+            v["refs"]
+        );
+        let theirs = (Value::from("own.Geo"), Value::Null);
+        assert_eq!(
+            uses(&v, src, "type:Point"),
+            BTreeMap::from([
+                (at(src, "G . Point)", 4, "Point"), theirs.clone()),
+                (at(src, "G .Point =", 3, "Point"), theirs.clone()),
+                (at(src, "G. Point)", 3, "Point"), theirs.clone()),
+                (at(src, "G.\n  Point =", 5, "Point"), theirs.clone()),
+            ]),
+            "{}",
+            v["refs"]
+        );
+
+        let src = "\
+use Geo
+
+fun f p =
+  match p with
+  | Point {} -> 1
+
+fun main () = println 1
+";
+        let path = package(&dir, "bare", src);
+        std::fs::write(path.with_file_name("Geo.mw"), geo).expect("a module");
+        let v = types_of(&dir, &path);
+        assert!(
+            v["errors"].as_array().unwrap().is_empty(),
+            "{}",
+            v["errors"]
+        );
+        assert_eq!(
+            uses(&v, src, "type:Point"),
+            BTreeMap::from([(
+                at(src, "Point {}", 0, "Point"),
+                (Value::from("bare.Geo"), Value::from("{  } -> Point"))
+            )]),
+            "{}",
+            v["refs"]
+        );
+    }
+
     /// A record built, updated or matched with a label its type does not
     /// have, with one twice, or -- built -- without one, is wrong, and each
     /// is said where it is: a label at the label, one left out at the

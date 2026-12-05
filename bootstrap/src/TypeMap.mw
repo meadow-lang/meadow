@@ -55,9 +55,12 @@
 --   record's constructor is one name with the record, and has no id of its
 --   own: where it is written, built or matched, `Point` in `Point { x = 1.0 }`
 --   and in `Point { x }`, is a use of the record, `type:Point`, whose
---   `type` is the constructor's, `{ x : Float } -> Point`. A name written
---   through a module, `V.map`, `G.Point` in a signature or in
---   `G.Point { x = 1.0 }`, is a ref that spans the name alone.
+--   `type` is the constructor's as a function of the record written with it:
+--   built, of every field, `{ x : Float, y : Float } -> Point`; matched, of
+--   only the fields the pattern names, `{ x : Float } -> Point` for
+--   `Point { x }` and `{  } -> Point` for `Point {}`. A name written through
+--   a module, `V.map`, `G.Point` in a signature or in `G.Point { x = 1.0 }`,
+--   spaced or not (`G . Point`), is a ref that spans the name alone.
 --   Where a declaration writes its own name is no use of it, and is not
 --   among them either. `id` is that declaration's, and
 --   `module` is `null` for one this file declares, or else the module that
@@ -1955,13 +1958,14 @@ fun othersRead (s : Study) (dump : String) (w : Walk) read =
     \id (b : Binder) ->
       H.member id w.ops or V.any (\u -> match u with | (f, _, _) -> f == dump) b.uses
   in
+  let ctorSites = recordCtorSites s in
   let files =
     V.foldl
       (\acc id ->
         let b = V.getOr (emptyBinder ()) s.renamed.binders id in
         if not (mine id b) then acc
         else
-          match siteOf b with
+          match (if H.member id ctorSites then H.lookup id ctorSites else siteOf b) with
           | Just (f, _) -> if f == dump or V.elem f acc then acc else V.pushBack acc f
           | None -> acc)
       []
@@ -1990,42 +1994,76 @@ fun recordSite (s : Study) (key : String) : Maybe (String, Int) =
          (\(i : Item) -> M.andThen siteOf (V.get s.renamed.binders i.id))
          (V.find (\(i : Item) -> i.kind == "t" and i.canon == canon) all)
 
--- Whether `said` is `name` through a module, `G.Point` or `Std.Json.Json`:
--- qualifiers, each a word, then the name.
+-- Whether `said` is `name` through a module, `G.Point` or `Std.Json.Json`,
+-- however spaced, `G . Point`: qualifiers, each a word, then the name.
 fun qualifiedAs (said : String) (name : String) : Bool =
-  let segs = S.split "." said in
+  let segs = V.map S.trim (S.split "." said) in
   V.len segs > 1
     and V.last segs == Just name
     and V.all
-      (\seg -> not (S.isEmpty seg) and not (S.contains " " seg) and not (S.contains "\n" seg))
+      (\seg ->
+        not (S.isEmpty seg)
+          and not (S.contains " " seg)
+          and not (S.contains "\n" seg)
+          and not (S.contains "\t" seg))
       segs
 
 -- Where each record's constructor is declared, by its binder: where the
 -- record is. The constructor has no site of its own -- `Scopes` declares it
 -- at none, which is how inference and lowering know it for a record's -- and
 -- it is one name with its type, so a use of it, `Point { x = 1.0 }` built or
--- matched, is a use of the record, `type:Point`.
+-- matched, is a use of the record, `type:Point`. A constructor of the
+-- unit's own is its module's record of that name; a dependency's, the first
+-- record of the dependencies' whose canonical name is its type's. Canonical
+-- names are not enough within the unit: a record named as a type the
+-- language knows, `record Time`, has a bare one, as `Std.Time`'s effect has.
 fun recordCtorSites (s : Study) : HashMap Int (String, Int) =
-  let all =
-    V.append (V.concatMap (\(d : Declared) -> d.items) s.renamed.modules) s.renamed.depItems
+  let isRecordCtor =
+    \(i : Item) ->
+      i.kind == "c"
+        and i.owner == i.name
+        and M.isSome i.fields
+        and M.unwrapOr False (M.map (\(b : Binder) -> b.site == "-") (V.get s.renamed.binders i.id))
   in
-  let types =
-    V.foldl (\h (i : Item) -> if i.kind == "t" then H.insert i.canon i.id h else h) H.empty all
-  in V.foldl
-       (\h (i : Item) ->
-         let n = stringByteLength i.canon - stringByteLength i.name - 1 in
-         let nowhere =
-           M.unwrapOr False (M.map (\(b : Binder) -> b.site == "-") (V.get s.renamed.binders i.id))
-         in if i.kind != "c" or i.owner != i.name or M.isNone i.fields or not nowhere or n <= 0 then
-              h
+  let isRecord = \(i : Item) -> i.kind == "t" and i.owner == "record" in
+  let siteOfItem = \(t : Item) -> M.andThen siteOf (V.get s.renamed.binders t.id) in
+  let own =
+    V.concatMap
+      (\(d : Declared) ->
+        V.concatMap
+          (\(i : Item) ->
+            if not (isRecordCtor i) then []
             else
               (match M.andThen
-                 (\t -> M.andThen siteOf (V.get s.renamed.binders t))
-                 (H.lookup (stringSlice i.canon 0 n) types) with
-               | Just at -> H.insert i.id at h
-               | None -> h))
+                 siteOfItem
+                 (V.find (\(t : Item) -> isRecord t and t.name == i.owner) d.items) with
+               | Just at -> [(i.id, at)]
+               | None -> []))
+          d.items)
+      s.renamed.modules
+  in
+  let depTypes =
+    V.foldl
+      (\h (t : Item) -> if isRecord t and not (H.member t.canon h) then H.insert t.canon t h else h)
+      H.empty
+      s.renamed.depItems
+  in
+  let theirs =
+    V.concatMap
+      (\(i : Item) ->
+        let n = stringByteLength i.canon - stringByteLength i.name - 1 in
+        if not (isRecordCtor i) or n <= 0 then []
+        else
+          (match M.andThen siteOfItem (H.lookup (stringSlice i.canon 0 n) depTypes) with
+           | Just at -> [(i.id, at)]
+           | None -> []))
+      s.renamed.depItems
+  in V.foldl
+       (\h x ->
+         match x with
+         | (id, at) -> if H.member id h then h else H.insert id at h)
        H.empty
-       all
+       (V.append own theirs)
 
 -- Each id another file's declarations have, by where its name starts, and
 -- the ids it has at all.
