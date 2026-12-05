@@ -72,31 +72,49 @@ use Std.Ordering.Ordering.*
 
 fun digitOf c = match Ch.hexDigitToInt c with | Just d -> d | None -> 0
 
-fun digitsIn base chunk = chunk |> P.chunkToTokens |> V.foldl (\acc c -> acc * base + digitOf c) 0
+-- `n * base + d`, or `None` past `Int`'s top (9223372036854775807): checked
+-- before it multiplies.
+fun grown base d m =
+  match m with
+  | None -> None
+  | Just n -> if n > (9223372036854775807 - d) / base then None else Just (n * base + d)
+
+-- The digits of `chunk` in `base`, or `None` for a number an `Int` cannot
+-- hold, rather than whatever it would wrap round to.
+fun digitsIn base chunk =
+  chunk |> P.chunkToTokens |> V.foldl (\acc c -> grown base (digitOf c) acc) (Just 0)
+
+fun valueIn base ds =
+  match digitsIn base ds with
+  | Just n -> P.pure n
+  | None -> P.fail "a number too large for an Int"
+
+-- The number `run`'s digits write in `base`. One too large for an `Int` fails.
+fun wholeIn base run = P.bind run (valueIn base)
 
 fun digits = P.takeWhile1P "a digit" Ch.isDigit
 
--- A decimal integer, without a sign: `42`. See `signed` for one with.
-@pub fun decimal : Stream s => Parser s Int
-  | decimal = digits |> P.map (digitsIn 10) |> P.label "an integer"
+-- A decimal integer, without a sign: `42`. See `signed` for one with. One
+-- past `Int`'s top fails rather than wrapping round.
+@pub fun decimal : Stream s => Parser s Int | decimal = digits |> wholeIn 10 |> P.label "an integer"
 
 -- A binary integer, without its `0b`: `1011`.
 @pub fun binary : Stream s => Parser s Int
   | binary =
     let run = P.takeWhile1P "a binary digit" (\c -> c == '0' or c == '1') in
-    run |> P.map (digitsIn 2) |> P.label "a binary integer"
+    run |> wholeIn 2 |> P.label "a binary integer"
 
 -- An octal integer, without its `0o`: `755`.
 @pub fun octal : Stream s => Parser s Int
   | octal =
     let run = P.takeWhile1P "an octal digit" (Ch.isBetween '0' '7') in
-    run |> P.map (digitsIn 8) |> P.label "an octal integer"
+    run |> wholeIn 8 |> P.label "an octal integer"
 
 -- A hexadecimal integer in either case, without its `0x`: `ff`.
 @pub fun hexadecimal : Stream s => Parser s Int
   | hexadecimal =
     let run = P.takeWhile1P "a hexadecimal digit" Ch.isHexDigit in
-    run |> P.map (digitsIn 16) |> P.label "a hexadecimal integer"
+    run |> wholeIn 16 |> P.label "a hexadecimal integer"
 
 fun digitText chunk = charsToString (V.toArray (P.chunkToTokens chunk))
 
@@ -142,7 +160,9 @@ fun signBy neg = P.alt (P.mapTo (\x -> x) (C.char '+')) (P.mapTo neg (C.char '-'
 
 -- An optional sign in front of a number `p` parses, with `sc` allowed between
 -- the two: `signed sc decimal` reads `-12` and `+ 3`. For integers; floats
--- have `signedFloat`.
+-- have `signedFloat`. The sign is applied after `p`, so `Int`'s bottom,
+-- -9223372036854775808, is out of `signed sc decimal`'s reach: `decimal`
+-- stops at the top, one less.
 @pub fun signed (sc : Parser s a) (p : Parser s n) : Parser s n =
   signBy (\x -> 0 - x) |> lexeme sc |> P.option (\x -> x) |> P.keep p
 
@@ -157,16 +177,20 @@ fun byCode n =
   | Just c -> P.pure c
   | None -> P.fail "not a Unicode scalar value"
 
+-- The code hexadecimal digits write, or -1, which is no character, for one
+-- too large for an `Int`.
+fun codeOf ds = match digitsIn 16 ds with | Just n -> n | None -> 0 - 1
+
 -- `\x41`: two hexadecimal digits.
 fun hexEscape =
   let two = P.takeP "two hexadecimal digits" 2 in
-  two |> P.map (\ds -> charFromCode (digitsIn 16 ds)) |> P.skipThen (C.char 'x')
+  two |> P.map (\ds -> charFromCode (codeOf ds)) |> P.skipThen (C.char 'x')
 
 -- `\u{1F600}`: any number of them, in braces.
 fun unicodeEscape =
   let run = P.takeWhile1P "a hexadecimal digit" Ch.isHexDigit in
   let code = P.thenSkip run (C.char '}') in
-  P.skipThen (C.string "u{") (P.bind code (\ds -> byCode (digitsIn 16 ds)))
+  P.skipThen (C.string "u{") (P.bind code (\ds -> byCode (codeOf ds)))
 
 fun escapes =
   [
@@ -352,6 +376,17 @@ fun ok p text = P.runParser (P.thenSkip p P.eof) text
   let d = assertEq (ok binary "1011") (Ok 11) "binary" in
   let e = assertEq (ok (signed sc decimal) "- 7") (Ok (0 - 7)) "signed" in
   assertEq (ok (signed sc decimal) "+7") (Ok 7) "a plus sign"
+
+@test fun numbersPastAnIntFail () =
+  let a = assertEq (ok decimal "9223372036854775807") (Ok 9223372036854775807) "the top" in
+  let b = assertFalse (isOk (ok decimal "9223372036854775808")) "one past the top" in
+  let c = assertFalse (isOk (ok decimal "18446744073709551617")) "not 1" in
+  let d = assertEq (ok hexadecimal "7fffffffffffffff") (Ok 9223372036854775807) "hex top" in
+  let e = assertFalse (isOk (ok hexadecimal "10000000000000041")) "not 0x41" in
+  let f = assertFalse (isOk (ok octal "1000000000000000000000")) "octal past the top" in
+  let g = assertFalse (isOk (ok binary (S.concat "1" (S.repeat "0" 64)))) "binary past the top" in
+  let str = P.skipThen (C.char '"') (P.manyTill charLiteral (C.char '"')) in
+  assertFalse (isOk (ok str "\"\\u{10000000000000041}\"")) "an escape that wraps to `A`"
 
 @test fun floatsNeedAFractionOrAnExponent () =
   let a = assertEq (ok float "1.5") (Ok 1.5) "a fraction" in
