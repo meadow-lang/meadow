@@ -1215,6 +1215,28 @@ use Std.Fs (readToString)
 }
 
 #[test]
+fn a_procedural_macro_may_not_log() {
+    // A log line goes to standard error, beside the compiler's own
+    // diagnostics, and says when it was written.
+    let app = with_macro(
+        "log",
+        r#"
+use Std.Macro.TokenTree.*
+use Std.Log (info)
+
+@macro
+@pub fun noted ts = let u = info "expanding" in [Code "1"]
+"#,
+        "use Maker (noted!)\n\ndef result = noted!()\n",
+    );
+    let errs = build(&app).expect_err("it does not build");
+    assert!(
+        errs.iter().any(|e| e.contains("it performs `Log`")),
+        "{errs:?}"
+    );
+}
+
+#[test]
 fn a_procedural_macro_may_not_open_a_socket() {
     // A socket is the world outside as much as a file is, and one a build
     // opens can send what it is building anywhere.

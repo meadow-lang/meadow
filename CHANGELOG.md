@@ -554,6 +554,9 @@ last release is under _Unreleased_.
   perform `Fs` or `Process`. It could open sockets while a build ran: a
   build that depended on the network, and one that could send what it was
   building anywhere.
+- A procedural macro may not perform `Log`, for `Console`'s reason: its line
+  went to standard error beside the compiler's diagnostics, stamped with
+  when it was written. No macro in the repository logged.
 - `meadow types --json` (`meadow-types/1`) lists a record's constructor among
   its `refs` where it is built or matched, `Point { x = 1.0 }` and
   `Point { x }`, with the record's own id, `type:Point`: a record and its
