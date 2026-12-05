@@ -529,6 +529,16 @@ last release is under _Unreleased_.
 
 ### Fixed
 
+- `meadow types --json` (`meadow-types/1`) lists a record's constructor among
+  its `refs` where it is built or matched, `Point { x = 1.0 }` and
+  `Point { x }`, with the record's own id, `type:Point`: a record and its
+  constructor are one name. It left both out, though `calls` had the one
+  built, so an editor that renames a record by its refs renamed its type and
+  left every constructor behind as an unknown name. A type named through a
+  module, `G.Point` in a signature, is among the refs too, which it was not:
+  the ref spans `Point` alone, as `V.map`'s spans `map`, and so does a
+  constructor's, `G.Point { x = 1.0 }`.
+
 - Glade's scheduler, where threads meet sockets, sleeps and cancels:
   - A program that only reads and writes sockets is no longer now and then
     told it has deadlocked while it runs (#127). The scheduler counted the

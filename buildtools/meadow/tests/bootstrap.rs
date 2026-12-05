@@ -8033,6 +8033,96 @@ fun main () = println (x0 (mk ()))
         );
     }
 
+    /// A record's constructor is one name with the record, and has no id of
+    /// its own: where it is built or matched, `Point { x = a }` and
+    /// `Point { x, y }`, it is a use of `type:Point`, as the record's name in
+    /// a signature is -- and through a module's alias, `G.Point { .. }` and
+    /// `: G.Point`, a use spanning `Point` alone. All of these were left out
+    /// (the one built though it was a call's callee), and a record renamed
+    /// by its refs left its constructor behind as an unknown name.
+    #[test]
+    fn a_record_s_constructor_is_a_use_of_the_record_where_it_is_built_or_matched() {
+        let dir = meadow_scratch::scratch!("meadowboot-types-recctor-{}", std::process::id());
+        let point = |src: &str, piece: &str, offset: usize| {
+            let at = src.find(piece).unwrap_or_else(|| panic!("no `{piece}`")) + offset;
+            (at, at + "Point".len())
+        };
+        let points = |v: &Value, module: Value| -> BTreeMap<(usize, usize), Value> {
+            v["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["id"] == "type:Point")
+                .map(|r| {
+                    assert_eq!(r["module"], module, "{r}");
+                    (span_of(&r["span"]).unwrap(), r["type"].clone())
+                })
+                .collect()
+        };
+        let built = Value::from("{ x : Float, y : Float } -> Point");
+
+        let src = "\
+record Point = { x : Float, y : Float }
+fun make (a : Float) : Point = Point { x = a, y = 0.0 }
+fun pat (p : Point) : Float = match p with
+  | Point { x, y } -> x + y
+";
+        let path = package(&dir, "recs", src);
+        let v = types_of(&dir, &path);
+        assert!(
+            v["errors"].as_array().unwrap().is_empty(),
+            "{}",
+            v["errors"]
+        );
+        assert_eq!(
+            points(&v, Value::Null),
+            BTreeMap::from([
+                (point(src, ": Point =", 2), Value::Null),
+                (point(src, "Point { x = a", 0), built.clone()),
+                (point(src, "(p : Point)", 5), Value::Null),
+                (point(src, "Point { x, y }", 0), built.clone()),
+            ]),
+            "{}",
+            v["refs"]
+        );
+
+        // The same record, another module's, named through an alias.
+        let src = "\
+use Geo as G
+
+fun make (a : Float) : G.Point = G.Point { x = a, y = 0.0 }
+
+fun pat (p : G.Point) : Float =
+  match p with
+  | G.Point { x, y } -> x + y
+
+fun main () = println (pat (make 1.0))
+";
+        let path = package(&dir, "aliased", src);
+        std::fs::write(
+            path.with_file_name("Geo.mw"),
+            "@pub record Point = { x : Float, y : Float }\n",
+        )
+        .expect("a module");
+        let v = types_of(&dir, &path);
+        assert!(
+            v["errors"].as_array().unwrap().is_empty(),
+            "{}",
+            v["errors"]
+        );
+        assert_eq!(
+            points(&v, Value::from("aliased.Geo")),
+            BTreeMap::from([
+                (point(src, ": G.Point =", 4), Value::Null),
+                (point(src, "G.Point { x = a", 2), built.clone()),
+                (point(src, "(p : G.Point)", 7), Value::Null),
+                (point(src, "G.Point { x, y }", 2), built.clone()),
+            ]),
+            "{}",
+            v["refs"]
+        );
+    }
+
     /// A record built, updated or matched with a label its type does not
     /// have, with one twice, or -- built -- without one, is wrong, and each
     /// is said where it is: a label at the label, one left out at the

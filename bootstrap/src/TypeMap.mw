@@ -51,7 +51,13 @@
 --   written: `p.x`, `{ p | x = e }`, and the braces of its constructor,
 --   built or matched, `Point { x = 1.0 }` and `Point { x = a }`. A field
 --   given by its name alone, `Point { x }`, is a use of the field and, if
---   `x` is a declaration's, of that too: two refs over the same bytes.
+--   `x` is a declaration's, of that too: two refs over the same bytes. A
+--   record's constructor is one name with the record, and has no id of its
+--   own: where it is written, built or matched, `Point` in `Point { x = 1.0 }`
+--   and in `Point { x }`, is a use of the record, `type:Point`, whose
+--   `type` is the constructor's, `{ x : Float } -> Point`. A name written
+--   through a module, `V.map`, `G.Point` in a signature or in
+--   `G.Point { x = 1.0 }`, is a ref that spans the name alone.
 --   Where a declaration writes its own name is no use of it, and is not
 --   among them either. `id` is that declaration's, and
 --   `module` is `null` for one this file declares, or else the module that
@@ -1984,6 +1990,43 @@ fun recordSite (s : Study) (key : String) : Maybe (String, Int) =
          (\(i : Item) -> M.andThen siteOf (V.get s.renamed.binders i.id))
          (V.find (\(i : Item) -> i.kind == "t" and i.canon == canon) all)
 
+-- Whether `said` is `name` through a module, `G.Point` or `Std.Json.Json`:
+-- qualifiers, each a word, then the name.
+fun qualifiedAs (said : String) (name : String) : Bool =
+  let segs = S.split "." said in
+  V.len segs > 1
+    and V.last segs == Just name
+    and V.all
+      (\seg -> not (S.isEmpty seg) and not (S.contains " " seg) and not (S.contains "\n" seg))
+      segs
+
+-- Where each record's constructor is declared, by its binder: where the
+-- record is. The constructor has no site of its own -- `Scopes` declares it
+-- at none, which is how inference and lowering know it for a record's -- and
+-- it is one name with its type, so a use of it, `Point { x = 1.0 }` built or
+-- matched, is a use of the record, `type:Point`.
+fun recordCtorSites (s : Study) : HashMap Int (String, Int) =
+  let all =
+    V.append (V.concatMap (\(d : Declared) -> d.items) s.renamed.modules) s.renamed.depItems
+  in
+  let types =
+    V.foldl (\h (i : Item) -> if i.kind == "t" then H.insert i.canon i.id h else h) H.empty all
+  in V.foldl
+       (\h (i : Item) ->
+         let n = stringByteLength i.canon - stringByteLength i.name - 1 in
+         let nowhere =
+           M.unwrapOr False (M.map (\(b : Binder) -> b.site == "-") (V.get s.renamed.binders i.id))
+         in if i.kind != "c" or i.owner != i.name or M.isNone i.fields or not nowhere or n <= 0 then
+              h
+            else
+              (match M.andThen
+                 (\t -> M.andThen siteOf (V.get s.renamed.binders t))
+                 (H.lookup (stringSlice i.canon 0 n) types) with
+               | Just at -> H.insert i.id at h
+               | None -> h))
+       H.empty
+       all
+
 -- Each id another file's declarations have, by where its name starts, and
 -- the ids it has at all.
 fun idsIn (text : String) : (HashMap Int String, HashMap String Bool) =
@@ -2039,6 +2082,7 @@ fun refsOf
               (H.lookup at (fst x)))
           (H.lookup file theirs)
   in
+  let ctorSites = recordCtorSites s in
   -- A name's uses in the file, and where a handler names it: not where it
   -- is declared, which some binders count among their uses.
   let named =
@@ -2053,7 +2097,8 @@ fun refsOf
             (V.append b.uses (H.getOr [] bid w.ops))
         in if V.isEmpty uses then []
            else
-             match M.andThen (\site -> declOf (fst site) (snd site)) (siteOf b) with
+             let site = if H.member bid ctorSites then H.lookup bid ctorSites else siteOf b in
+             match M.andThen (\at -> declOf (fst at) (snd at)) site with
              | None -> []
              | Just (id, module) ->
                  V.concatMap
@@ -2068,6 +2113,10 @@ fun refsOf
                                  else if b.kind == "c" then H.lookup (from, to) w.ctors
                                  else None
                                in [(from, to, id, module, ty)])
+                            -- A type named through a module, `G.Point`: the
+                            -- name alone, as `V.map` is `map`.
+                            else if b.kind == "t" and qualifiedAs said b.name then
+                              [(to - stringByteLength b.name, to, id, module, None)]
                             else [])
                    uses)
       (V.range 0 (V.len s.renamed.binders))
