@@ -104,12 +104,16 @@ fun lookupField key fields =
 
 -- `Ok` of the value, or `Err` of a message saying at which byte offset and
 -- what went wrong there. `parseSpanned` gives the span of the text instead.
-@pub fun parse (text : String) : Result String Json =
+@pub fun parse (text : String) : Result String Json = parseUnder grammarDepth text
+
+-- `parse`, asking the grammar to explain text nested at most `most` deep:
+-- what the tests try the guard with, at depths every engine runs quickly.
+fun parseUnder (most : Int) (text : String) : Result String Json =
   match scan text with
   | Whole v -> Ok v
   | Stuck at deepest ->
       if notSpace text at then Err "at offset ${show at}: ${notSpaceMessage text at}"
-      else if tooNested text deepest then Err "at offset ${show at}: ${tooDeep}"
+      else if tooNested most text deepest then Err "at offset ${show at}: ${tooDeep most}"
       else
         (match P.runParser document text with
          | Ok v -> Ok v
@@ -118,11 +122,14 @@ fun lookupField key fields =
 -- `Ok` of the value, or `Err` of the span of the text the error is about and
 -- what went wrong there, for whoever shows it to point at.
 @pub fun parseSpanned (text : String) : Result ((Int, Int), String) Json =
+  parseSpannedUnder grammarDepth text
+
+fun parseSpannedUnder (most : Int) (text : String) : Result ((Int, Int), String) Json =
   match scan text with
   | Whole v -> Ok v
   | Stuck at deepest ->
       if notSpace text at then Err ((at, at + 1), notSpaceMessage text at)
-      else if tooNested text deepest then Err ((at, at), tooDeep)
+      else if tooNested most text deepest then Err ((at, at), tooDeep most)
       else P.parse document text
 
 -- How deeply nested text the grammar is asked to explain. It goes down a
@@ -137,8 +144,8 @@ fun grammarDepth : Int = 10000
 -- everything the grammar reads -- where they differ, the grammar could go on
 -- past where the scanner stopped -- and it counts each bracket the grammar
 -- could go down a level for, and some it never would.
-fun tooNested (s : String) (deepest : Int) : Bool =
-  deepest > grammarDepth or nesting s (stringByteLength s) 0 0 0 > grammarDepth
+fun tooNested (most : Int) (s : String) (deepest : Int) : Bool =
+  deepest > most or nesting s (stringByteLength s) 0 0 0 > most
 
 -- The most brackets open at once from `i` on, `depth` open there, outside
 -- strings: a closing bracket with none open counts for nothing.
@@ -161,8 +168,8 @@ fun stringEnd (s : String) (n : Int) (i : Int) : Int =
     (let c = byteAt s i in
      if c == 34 then i + 1 else if c == 92 then stringEnd s n (i + 2) else stringEnd s n (i + 1))
 
-fun tooDeep : String =
-  "not JSON, and nested more than ${show grammarDepth} deep, where only JSON is read"
+fun tooDeep (most : Int) : String =
+  "not JSON, and nested more than ${show most} deep, where only JSON is read"
 
 -- Whether the scanner stopped at a vertical tab or a form feed: white space
 -- to `Std.Char.isSpace`, but not to RFC 8259, whose white space is a space, a
@@ -958,43 +965,41 @@ fun lostAmong (n : Int) (s : Int) (lost : [String]) : [String] =
   let c = assertEq (renderIndented (Array [Int 1])) "[\n  1\n]" "one element" in
   assertEq (renderIndented (Object [("a", Int 1)])) "{\n  \"a\": 1\n}" "one field"
 
--- Nesting deeper than a stack holds calls for: read and written in loops, and
--- let go of a step at a time, on every runtime. Each on a thread of its own:
--- on Silo a thread's stack is a quarter of `main`'s, where tests run, and
--- these depths overflowed it when each level of the text was a call.
-fun onAThread (f : () -> a) = threadAwait (threadSpawn f)
-
+-- Nesting read and written in loops, and let go of a step at a time. Deep
+-- enough to show the shape, and shallow, since every engine runs these --
+-- the reference machines too, whose own recursion is the Rust stack's. The
+-- depths that overflowed a stack are run on Glade and Silo, by
+-- `buildtools/meadow/tests/json_depth.rs`.
 @test fun textNestedAsDeepAsYouLikeReadsAndWritesBack () =
-  let arrays = S.concat (S.repeat "[" 2000000) (S.repeat "]" 2000000) in
-  let a =
-    assertTrue (onAThread (\() -> render (parsed arrays) == arrays)) "two million arrays deep"
-  in
-  let objects = S.concat (S.repeat "{\"a\":" 200000) (S.concat "1" (S.repeat "}" 200000)) in
-  assertTrue (onAThread (\() -> render (parsed objects) == objects)) "and objects"
+  let arrays = S.concat (S.repeat "[" 1000) (S.repeat "]" 1000) in
+  let a = assertTrue (render (parsed arrays) == arrays) "arrays" in
+  let objects = S.concat (S.repeat "{\"a\":" 300) (S.concat "1" (S.repeat "}" 300)) in
+  assertTrue (render (parsed objects) == objects) "and objects"
 
+-- The guard before the grammar, tried at a depth of 100.
 @test fun deepTextThatIsNotJsonIsRefusedWhereItStops () =
-  let unclosed = S.repeat "[" 500000 in
+  let unclosed = S.repeat "[" 500 in
   let a =
-    match onAThread (\() -> parse unclosed) with
+    match parseUnder 100 unclosed with
     | Ok _ -> assertTrue False "it should fail"
-    | Err e -> assertEq e "at offset 500000: ${tooDeep}" "where the scanner stopped"
+    | Err e -> assertEq e "at offset 500: ${tooDeep 100}" "where the scanner stopped"
   in
   let b =
-    match onAThread (\() -> parseSpanned unclosed) with
+    match parseSpannedUnder 100 unclosed with
     | Ok _ -> assertTrue False "it should fail"
-    | Err (at, message) -> assertEq (at, message) ((500000, 500000), tooDeep) "and its span"
+    | Err (at, message) -> assertEq (at, message) ((500, 500), tooDeep 100) "and its span"
   in
   -- As deep as the grammar is asked to go, it still says what is wrong.
-  match onAThread (\() -> parse (S.repeat "[" grammarDepth)) with
+  match parseUnder 100 (S.repeat "[" 100) with
   | Ok _ -> assertTrue False "it should fail"
-  | Err e -> assertTrue (S.startsWith "at offset ${show grammarDepth}: unexpected" e) e
+  | Err e -> assertTrue (S.startsWith "at offset 100: unexpected" e) e
 
 -- A vertical tab or a form feed is not white space to JSON: refused, by the
 -- scanner at once and by the grammar, rather than read the slow way.
 @test fun onlyJsonsWhiteSpaceIsWhiteSpace () =
   let vt = charsToString #[charFromCode 11] in
   let ff = charsToString #[charFromCode 12] in
-  let body = S.concat "[" (S.repeat "1, " 300000) in
+  let body = S.concat "[" (S.repeat "1, " 3000) in
   let at = S.byteLength body + 1 in
   let a =
     match parse (S.concatAll [body, "1", vt, "]"]) with
@@ -1069,28 +1074,28 @@ fun indentedByJoining depth v =
        (V.all (\t -> renderIndented (parsed t) == indentedByJoining 0 (parsed t)) texts)
        "the same text, line for line"
 
--- Deep, its time grows with its text, which grows with the square of the
--- depth -- not with the depth times the text, as when each level copied what
--- was inside it: two thousand levels were half a minute then.
+-- Its text grows with the square of the depth, and its time with its text --
+-- not with the depth times the text, as when each level copied what was
+-- inside it.
 @test fun deepIndentedRenderingCostsItsText () =
-  let depth = 2000 in
+  let depth = 300 in
   let arrays = S.concat (S.repeat "[" depth) (S.repeat "]" depth) in
-  let text = onAThread (\() -> renderIndented (parsed arrays)) in
+  let text = renderIndented (parsed arrays) in
   let a = assertEq (S.byteLength text) (2 * depth * depth) "its length" in
   let b = assertTrue (S.startsWith "[\n  [\n    [\n      [" text) "its indent" in
-  assertTrue (onAThread (\() -> render (parsed text) == arrays)) "and it reads back"
+  assertTrue (render (parsed text) == arrays) "and it reads back"
 
 -- The depth the grammar would go to is counted over the whole text, not
 -- only as far as the scanner read.
 @test fun theDepthGuardCountsTheWholeText () =
-  let past = S.concat "[1 x" (S.repeat "[" 20000) in
+  let past = S.concat "[1 x" (S.repeat "[" 200) in
   let a =
-    match onAThread (\() -> parse past) with
+    match parseUnder 100 past with
     | Ok _ -> assertTrue False "it should fail"
-    | Err e -> assertEq e "at offset 3: ${tooDeep}" "brackets after the scanner stopped count"
+    | Err e -> assertEq e "at offset 3: ${tooDeep 100}" "brackets after the scanner stopped count"
   in
   -- Brackets in a string do not: the grammar says what is wrong.
-  let quoted = S.concatAll ["[\"", S.repeat "[" 20000, "\" x]"] in
-  match onAThread (\() -> parse quoted) with
+  let quoted = S.concatAll ["[\"", S.repeat "[" 200, "\" x]"] in
+  match parseUnder 100 quoted with
   | Ok _ -> assertTrue False "it should fail"
-  | Err e -> assertTrue (S.startsWith "at offset 20004: unexpected" e) e
+  | Err e -> assertTrue (S.startsWith "at offset 204: unexpected" e) e
