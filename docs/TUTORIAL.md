@@ -3797,7 +3797,9 @@ contract -- `abort message` stops the program where it is called: the message
 goes to standard error and it exits with status 1, on every engine. It never
 answers, so it fits where a value of any type is wanted, and it performs no
 effect, so no handler catches it. In a thread other than the first it fails
-that thread, and `await` of the thread fails with the message.
+that thread, and `await` of the thread fails with the message; in a thread
+nobody awaits, the message is not shown, so await it, or log from a
+`Thread.defer` release.
 
 #### Yield and Stream — generators
 

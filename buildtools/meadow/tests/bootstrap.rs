@@ -4500,9 +4500,11 @@ fn meadowboot_compiles_secure_bytes_for_each_runtime() {
 }
 
 /// `Std.Exn.abort` compiled by MeadowBoot: the program stops where it is
-/// called, with the message on standard error and status 1, on Glade's JIT,
-/// its executable and Silo; and a handler of `Entropy` answering the wrong
-/// count stops `secureInt` with it.
+/// called, with the message alone on standard error and status 1, on Glade's
+/// JIT, its executable, Silo and MeadowBoot's own CEK machine; in a thread
+/// (but on the CEK machine, which has none), `await` of it fails with the
+/// message; and a handler of `Entropy`
+/// answering the wrong count stops `secureInt` with it.
 #[test]
 fn meadowboot_compiles_abort_for_each_runtime() {
     let root = meadow_scratch::scratch!("meadowboot-abort-{}", std::process::id());
@@ -4525,10 +4527,20 @@ fn meadowboot_compiles_abort_for_each_runtime() {
          let n = 1 + abort \"stopped: on purpose\" in\n  \
          println \"after ${n}\"\n",
     );
+    let threaded = package(
+        "Threaded",
+        "use Std.Exn (abort)\nuse Std.Thread (spawn, await)\n\n\
+         fun main () =\n  \
+         let t = spawn (\\u -> 1 + abort \"in a thread\") in\n  \
+         let u = println \"before\" in\n  \
+         let r = await t in\n  \
+         println \"after ${r}\"\n",
+    );
     let wrong = package(
         "Wrong",
         "use Std.Random (Entropy, secureInt)\n\n\
          fun main () =\n  \
+         let u = println \"before\" in\n  \
          println (show (handle secureInt () with { secureBytes n k -> k #[1, 2, 3], return x -> x }))\n",
     );
     let run = |dir: &Path, flags: &[&str]| {
@@ -4546,32 +4558,33 @@ fn meadowboot_compiles_abort_for_each_runtime() {
             out.status.code(),
         )
     };
-    // The message is the line, as a runtime writes it -- or after `error: `,
-    // as MeadowBoot writes the failure of a run it hands the back end.
-    let said = |err: &str, message: &str| {
-        err.lines()
-            .any(|l| l == message || l.strip_prefix("error: ") == Some(message))
-    };
     for flags in [
         &["run", "--offline"][..],
         &["run", "--offline", "--release"],
         &["run", "--offline", "--runtime", "silo"],
+        &["run", "--offline", "--cek"],
     ] {
-        // What the build says comes first on standard output.
-        let (out, err, status) = run(&stops, flags);
-        assert_eq!(status, Some(1), "{flags:?}: {out}{err}");
-        assert!(out.ends_with("before\n"), "{flags:?}: {out}");
-        assert!(!out.contains("after"), "{flags:?}: {out}");
-        assert!(said(&err, "stopped: on purpose"), "{flags:?}: {err}");
-        let (out, err, status) = run(&wrong, flags);
-        assert_eq!(status, Some(1), "{flags:?}: {out}{err}");
-        assert!(
-            said(
-                &err,
-                "Random.secureInt: a handler of Entropy answered 3 bytes where 8 were asked for"
+        for (dir, message) in [
+            (&stops, "stopped: on purpose"),
+            (&threaded, "in a thread"),
+            (
+                &wrong,
+                "Random.secureInt: a handler of Entropy answered 3 bytes where 8 were asked for",
             ),
-            "{flags:?}: {err}"
-        );
+        ] {
+            // MeadowBoot's CEK machine has no threads yet: it says so, and
+            // that is not what this is about.
+            if flags.contains(&"--cek") && message == "in a thread" {
+                continue;
+            }
+            let (out, err, status) = run(dir, flags);
+            assert_eq!(status, Some(1), "{flags:?}: {out}{err}");
+            // What the build says comes first on standard output.
+            assert!(out.ends_with("before\n"), "{flags:?}: {out}{err}");
+            // The program's failure, as a runtime says it: not `error: `,
+            // which is the compiler's.
+            assert!(err.lines().any(|l| l == message), "{flags:?}: {err}");
+        }
     }
     let _ = std::fs::remove_dir_all(&root);
 }

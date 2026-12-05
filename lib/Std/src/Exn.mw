@@ -41,10 +41,19 @@ use Std.Bool (not)
 -- status 1, as at a failed assertion or an index out of bounds, on every
 -- engine. It never answers, so it fits where a value of any type is wanted,
 -- and it performs nothing: no handler can catch it, `toResult` and the rest
--- included, and a test that reaches it fails. In a thread other than the first
--- it fails that thread, as any runtime failure does, and whoever awaits the
--- thread fails with the message. For a failure something should be able to
--- recover from, `raise` or a `Result`.
+-- included, and a test that reaches it fails. For a failure something should
+-- be able to recover from, `raise` or a `Result`.
+--
+-- Where the program is not the whole story:
+--
+-- - In a thread other than the first it fails only that thread, as any
+--   runtime failure does, and `await` of the thread fails with the message.
+--   In a thread nobody awaits, the message is not shown and the program goes
+--   on: await it, or log from a `Thread.defer` release.
+-- - In a function a library `@export`s, it ends only that call: C gets zero
+--   back, the message goes to standard error, and `Std.Ffi.failure` says it.
+-- - A top-level `def x = abort "..."` fires when `x` is first read, and never
+--   if nothing reads it.
 @pub fun abort (message : String) : a = _primAbort message
 
 -- --- handling ----------------------------------------------------------------
@@ -86,7 +95,7 @@ use Std.Bool (not)
 
 -- An effect operation has to declare a result type, so `throw` claims `()` --
 -- but no handler in this module resumes it, so the value is never produced.
--- `absurd` bridges that: it has type `a -> b`, which lets `ofResult` claim the
+-- `absurd` bridges that: it has type `() -> b`, which lets `ofResult` claim the
 -- element type instead of `()`. It is only reachable if a handler resumes a
 -- `throw`, and then it fails loudly rather than quietly returning nonsense.
 fun absurd () = abort "Std.Exn: a handler resumed a `throw`, which has no value to come back with"

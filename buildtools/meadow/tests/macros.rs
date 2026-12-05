@@ -1215,6 +1215,32 @@ use Std.Fs (readToString)
 }
 
 #[test]
+fn a_procedural_macro_that_aborts_fails_the_build_and_is_not_kept() {
+    // `abort` performs nothing, so the sandbox lets it through; what it does
+    // is stop the macro's run, which fails the build with its message -- and
+    // nothing is kept as its answer: a second build fails the same way,
+    // rather than build from something cached.
+    let app = with_macro(
+        "aborts",
+        r#"
+use Std.Macro (TokenTree)
+use Std.Exn (abort)
+
+@macro
+@pub fun refuse (ts : [TokenTree]) : [TokenTree] = abort "the macro gave up"
+"#,
+        "use Maker (refuse!)\n\ndef result = refuse!()\n",
+    );
+    for round in ["first", "second"] {
+        let errs = build(&app).expect_err("it does not build");
+        assert!(
+            errs.iter().any(|e| e.contains("the macro gave up")),
+            "{round}: {errs:?}"
+        );
+    }
+}
+
+#[test]
 fn a_procedural_macro_may_not_log() {
     // A log line goes to standard error, beside the compiler's own
     // diagnostics, and says when it was written.

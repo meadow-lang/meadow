@@ -79,7 +79,8 @@ fn abort_in_a_thread_fails_that_thread_and_whoever_awaits_it() {
          println \"after ${r}\"\n",
     );
     // Nobody awaits it: the thread fails and the program goes on, as it does
-    // when a thread's `secureBytes` refuses a count.
+    // when a thread's `secureBytes` refuses a count -- and the message is not
+    // shown, on any engine.
     let alone = package(
         "Alone",
         "use Std.Exn (abort)\nuse Std.Thread (spawn)\nuse Std.Time (sleep)\n\n\
@@ -96,6 +97,7 @@ fn abort_in_a_thread_fails_that_thread_and_whoever_awaits_it() {
         let (out, err, status) = run(&alone, engine);
         assert_eq!(status, Some(0), "{engine:?}: {out}{err}");
         assert_eq!(out, "main went on\n", "{engine:?}: {err}");
+        assert!(!err.contains("in a thread"), "{engine:?}: {err}");
     }
 }
 
@@ -109,7 +111,7 @@ fn no_handler_catches_abort() {
          fun main () =\n  \
          println \"${toResult (\\u -> if False then raise \"caught\" else abort \"no catching this\" + 1):?}\"\n",
     );
-    for engine in [&["--backend", "vm"][..], &["--runtime", "silo"]] {
+    for engine in ENGINES {
         let (out, err, status) = run(&dir, engine);
         assert_eq!(status, Some(1), "{engine:?}: {out}{err}");
         assert_eq!(out, "", "{engine:?}: {err}");
@@ -118,4 +120,68 @@ fn no_handler_catches_abort() {
             "{engine:?}: {err}"
         );
     }
+}
+
+/// What a test of `program` says on every engine: its status, its whole
+/// standard output, and the one line its standard error must have, if any.
+fn says(name: &str, program: &str, status: i32, out: &str, err_line: Option<&str>) {
+    let dir = package(name, program);
+    for engine in ENGINES {
+        let (said, err, code) = run(&dir, engine);
+        assert_eq!(code, Some(status), "{engine:?}: {said}{err}");
+        assert_eq!(said, out, "{engine:?}: {err}");
+        if let Some(line) = err_line {
+            assert!(err.lines().any(|l| l == line), "{engine:?}: {err}");
+        }
+    }
+}
+
+#[test]
+fn abort_in_a_transaction_commits_nothing() {
+    // The thread fails inside `atomically`: what it wrote is never committed,
+    // and another thread still reads the `TVar` as it was.
+    says(
+        "Txn",
+        "use Std.Exn (abort)\n\
+         use Std.Stm (newTVarIO, writeTVar, readTVarIO, atomically)\n\
+         use Std.Thread (spawn)\nuse Std.Time (sleep)\n\n\
+         fun main () =\n  \
+         let tv = newTVarIO 0 in\n  \
+         let t = spawn (\\u -> atomically (\\v -> let w = writeTVar tv 1 in abort \"mid-transaction\")) in\n  \
+         let s = sleep 100 in\n  \
+         println \"${readTVarIO tv}\"\n",
+        0,
+        "0\n",
+        None,
+    );
+}
+
+#[test]
+fn abort_in_a_release_stops_the_program_after_the_body() {
+    says(
+        "Released",
+        "use Std.Exn (abort)\nuse Std.Thread (defer)\n\n\
+         fun main () =\n  \
+         let u = defer (\\v -> abort \"in a release\") in\n  \
+         println \"body done\"\n",
+        1,
+        "body done\n",
+        Some("in a release"),
+    );
+}
+
+#[test]
+fn a_top_level_abort_fires_when_it_is_read_and_never_if_it_is_not() {
+    says(
+        "Lazy",
+        "use Std.Exn (abort)\n\n\
+         def never : Int = abort \"never read\"\n\n\
+         def once : Int = abort \"read at last\"\n\n\
+         fun main () =\n  \
+         let u = println \"before\" in\n  \
+         println \"${once + 1}\"\n",
+        1,
+        "before\n",
+        Some("read at last"),
+    );
 }

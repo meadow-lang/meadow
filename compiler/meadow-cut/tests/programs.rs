@@ -300,16 +300,22 @@ fn fails(text: &str) -> String {
     }
 }
 
-/// `prim abort` stops the program with its message, whatever comes after.
+/// `prim abort` stops the program with its message, whatever comes after:
+/// in the reference interpreter, and lowered, on the AxCut machine.
 #[test]
 fn abort_stops_with_its_message() {
-    let said = fails(&format!(
+    let text = format!(
         "cut 0\nentry t:Main/main\nanswer str\n{CONSOLE}\n\
          def t:Main/main (; k: ptr) =\n  \
          perform idyll:Prelude/Console.putStr(\"before\\n\"; μ̃ u: unit.\n    \
          prim abort(\"stopped: on purpose\"; μ̃ s: str. <s | k>))\n"
-    ));
-    assert_eq!(said, "stopped: on purpose");
+    );
+    assert_eq!(fails(&text), "stopped: on purpose");
+    let lowered = meadow_cut::lower::lower(&parse(&text).unwrap()).expect("it lowers");
+    match meadow_axcut::machine::Machine::run(&lowered, 100_000_000) {
+        Err(e) => assert_eq!(e.msg, "stopped: on purpose", "the AxCut machine"),
+        Ok(v) => panic!("the AxCut machine ran to the end: {v}"),
+    }
 }
 
 /// `Entropy.secureBytes` is answered from the operating system, as every

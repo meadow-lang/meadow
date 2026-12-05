@@ -212,7 +212,10 @@ last release is under _Unreleased_.
   any type is wanted, and it performs no effect, so no handler catches it
   and its callers' types say nothing of it. In a thread other than the
   first it fails that thread, as any runtime failure does, and `await` of
-  the thread fails with the message. It is the primitive `_primAbort`.
+  the thread fails with the message; in a thread nobody awaits, the message
+  is not shown, so await it, or log from a `Thread.defer` release. In a
+  function a library `@export`s it ends that call, and `Std.Ffi.failure`
+  says why. It is the primitive `_primAbort`.
   `Std.Exn`'s own unreachable case, a handler resuming a `throw`, now stops
   with it, saying so, where it indexed an empty array.
 - `Std.Random.secureBytes n`: `n` bytes from the operating system's
@@ -220,22 +223,21 @@ last release is under _Unreleased_.
   `getentropy` on macOS, `BCryptGenRandom` on Windows), for keys, nonces,
   salts, session ids, CSRF tokens and a WebSocket's mask keys, which
   `Std.Random`'s SplitMix64 must never make. `secureToken n` is them as
-  `2 * n` hex digits, `secureInt ()` a secure `Int`, and `secureBetween lo
-  hi` one from `lo` to `hi` (exclusive) with no bias toward either end. They
-  perform `Entropy`, an effect of their own and not an operation of
-  `Random`, so `withSeed`, `withSeedFrom` and any deterministic handler of
-  `Random` leave them alone: they go on answering fresh bytes inside one.
-  `Entropy` is in `Std.Eff`, every runtime answers it (Glade's VM, JIT and
-  native code, Silo, the CEK machine, and Cut's reference interpreter), and
-  MeadowBoot compiles it as the Rust compiler does. A procedural macro may
-  not perform it, since what a macro makes is compiled into the program. A
-  program may handle `Entropy` itself, to repeat a test say, and then
-  answers for the security of what its handler gives; `secureToken`,
-  `secureInt` and `secureBetween` stop the program with `Std.Exn.abort` if a
-  handler answers a different number of bytes than they asked for. A negative count, or one
-  past a mebibyte, stops the program, as does an operating system that
-  cannot answer: a program that asked for a secret does not carry on
-  without one.
+  `2 * n` hex digits, `secureInt ()` a secure `Int`, and `secureBetween lo hi`
+  one from `lo` to `hi` (exclusive) with no bias toward either end. They
+  perform `Entropy`, an effect of their own and not an operation of `Random`,
+  so `withSeed`, `withSeedFrom` and any deterministic handler of `Random`
+  leave them alone: they go on answering fresh bytes inside one. `Entropy` is
+  in `Std.Eff`, every runtime answers it (Glade's VM, JIT and native code,
+  Silo, the CEK machine, and Cut's reference interpreter), and MeadowBoot
+  compiles it as the Rust compiler does. A procedural macro may not perform
+  it, since what a macro makes is compiled into the program. A program may
+  handle `Entropy` itself, to repeat a test say, and then answers for the
+  security of what its handler gives; `secureToken`, `secureInt` and
+  `secureBetween` stop the program with `Std.Exn.abort` if a handler answers a
+  different number of bytes than they asked for. A negative count, or one past
+  a mebibyte, stops the program, as does an operating system that cannot
+  answer: a program that asked for a secret does not carry on without one.
 - `meadowup vscode [meadow|idyll] [--theme]` sets up VS Code for a language:
   its toolchain, which has the language server in it, if it is not installed,
   then the extension from the release that toolchain came from (or the
