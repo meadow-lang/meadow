@@ -32,6 +32,7 @@ use Lingua.Lang.Meta.*
 use Lingua.Diagnostic (Diagnostic, Severity, whereAt, message)
 use Lingua.Diagnostic.Diagnostic.*
 use Lingua.Make (Given, unitImports, unitDir, unitSources)
+use Lingua.Make.Given.*
 use MeadowBoot.Compiler (
   Interface, Study, studyUnitOf, studyDatabase, studyCore, hostOs, givenUnits, compilerFiles,
   setCompilerSource
@@ -77,6 +78,7 @@ use MeadowBoot.Types (
   Arena, newArena, fresh, freshQuantifiers, substBound, snapshot, rollback, unify, func
 )
 use Std.Char as C
+use MeadowBoot.Paint (errorLine, runUncoloured)
 
 lsp! {
   pub Server "meadow" for Editor
@@ -154,7 +156,11 @@ record Loaded = {
 fun keyOf (path : String) : String = S.toLower (Path.normalize (S.join "/" (S.split "\\" path)))
 
 -- The document the editor opened as `file`, at `uri`: the package around it
--- is loaded, if it is in one that is not yet.
+-- is loaded, if it is in one that is not yet. A document is a module of
+-- its package if the package was built from it, or if it is a source under
+-- the package's `src/` that is not on the disk yet -- a new file the editor
+-- has not saved, studied as the module its path names, with what the
+-- package depends on (`withHeld`).
 fun openedAt (ed : Editor) (file : Int) (uri : String) =
   let path = absolute (pathOf uri) in
   let inPackage =
@@ -165,7 +171,8 @@ fun openedAt (ed : Editor) (file : Int) (uri : String) =
          | Just (l : Loaded) ->
              (match l.given with
               | Ok g ->
-                  if V.any (\x -> keyOf (fst x) == keyOf path) (unitSources g) then Just root
+                  if V.any (\x -> keyOf (fst x) == keyOf path) (unitSources g)
+                    or isSourceIn root path then Just root
                   else None
               | Err _ -> Just root)
          | None -> None)
@@ -196,7 +203,7 @@ fun load (ed : Editor) (root : String) =
   else
     -- The build is another run of this program: what it says goes to it,
     -- and not to the editor.
-    let built = Proc.run (Proc.currentExe ()) ["units", root] in
+    let built = runUncoloured (Proc.currentExe ()) ["units", root] in
     let given = givenUnits "debug" root root in
     setRef ed.loaded (H.insert (keyOf root) (Loaded { root, given }) (getRef ed.loaded))
 
@@ -323,8 +330,6 @@ fun studied (ed : Editor) (g : Given Interface) = studiedOver ed g None
 
 -- The same, but that the file `over` names, if any, holds the text it gives.
 fun studiedOver (ed : Editor) (g : Given Interface) (over : Maybe (String, String)) =
-  let db = studyDatabase g in
-  let files = compilerFiles db 0 in
   let held = V.map (\(d : Doc) -> (d.known, d.text)) (H.values (getRef ed.docs)) in
   let texts =
     match over with
@@ -332,6 +337,8 @@ fun studiedOver (ed : Editor) (g : Given Interface) (over : Maybe (String, Strin
         V.pushBack (V.filter (\x -> keyOf (fst x) != keyOf known) held) (known, text)
     | None -> held
   in
+  let db = studyDatabase (withHeld g texts) in
+  let files = compilerFiles db 0 in
   let u =
     V.foldl
       (\acc x ->
@@ -341,6 +348,49 @@ fun studiedOver (ed : Editor) (g : Given Interface) (over : Maybe (String, Strin
       ()
       texts
   in studyUnitOf db (V.map snd (unitImports g)) (V.map fst (unitImports g))
+
+-- Where `path` is under the `src/` of the package at `root`, as `path`
+-- spells it, if it is a source the package's build would read there, on
+-- the disk or not: what `Unit.under` lists -- a file ending in `.mw`,
+-- written so, in no directory named `target`. The directory it is under
+-- is found as the disk finds it, without telling `C:` from `c:`.
+fun sourceUnder (root : String) (path : String) : Maybe String =
+  let src = keyOf (Path.join root "src") in
+  -- `path` as `keyOf` has it before it is lowered, so that `src` is as
+  -- many bytes of it as of its key.
+  let p = Path.normalize (S.join "/" (S.split "\\" path)) in
+  if S.endsWith ".mw" p and S.startsWith (src ++ "/") (S.toLower p) then
+    (let rest = S.drop p (stringByteLength src + 1) in
+     let segs = S.split "/" rest in
+     if V.elem "target" (V.take segs (V.len segs - 1)) then None else Just rest)
+  else None
+
+-- Whether `path` is a source of the package at `root` (`sourceUnder`).
+fun isSourceIn (root : String) (path : String) : Bool = M.isSome (sourceUnder root path)
+
+-- Unit `g` with each of `texts` -- the files the editor holds, by path --
+-- that is a source of it but not one it was built from among its sources:
+-- a file not yet on the disk is a module of its package as one saved is,
+-- named by its path and studied with what the package depends on, not
+-- alone. Its path is the unit's directory as the unit spells it and the
+-- rest as the editor does, which is what its module is named from: an
+-- editor that writes the drive or a directory above `src/` otherwise
+-- names the same module.
+fun withHeld (g : Given Interface) (texts : [(String, String)]) : Given Interface =
+  let built = V.map (\x -> keyOf (fst x)) (unitSources g) in
+  let added =
+    V.foldl
+      (\acc x ->
+        match sourceUnder (unitDir g) (fst x) with
+        | Just rest ->
+            if V.elem (keyOf (fst x)) built or V.any (\y -> keyOf (fst y) == keyOf (fst x)) acc then
+              acc
+            else V.pushBack acc (Path.joinAll [unitDir g, "src", rest], snd x)
+        | None -> acc)
+      []
+      texts
+  in if V.isEmpty added then g
+     else match g with | Given dir sources imports out -> Given dir (V.append sources added) imports out
 
 -- --- one document, as the requests read it -----------------------------------
 
@@ -1846,7 +1896,7 @@ fun definitionAround (v : View) (p : CoreProgram) (offset : Int) : Maybe Int =
 -- study answers for all of them.
 @pub fun checkPaths (paths : [String]) =
   match V.find (\p -> not (exists p)) paths with
-  | Just p -> (let u = writeError "error: ${plainPath p}: no such file or directory\n" in 2)
+  | Just p -> (let u = writeError (errorLine "${plainPath p}: no such file or directory") in 2)
   | None ->
       let files = V.concatMap sourcesUnder paths in
       let ed = newEditor () in

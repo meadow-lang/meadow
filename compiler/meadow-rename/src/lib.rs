@@ -4425,13 +4425,17 @@ impl Resolver {
         order: &[InternedString],
     ) -> hir::LExpr {
         let mut provided: HashMap<InternedString, &ast::LExpr> = HashMap::new();
+        // The first of a label written twice is the one kept, the second
+        // said to be wrong.
         for (label, val) in fields {
-            if provided.insert(*label.value(), val).is_some() {
+            if provided.contains_key(label.value()) {
                 self.error(
                     format!("field `{}` given twice", label.value()),
                     "duplicate field".to_string(),
                     label.span,
                 );
+            } else {
+                provided.insert(*label.value(), val);
             }
         }
         let mut exprs = Vec::with_capacity(order.len());
@@ -4451,13 +4455,7 @@ impl Resolver {
                 }
             }
         }
-        for extra in provided.keys() {
-            self.error(
-                format!("`{}` has no field `{extra}`", bare_ctor(name)),
-                "unknown field".to_string(),
-                name_span,
-            );
-        }
+        self.unknown_fields(name, fields.iter().map(|(l, _)| l), order);
         // Where each field written is among the declared ones, in the order
         // written: what they are evaluated in.
         let mut written: Vec<u32> = Vec::with_capacity(fields.len());
@@ -4477,6 +4475,29 @@ impl Resolver {
         built
     }
 
+    /// Each label a constructor's braces write that it does not declare, in
+    /// the order written and once each, said where the label is.
+    fn unknown_fields<'l>(
+        &mut self,
+        name: InternedString,
+        labels: impl Iterator<Item = &'l ast::Ident>,
+        order: &[InternedString],
+    ) {
+        let mut said: Vec<InternedString> = Vec::new();
+        for label in labels {
+            let l = *label.value();
+            if order.contains(&l) || said.contains(&l) {
+                continue;
+            }
+            said.push(l);
+            self.error(
+                format!("`{}` has no field `{l}`", bare_ctor(name)),
+                "unknown field".to_string(),
+                label.span,
+            );
+        }
+    }
+
     fn resolve_named_ctor_pat(
         &mut self,
         span: Span,
@@ -4486,13 +4507,17 @@ impl Resolver {
         order: &[InternedString],
     ) -> hir::LPat {
         let mut provided: HashMap<InternedString, &ast::LPat> = HashMap::new();
+        // The first of a label written twice is the one kept, the second
+        // said to be wrong.
         for (label, p) in fields {
-            if provided.insert(*label.value(), p).is_some() {
+            if provided.contains_key(label.value()) {
                 self.error(
                     format!("field `{}` bound twice", label.value()),
                     "duplicate field".to_string(),
                     label.span,
                 );
+            } else {
+                provided.insert(*label.value(), p);
             }
         }
         let mut pats = Vec::with_capacity(order.len());
@@ -4502,13 +4527,7 @@ impl Resolver {
                 None => pats.push(self.node(hir::Pat::Wildcard, span)),
             }
         }
-        for extra in provided.keys() {
-            self.error(
-                format!("`{}` has no field `{extra}`", bare_ctor(name)),
-                "unknown field".to_string(),
-                name_span,
-            );
-        }
+        self.unknown_fields(name, fields.iter().map(|(l, _)| l), order);
         let label = self.node(name, name_span);
         self.node(hir::Pat::Cons(label, pats), span)
     }

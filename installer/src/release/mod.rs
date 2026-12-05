@@ -334,6 +334,24 @@ pub trait Releases {
         asset: &str,
         progress: &mut dyn FnMut(Download),
     ) -> Result<Scratch, String>;
+
+    /// Download `asset` of the release `tag` of `repo` without unpacking
+    /// it: a VS Code extension, which is a file of its own and not an
+    /// archive of a toolchain. Answering the directory it was put in,
+    /// removed when it is dropped, and the file in it. Releases that hold
+    /// only toolchains, as a test's may, have none to give.
+    fn download(
+        &self,
+        repo: &str,
+        tag: &str,
+        asset: &str,
+        progress: &mut dyn FnMut(Download),
+    ) -> Result<(Scratch, PathBuf), String> {
+        let _ = progress;
+        Err(format!(
+            "{asset} of the {tag} release of {repo} cannot be downloaded from here"
+        ))
+    }
 }
 
 /// Releases on GitHub, through `curl` and `tar`, downloaded into the
@@ -414,6 +432,19 @@ impl Releases for GitHub {
         let cancel = self.cancel.as_deref();
         fetch(repo, tag, asset, &self.home, cancel, progress).map(|(dir, _)| dir)
     }
+
+    fn download(
+        &self,
+        repo: &str,
+        tag: &str,
+        asset: &str,
+        progress: &mut dyn FnMut(Download),
+    ) -> Result<(Scratch, PathBuf), String> {
+        let cancel = self.cancel.as_deref();
+        let max = Some(MAX_FILE);
+        download(repo, tag, asset, &self.home, max, cancel, progress)
+            .map(|(dir, file, _)| (dir, file))
+    }
 }
 
 /// Download and unpack `asset` of the release `repo` published as `tag`,
@@ -433,6 +464,30 @@ pub fn fetch(
     cancel: Option<&AtomicBool>,
     progress: &mut dyn FnMut(Download),
 ) -> Result<(Scratch, u64), String> {
+    let (dir, archive, fetched) = download(repo, tag, asset, home, None, cancel, progress)?;
+    open(&archive, &dir)?;
+    // What is installed is looked for by name under `dir`; the archive
+    // itself is not part of what it holds.
+    let _ = std::fs::remove_file(&archive);
+    Ok((dir, fetched))
+}
+
+/// Download `asset` of the release `repo` published as `tag` into a new
+/// directory of its own in `home`'s scratch directory, and leave it as it
+/// came: answering the directory -- removed when it is dropped, so a
+/// failed download takes its partial file with it -- the file, and how
+/// many bytes were fetched. What [`fetch`] unpacks, and how a VS Code
+/// extension is fetched: over HTTPS alone, as everything here is. With
+/// `max`, a file larger than that many bytes is given up on.
+pub fn download(
+    repo: &str,
+    tag: &str,
+    asset: &str,
+    home: &Path,
+    max: Option<u64>,
+    cancel: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(Download),
+) -> Result<(Scratch, PathBuf, u64), String> {
     if !valid_tag(tag) {
         return Err(format!("`{tag}` is not a release tag"));
     }
@@ -446,10 +501,12 @@ pub fn fetch(
     let archive = dir.join(asset);
 
     let total = content_length(&url, cancel);
-    let mut child = curl_https()?
-        .arg("-o")
-        .arg(&archive)
-        .arg(&url)
+    if let (Some(max), Some(total)) = (max, total)
+        && total > max
+    {
+        return Err(too_big(asset, max));
+    }
+    let mut child = download_command(&archive, &url, max)?
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -468,7 +525,14 @@ pub fn fetch(
                 return Err(format!("the download of {asset} was stopped"));
             }
             Ok(None) => {
-                progress(Download::Got(grown()));
+                let got = grown();
+                if let Err(e) = within(asset, max, got) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    progress(Download::Abandoned);
+                    return Err(e);
+                }
+                progress(Download::Got(got));
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
@@ -484,30 +548,96 @@ pub fn fetch(
             let _ = err.read_to_string(&mut said);
         }
         let said = redact(said.trim(), None);
-        let said = said.as_str();
-        // Only a 404 says the file is not there; anything else is the
-        // network, or GitHub, and says nothing of what the release has.
-        if said.is_empty() || said.contains("error: 404") {
-            return Err(format!(
-                "no build of {tag} for this machine in {repo}.\n\
-                 Looked for {asset}{}",
-                match said {
-                    "" => String::new(),
-                    s => format!(" ({s})"),
-                }
-            ));
-        }
-        return Err(format!(
-            "could not download {asset} of the {tag} release of {repo}: {said}"
-        ));
+        return Err(curl_failed(&status, &said, repo, tag, asset));
     }
-    let fetched = grown();
+    // Once more now it is done: what arrived between the last look and the
+    // end, from a `curl` that did not know the length ahead, and so could
+    // not hold it to `--max-filesize`.
+    let fetched = finished(asset, max, &archive).inspect_err(|_| progress(Download::Abandoned))?;
     progress(Download::Finished(fetched));
-    open(&archive, &dir)?;
-    // What is installed is looked for by name under `dir`; the archive
-    // itself is not part of what it holds.
-    let _ = std::fs::remove_file(&archive);
-    Ok((dir, fetched))
+    Ok((dir, archive, fetched))
+}
+
+/// What a failed download of `asset` says, from what ended `curl` -- a
+/// signal, or an exit code -- and what it `said` on its standard error.
+fn failed_download(signal: Option<i32>, said: &str, repo: &str, tag: &str, asset: &str) -> String {
+    // Ended by a signal -- Ctrl-C, which reaches it as it reaches this --
+    // it says nothing, and that says nothing of what the release has.
+    if let Some(s) = signal {
+        return format!("the download of {asset} was stopped (curl ended by signal {s})");
+    }
+    // Only a 404 says the file is not there; anything else is the
+    // network, or GitHub, and says nothing of what the release has.
+    if said.is_empty() || said.contains("error: 404") {
+        return format!(
+            "no build of {tag} for this machine in {repo}.\n\
+             Looked for {asset}{}",
+            match said {
+                "" => String::new(),
+                s => format!(" ({s})"),
+            }
+        );
+    }
+    format!("could not download {asset} of the {tag} release of {repo}: {said}")
+}
+
+/// What a download whose `curl` ended as `status` says: by what ended it.
+fn curl_failed(
+    status: &std::process::ExitStatus,
+    said: &str,
+    repo: &str,
+    tag: &str,
+    asset: &str,
+) -> String {
+    failed_download(signal_of(status), said, repo, tag, asset)
+}
+
+/// The signal that ended a program, where one did.
+#[cfg(unix)]
+fn signal_of(status: &std::process::ExitStatus) -> Option<i32> {
+    std::os::unix::process::ExitStatusExt::signal(status)
+}
+
+#[cfg(not(unix))]
+fn signal_of(_status: &std::process::ExitStatus) -> Option<i32> {
+    None
+}
+
+/// Whether `got` bytes of `asset` are within `max`.
+fn within(asset: &str, max: Option<u64>, got: u64) -> Result<(), String> {
+    match max {
+        Some(m) if got > m => Err(too_big(asset, m)),
+        _ => Ok(()),
+    }
+}
+
+/// How long the `file` downloaded as `asset` is, if it is within `max`.
+fn finished(asset: &str, max: Option<u64>, file: &Path) -> Result<u64, String> {
+    let got = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+    within(asset, max, got)?;
+    Ok(got)
+}
+
+/// The most a file fetched with [`Releases::download`] may be: a VS Code
+/// extension is under a megabyte.
+pub const MAX_FILE: u64 = 100 * 1024 * 1024;
+
+fn too_big(asset: &str, max: u64) -> String {
+    format!(
+        "{asset} is larger than {}, which no release's is, so it was not downloaded",
+        crate::ui::size(max)
+    )
+}
+
+/// `curl` to fetch `url` into `file`; with `max`, told to refuse a file
+/// larger than that, as well as being watched for one.
+fn download_command(file: &Path, url: &str, max: Option<u64>) -> Result<Command, String> {
+    let mut curl = curl_https()?;
+    if let Some(max) = max {
+        curl.arg("--max-filesize").arg(max.to_string());
+    }
+    curl.arg("-o").arg(file).arg(url);
+    Ok(curl)
 }
 
 /// Unpack the downloaded `archive` into `dir`, and refuse what it held
@@ -1148,6 +1278,82 @@ mod tests {
         let out = output(child, None).unwrap();
         assert!(out.status.success());
         assert!(out.stdout.len() > 100_000, "{}", out.stdout.len());
+    }
+
+    #[test]
+    fn a_file_downloaded_on_its_own_is_held_to_a_size() {
+        let args = |max| -> Vec<String> {
+            download_command(Path::new("x.vsix"), "https://example.com/x.vsix", max)
+                .unwrap()
+                .get_args()
+                .map(|a| a.to_string_lossy().to_string())
+                .collect()
+        };
+        let capped = args(Some(MAX_FILE));
+        assert!(
+            capped
+                .windows(2)
+                .any(|w| w == ["--max-filesize", &MAX_FILE.to_string()]),
+            "{capped:?}"
+        );
+        assert_eq!(capped.last().unwrap(), "https://example.com/x.vsix");
+        // A toolchain's archive is not.
+        assert!(!args(None).iter().any(|a| a == "--max-filesize"));
+        assert!(too_big("x.vsix", MAX_FILE).contains("100.0 MiB"));
+    }
+
+    #[test]
+    fn a_file_that_ended_up_too_large_is_refused_once_it_is_done() {
+        // As a `curl` that was not told the length leaves it, the last of it
+        // arriving after the last look at it.
+        let dir = crate::scratch_dir("meadowup-too-large").unwrap();
+        let file = dir.join("x.vsix");
+        std::fs::write(&file, [0u8; 2048]).unwrap();
+        let e = finished("x.vsix", Some(1024), &file).unwrap_err();
+        assert!(e.contains("x.vsix is larger than 1.0 KiB"), "{e}");
+        assert_eq!(finished("x.vsix", Some(4096), &file), Ok(2048));
+        assert_eq!(finished("x.vsix", None, &file), Ok(2048));
+        // At the limit is within it; a byte over is not.
+        assert_eq!(finished("x.vsix", Some(2048), &file), Ok(2048));
+        std::fs::write(&file, [0u8; 2049]).unwrap();
+        assert!(finished("x.vsix", Some(2048), &file).is_err());
+    }
+
+    #[test]
+    fn a_download_ended_by_a_signal_is_stopped_not_missing() {
+        let (repo, tag, asset) = ("meadow-lang/meadow", "v0.4.0", "meadow-0.4.0.vsix");
+        // Ctrl-C ends curl saying nothing, which is not a 404.
+        let said = failed_download(Some(2), "", repo, tag, asset);
+        assert!(said.contains("was stopped"), "{said}");
+        assert!(!said.contains("no build"), "{said}");
+        let said = failed_download(None, "", repo, tag, asset);
+        assert!(said.contains("no build of v0.4.0"), "{said}");
+        let said = failed_download(None, "curl: (6) Could not resolve host", repo, tag, asset);
+        assert!(said.contains("could not download"), "{said}");
+    }
+
+    #[test]
+    fn how_curl_ended_is_what_a_failed_download_says() {
+        let (repo, tag, asset) = ("meadow-lang/meadow", "v0.4.0", "meadow-0.4.0.vsix");
+        // A program that exits with an error says nothing of a signal.
+        let failed = if cfg!(windows) {
+            Command::new("cmd").args(["/C", "exit 22"]).status()
+        } else {
+            Command::new("sh").args(["-c", "exit 22"]).status()
+        }
+        .unwrap();
+        assert!(curl_failed(&failed, "", repo, tag, asset).contains("no build"));
+        // One ended by Ctrl-C was stopped, whatever it said.
+        #[cfg(unix)]
+        {
+            let interrupted = Command::new("sh")
+                .args(["-c", "kill -INT $$"])
+                .status()
+                .unwrap();
+            assert_eq!(signal_of(&interrupted), Some(2));
+            let said = curl_failed(&interrupted, "", repo, tag, asset);
+            assert!(said.contains("was stopped"), "{said}");
+        }
     }
 
     #[test]

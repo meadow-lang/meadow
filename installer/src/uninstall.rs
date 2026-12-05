@@ -124,6 +124,7 @@ const ENTRIES: &[Entry] = &[
     ("git", is_git_cache),
     ("src", is_source_clone),
     (SCRATCH, is_scratch),
+    (crate::vscode::KEPT, is_kept_extensions),
 ];
 
 /// Take away what meadowup and meadow put in `home`, which must be one
@@ -439,6 +440,14 @@ pub fn is_source_clone(dir: &Path) -> bool {
 /// directory named `meadowup-<what>-<32 hexadecimal digits>`.
 fn is_scratch(dir: &Path) -> bool {
     only(dir, |n, t| t.is_dir() && crate::is_scratch_name(n))
+}
+
+/// `extensions`: the VS Code extensions `meadowup vscode` downloaded and
+/// kept, where there was no editor command to hand them to.
+fn is_kept_extensions(dir: &Path) -> bool {
+    only(dir, |n, t| {
+        t.is_file() && n.ends_with(".vsix") && crate::valid_tag(n)
+    })
 }
 
 /// `bin/lib`: a toolchain's library, as a release lays it out: `Std` with

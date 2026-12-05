@@ -84,6 +84,7 @@ use Std.Path as Path
 use Std.Fs (readToString, writeString, exists, isDir, createDirAll)
 use Std.Process (getEnv)
 use Std.Process as Proc
+use MeadowBoot.Paint (runUncoloured)
 use Std.Console (withOutput, withInput)
 use Std.Sort (sortOn)
 
@@ -244,7 +245,7 @@ fun launchedBack (debug : Function) (path : String) (args : Json) =
     match rootOf given with
     | Err why -> Err why
     | Ok (root, alias) ->
-        (match Proc.run (Proc.currentExe ()) ["units", root] with
+        (match runUncoloured (Proc.currentExe ()) ["units", root] with
          | Err why -> Err "the build could not be run: ${why}"
          | Ok (code, out, err) ->
              if code != 0 then Err "${path} did not compile:\n${S.trim (out ++ err)}"
@@ -389,7 +390,7 @@ fun launched (path : String) (args : Json) =
     match rootOf given with
     | Err why -> Err why
     | Ok (root, alias) ->
-        (match Proc.run (Proc.currentExe ()) ["units", root] with
+        (match runUncoloured (Proc.currentExe ()) ["units", root] with
          | Err why -> Err "the build could not be run: ${why}"
          | Ok (code, out, err) ->
              if code != 0 then Err "${path} did not compile:\n${S.trim (out ++ err)}"
