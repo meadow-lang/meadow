@@ -22,22 +22,39 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+usage() {
+  echo "usage: scripts/check.sh [--strict] [--version vX.Y.Z] [--part all|meadowboot|rest]" >&2
+  exit 2
+}
+
 STRICT=0
 VERSION=""
 PART=all
 while [ $# -gt 0 ]; do
   case "$1" in
     --strict) STRICT=1 ;;
-    --version) VERSION="${2:-}"; shift ;;
-    --part) PART="${2:-}"; shift ;;
-    *) echo "unknown option: $1" >&2; exit 2 ;;
+    --version | --part)
+      # A value, not nothing and not the next option: `--version --strict`
+      # would otherwise check a tag called `--strict`.
+      case "${2:-}" in
+        "" | --*) echo "$1 takes a value" >&2; usage ;;
+      esac
+      if [ "$1" = "--version" ]; then VERSION="$2"; else PART="$2"; fi
+      shift ;;
+    *) echo "unknown option: $1" >&2; usage ;;
   esac
   shift
 done
 case "$PART" in
   all | meadowboot | rest) ;;
-  *) echo "--part is all, meadowboot or rest, not '$PART'" >&2; exit 2 ;;
+  *) echo "--part is all, meadowboot or rest, not '$PART'" >&2; usage ;;
 esac
+# `--strict` is rustfmt and clippy over every workspace, which is the rest
+# part's to run, not the MeadowBoot tests'.
+if [ "$STRICT" = 1 ] && [ "$PART" = "meadowboot" ]; then
+  echo "--strict goes with --part all or rest, not meadowboot" >&2
+  usage
+fi
 
 # The tree is five independent Cargo workspaces, so there is no one
 # `cargo test --workspace` that covers it. Missing one is the whole reason this
@@ -61,26 +78,126 @@ fi
 # The test binaries that build MeadowBoot -- `tests/bootstrap.rs`, and the
 # differentials that run it -- are most of a run: on a Windows runner, a build
 # of MeadowBoot and then the better part of an hour of comparing it with this
-# compiler. They are the ones that say how they get it, in a `meadowboot_exe`,
-# which is what picks them out here, so that a new one goes with the others
-# without anybody listing it.
+# compiler. They are the ones whose source names `meadowboot_exe`, the function
+# that builds it, which is what picks them out here, so that a new one goes
+# with the others without anybody listing it.
 #
 # `--part meadowboot` is those and nothing else; `--part rest` is the script
 # without them, so that CI can run both at once on two machines.
 
-meadowboot_tests() {
-  { grep -l 'fn meadowboot_exe' buildtools/*/tests/*.rs || true; } | sed -e 's|.*/||' -e 's|\.rs$||' | sort -u
+# Every target of `buildtools` as cargo sees it -- `cargo metadata`, so a
+# `tests/foo/main.rs` or a `[[test]]` with a path of its own is there too --
+# one a line: its kind, its name and its source.
+#
+# The JSON is read by its shape. A cargo that wrote it otherwise would read as
+# no targets at all, which the check of every file in `tests/` below stops.
+parse_targets() {
+  grep -o '{"kind":\["[a-z-]*"[^]]*\],"crate_types":\[[^]]*\],"name":"[^"]*","src_path":"[^"]*"' |
+    sed -e 's/^{"kind":\["\([a-z-]*\)".*"name":"\([^"]*\)","src_path":"\([^"]*\)"$/\1 \2 \3/' \
+      -e 's/\\\\/\//g' || true
 }
 
-if [ "$PART" = "meadowboot" ]; then
-  targets=()
-  for t in $(meadowboot_tests); do targets+=(--test "$t"); done
-  # None found would be a bare `cargo test`: everything, and a pass that
-  # says nothing about MeadowBoot.
-  if [ "${#targets[@]}" = 0 ]; then
-    echo "no test in buildtools/*/tests has a meadowboot_exe: what changed?" >&2
+# Whether FILE has a line matching the extended regex PATTERN. An error --
+# a file that cannot be read -- is not "no", and stops the script.
+mentions() {
+  local rc=0
+  grep -qE -- "$2" "$1" || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    echo "could not read $1" >&2
     exit 1
   fi
+  return "$rc"
+}
+
+# What starts or names a build of MeadowBoot: the function, the variables
+# that stand in for one, and its directory as a path.
+MEADOWBOOT_MARKS='meadowboot_exe|MEADOWBOOT_EXE|MEADOWBOOT_MEADOW|bootstrap"'
+# What a file says when it names `bootstrap/` but builds no MeadowBoot.
+NOT_A_BUILD='check\.sh: no MeadowBoot build'
+
+if [ "$PART" != "all" ]; then
+  # Not in a `$(...)` of its own: `set -e` does not reach into one, and a
+  # failure here would read as no targets.
+  if ! METADATA=$(cd buildtools && cargo metadata --no-deps --format-version 1); then
+    echo "cargo metadata failed in buildtools" >&2
+    exit 1
+  fi
+  TARGETS=$(printf '%s' "$METADATA" | parse_targets)
+  if ! printf '%s\n' "$TARGETS" | grep -q '^test '; then
+    echo "no test targets read from cargo metadata in buildtools: has its JSON changed shape?" >&2
+    exit 1
+  fi
+  MEADOWBOOT_TESTS=()
+  REST_TARGETS=(--lib --bins)
+  EXAMPLES=0
+  target_srcs=" "
+  test_sources=""
+  while read -r kind name src; do
+    [ -n "$kind" ] || continue
+    target_srcs="$target_srcs$src "
+    case "$kind" in
+      test)
+        test_sources="$test_sources$src
+"
+        if mentions "$src" 'meadowboot_exe'; then
+          MEADOWBOOT_TESTS+=(--test "$name")
+        else
+          REST_TARGETS+=(--test "$name")
+        fi ;;
+      example) EXAMPLES=1 ;;
+    esac
+  done <<EOF
+$TARGETS
+EOF
+  # Every file in a `tests/` is a test target cargo knows of, or cargo's
+  # answer was not read right -- and then a test would be in neither part.
+  unseen=""
+  for f in buildtools/*/tests/*.rs; do
+    case "$target_srcs" in *"/$f "*) ;; *) unseen="$unseen $f" ;; esac
+  done
+  if [ -n "$unseen" ]; then
+    echo "not test targets by cargo metadata, as read here:$unseen: what changed?" >&2
+    exit 1
+  fi
+  # A test that builds MeadowBoot some other way -- by a helper in a module of
+  # `tests/`, say -- would be in the rest part, and build MeadowBoot there
+  # from nothing: an hour on a Windows runner. So MeadowBoot's build is kept
+  # in the test file, under its name, and anything else that names it is
+  # refused here: every test target's source, wherever it is, and every file
+  # under a `tests/`. A file that names `bootstrap/` for another reason says
+  # so with a comment matching NOT_A_BUILD.
+  helpers=$(find buildtools -path '*/target' -prune -o -path '*/tests/*' -name '*.rs' -print)
+  stray=""
+  while read -r f; do
+    [ -n "$f" ] || continue
+    # A test target's source by cargo's path; the same file as `find` names
+    # it is the same file again, already looked at.
+    case "$target_srcs" in
+      *" $f "*) is_test=1 ;;
+      *"/$f "*) continue ;;
+      *) is_test=0 ;;
+    esac
+    if [ "$is_test" = 1 ] && mentions "$f" 'meadowboot_exe'; then continue; fi
+    if mentions "$f" "$NOT_A_BUILD"; then continue; fi
+    if mentions "$f" "$MEADOWBOOT_MARKS"; then stray="$stray $f"; fi
+  done <<EOF
+$test_sources$helpers
+EOF
+  if [ -n "$stray" ]; then
+    echo "these build MeadowBoot outside a test's own meadowboot_exe:$stray" >&2
+    echo "give the test that builds it a meadowboot_exe, so the MeadowBoot part runs it" >&2
+    exit 1
+  fi
+fi
+
+if [ "$PART" = "meadowboot" ]; then
+  # None found would be a bare `cargo test`: everything, and a pass that
+  # says nothing about MeadowBoot.
+  if [ "${#MEADOWBOOT_TESTS[@]}" = 0 ]; then
+    echo "no test in buildtools names meadowboot_exe: what changed?" >&2
+    exit 1
+  fi
+  targets=("${MEADOWBOOT_TESTS[@]}")
   # What the steps before these leave behind in a whole run, and they link:
   # Silo's library, which `compiler`'s native tests build (release, in
   # `silo/target`), and Glade's, which `glade`'s own tests build (debug, in
@@ -98,14 +215,15 @@ fi
 for ws in $WORKSPACES; do
   if [ "$ws" = "buildtools" ] && [ "$PART" = "rest" ]; then
     # What a bare `cargo test` runs -- the libraries, the binaries, every
-    # integration test and the doctests -- but the tests above.
-    skip=" $(meadowboot_tests | tr '\n' ' ') "
-    targets=(--lib --bins)
-    for t in $(ls buildtools/*/tests/*.rs | sed -e 's|.*/||' -e 's|\.rs$||' | sort -u); do
-      case "$skip" in *" $t "*) ;; *) targets+=(--test "$t") ;; esac
-    done
+    # integration test and the doctests -- but the tests above. A bare
+    # `cargo test` also compiles the examples, as programs and without running
+    # them; `--examples` would build each into a test harness and run that
+    # instead, so they are built here as `cargo build` builds them.
     step "test: buildtools (but what builds MeadowBoot)"
-    (cd buildtools && cargo test --quiet --workspace "${targets[@]}" && cargo test --quiet --workspace --doc)
+    (cd buildtools && cargo test --quiet --workspace "${REST_TARGETS[@]}" && cargo test --quiet --workspace --doc)
+    if [ "$EXAMPLES" = 1 ]; then
+      (cd buildtools && cargo build --quiet --workspace --examples)
+    fi
     continue
   fi
   step "test: $ws"

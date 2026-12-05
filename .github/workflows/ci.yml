@@ -21,10 +21,14 @@ permissions:
   contents: read
   statuses: read
 
-# A new push to a branch makes the run in flight irrelevant.
+# A new push to a pull request's branch makes the run in flight irrelevant.
+# A push to `master` does not: its run is the one that saves MeadowBoot's
+# objects for every run after it (see below), and on 2026-12-04 four of nine
+# such runs were cancelled by the next merge and saved nothing. A run on
+# `master` waits for the one before it instead.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
   # The suite, as legs of one matrix. Linux runs all of `check.sh` in one leg.
@@ -99,10 +103,12 @@ jobs:
       # Caching whole target directories made the cache several gigabytes, and
       # saving that on Windows took longer than the checks.
       #
-      # The two Windows legs share one key. The MeadowBoot leg builds only
-      # `buildtools`, so it reads the cache and leaves saving it to the other,
-      # which builds every workspace: whichever saved first would be the
-      # cache, and a cache of one workspace would cost the next run the rest.
+      # The two Windows legs share one key. The MeadowBoot leg builds
+      # `buildtools` and the two runtime libraries its tests link (`silo/` is
+      # not one of the workspaces here, and of `glade/` only the library), so
+      # it reads the cache and leaves saving it to the other, which builds
+      # every workspace: whichever saved first would be the cache, and a cache
+      # short of four workspaces would cost the next run those.
       - uses: Swatinem/rust-cache@v2
         if: steps.checked.outputs.skip != 'true'
         with:
@@ -122,10 +128,16 @@ jobs:
       # not compiled again (`clang_link` in `buildtools/meadow/src/aot.rs`
       # says so by a hash of the text), so with the last build's objects only
       # the modules a change touched are compiled, and nothing is taken on
-      # trust that the build does not check. A run reads what its own ref
-      # saved last, or else `master`'s; a merge queue's ref is gone once its
-      # run is, so a queue run saves nothing. Only the legs that build
+      # trust that the build does not check. Only the legs that build
       # MeadowBoot read or save them.
+      #
+      # Saved by a push to `master` alone, and read by every run. The cache
+      # holds ten gigabytes and drops what was used least recently past that.
+      # A pull request's objects are saved for a ref nothing else reads, and
+      # they were most of the 2.6 GB of objects when the cache went over
+      # those ten; `master`'s are the ones every run wants kept. A push whose
+      # Linux leg is skipped saves no Linux objects, and the next run reads
+      # the last ones saved, which are still most of what it needs.
       #
       # Keyed by the clang that made them, which is what the hash leaves out.
       # It was keyed by the runner's image, but GitHub serves two image
@@ -135,15 +147,23 @@ jobs:
       # 12 to 21 minutes where one that found the objects took 6 to 14, though
       # neither image changed LLVM (their release notes say so by not listing
       # it), and the objects are clang's alone.
+      #
+      # The key is the version clang says, to read, and a hash of all it says,
+      # where it is installed too, to tell two builds of one version apart.
+      # The commit follows an `_`, which `tr` never writes into the rest, so
+      # that the prefix a run restores by is that clang's and no other's: with
+      # a `-` there, `20.1.8-` would also find a `20.1.8-vendor` build's.
       - name: Which clang
         id: clang
         if: steps.checked.outputs.skip != 'true' && matrix.part != 'rest'
         shell: bash
         run: |
-          line=$(clang --version 2>/dev/null | head -n 1 || true)
+          all=$(clang --version 2>/dev/null || true)
+          line=$(printf '%s\n' "$all" | head -n 1)
           version=$(printf '%s' "${line:-no clang}" | tr -c 'A-Za-z0-9.' '-')
-          echo "clang: ${line:-none}"
-          echo "version=${RUNNER_OS}-${RUNNER_ARCH}-${version}" >> "$GITHUB_OUTPUT"
+          hash=$(printf '%s' "$all" | sha256sum | cut -c1-12)
+          printf 'clang:\n%s\n' "${all:-none}"
+          echo "id=${RUNNER_OS}-${RUNNER_ARCH}-${version}-${hash}" >> "$GITHUB_OUTPUT"
 
       - name: Restore MeadowBoot's objects
         if: steps.checked.outputs.skip != 'true' && matrix.part != 'rest'
@@ -152,8 +172,8 @@ jobs:
           path: |
             bootstrap/target/release/native/silo/*.o
             bootstrap/target/release/native/silo/MeadowBoot.units
-          key: meadowboot-objects-${{ steps.clang.outputs.version }}-${{ github.sha }}
-          restore-keys: meadowboot-objects-${{ steps.clang.outputs.version }}-
+          key: meadowboot-objects-${{ steps.clang.outputs.id }}_${{ github.sha }}
+          restore-keys: meadowboot-objects-${{ steps.clang.outputs.id }}_
 
       # Invoked through `bash` rather than executed: the tree is developed on
       # Windows, where `core.filemode` is off, so a script's executable bit is
@@ -164,13 +184,13 @@ jobs:
         run: bash scripts/check.sh --part "${{ matrix.part }}"
 
       - name: Save MeadowBoot's objects
-        if: steps.checked.outputs.skip != 'true' && matrix.part != 'rest' && github.event_name != 'merge_group'
+        if: steps.checked.outputs.skip != 'true' && matrix.part != 'rest' && github.event_name == 'push'
         uses: actions/cache/save@v4
         with:
           path: |
             bootstrap/target/release/native/silo/*.o
             bootstrap/target/release/native/silo/MeadowBoot.units
-          key: meadowboot-objects-${{ steps.clang.outputs.version }}-${{ github.sha }}
+          key: meadowboot-objects-${{ steps.clang.outputs.id }}_${{ github.sha }}
 
   # `check (windows-latest)`, the name branch protection requires of Windows:
   # passed when every leg above passed, and failed otherwise -- a Windows leg

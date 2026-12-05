@@ -82,6 +82,8 @@ fn rigid_variables_are_renumbered_by_appearance() {
 #[test]
 #[ignore = "compiles MeadowBoot about seventy times"]
 fn every_module_of_meadowboot_analyses_alike_focused_and_whole() {
+    // check.sh: no MeadowBoot build -- its sources are analysed as an editor
+    // analyses them, in this process, and nothing is built from them.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bootstrap");
     let root = std::fs::canonicalize(&root).unwrap();
     meadow::editor::allow_fetching();

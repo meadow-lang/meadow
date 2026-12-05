@@ -50,36 +50,55 @@ fn builder() -> PathBuf {
 /// MeadowBoot, native, as `bootstrap.rs` builds it -- or where
 /// `MEADOWBOOT_EXE` says one already is.
 fn meadowboot_exe() -> PathBuf {
-    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    BUILT
-        .get_or_init(|| {
-            if let Some(exe) = std::env::var_os("MEADOWBOOT_EXE") {
-                return PathBuf::from(exe);
+    // The answer is kept whichever it is: after a build that failed, every
+    // test fails at once, rather than each building again -- half a minute a
+    // test -- to fail the same way. The first says why, in full; the rest
+    // point to it, so that the reason is in the log once and not seventy
+    // times.
+    static BUILT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    let built = BUILT.get_or_init(|| {
+        if let Some(exe) = std::env::var_os("MEADOWBOOT_EXE") {
+            return Ok(PathBuf::from(exe));
+        }
+        let dir = repo().join("bootstrap");
+        let build = |offline: bool| {
+            let mut c = Command::new(builder());
+            c.arg("build").arg("--release");
+            if offline {
+                c.arg("--offline");
             }
-            let dir = repo().join("bootstrap");
-            let build = |offline: bool| {
-                let mut c = Command::new(builder());
-                c.arg("build").arg("--release");
-                if offline {
-                    c.arg("--offline");
-                }
-                c.arg(&dir).output().expect("meadow runs")
-            };
-            let mut out = build(true);
-            if !out.status.success()
-                && String::from_utf8_lossy(&out.stderr).contains("not in the cache")
-            {
-                out = build(false);
-            }
-            assert!(
-                out.status.success(),
+            c.arg(&dir)
+                .output()
+                .map_err(|e| format!("{} does not run: {e}", builder().display()))
+        };
+        let mut out = build(true)?;
+        // Online again only for what offline could not have: a dependency
+        // not fetched yet.
+        if !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("not in the cache")
+        {
+            out = build(false)?;
+        }
+        if !out.status.success() {
+            return Err(format!(
                 "MeadowBoot did not build:\n{}",
                 String::from_utf8_lossy(&out.stderr)
-            );
-            dir.join("target/release/native/silo")
-                .join(format!("MeadowBoot{}", std::env::consts::EXE_SUFFIX))
-        })
-        .clone()
+            ));
+        }
+        Ok(dir
+            .join("target/release/native/silo")
+            .join(format!("MeadowBoot{}", std::env::consts::EXE_SUFFIX)))
+    });
+    match built {
+        Ok(exe) => exe.clone(),
+        Err(why) => {
+            static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                panic!("MeadowBoot did not build: the first test that failed for it says why");
+            }
+            panic!("{why}")
+        }
+    }
 }
 
 /// `meadow-host`, built beside the `meadow` this test runs, or where
