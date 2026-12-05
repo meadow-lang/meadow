@@ -109,7 +109,7 @@ fun lookupField key fields =
   | Whole v -> Ok v
   | Stuck at deepest ->
       if notSpace text at then Err "at offset ${show at}: ${notSpaceMessage text at}"
-      else if deepest > grammarDepth then Err "at offset ${show at}: ${tooDeep}"
+      else if tooNested text deepest then Err "at offset ${show at}: ${tooDeep}"
       else
         (match P.runParser document text with
          | Ok v -> Ok v
@@ -122,7 +122,7 @@ fun lookupField key fields =
   | Whole v -> Ok v
   | Stuck at deepest ->
       if notSpace text at then Err ((at, at + 1), notSpaceMessage text at)
-      else if deepest > grammarDepth then Err ((at, at), tooDeep)
+      else if tooNested text deepest then Err ((at, at), tooDeep)
       else P.parse document text
 
 -- How deeply nested text the grammar is asked to explain. It goes down a
@@ -130,6 +130,36 @@ fun lookupField key fields =
 -- Silo -- holds only so many: text nested deeper than this that is not JSON
 -- is refused by the scanner, which reads any depth, saying where it stopped.
 fun grammarDepth : Int = 10000
+
+-- Whether the text is nested deeper than the grammar may go: as deep as the
+-- scanner got before it stopped, or as deep as the brackets outside strings
+-- go anywhere in the text. The second does not rest on the scanner reading
+-- everything the grammar reads -- where they differ, the grammar could go on
+-- past where the scanner stopped -- and it counts each bracket the grammar
+-- could go down a level for, and some it never would.
+fun tooNested (s : String) (deepest : Int) : Bool =
+  deepest > grammarDepth or nesting s (stringByteLength s) 0 0 0 > grammarDepth
+
+-- The most brackets open at once from `i` on, `depth` open there, outside
+-- strings: a closing bracket with none open counts for nothing.
+fun nesting (s : String) (n : Int) (i : Int) (depth : Int) (deepest : Int) : Int =
+  if i >= n then deepest
+  else
+    (let c = byteAt s i in
+     if c == 34 then nesting s n (stringEnd s n (i + 1)) depth deepest
+     else if c == 91 or c == 123 then
+       nesting s n (i + 1) (depth + 1) (if depth + 1 > deepest then depth + 1 else deepest)
+     else if c == 93 or c == 125 then
+       nesting s n (i + 1) (if depth > 0 then depth - 1 else 0) deepest
+     else nesting s n (i + 1) depth deepest)
+
+-- Just past the end of the string whose text begins at `i`, a backslash
+-- taking the byte after it with it; or the end of the text.
+fun stringEnd (s : String) (n : Int) (i : Int) : Int =
+  if i >= n then n
+  else
+    (let c = byteAt s i in
+     if c == 34 then i + 1 else if c == 92 then stringEnd s n (i + 2) else stringEnd s n (i + 1))
 
 fun tooDeep : String =
   "not JSON, and nested more than ${show grammarDepth} deep, where only JSON is read"
@@ -582,36 +612,60 @@ fun emitAtom (out : Pieces s) (v : Json) : () ! { St s | e } =
 
 -- Two spaces per level, one element per line -- the shape `meadow fmt` uses for
 -- meadow itself.
-@pub fun renderIndented (v : Json) : String = renderAt 0 v
+@pub fun renderIndented (v : Json) : String =
+  runSt (\() ->
+    let out = pieces () in
+    let u = lay out (Lay v 0 Laid) in
+    concatStrings (gathered out))
 
-fun renderAt depth v =
-  match v with
-  | Array xs ->
-      if V.isEmpty xs then "[]"
+-- What is still to write, indented, as `Todo` is for `render`: each with the
+-- depth it is at, so that a line's indent is one more piece and nothing
+-- already written is copied again. The text itself grows with the square of
+-- the depth -- a line at depth `d` begins with `2 d` spaces -- and the time
+-- taken grows with the text.
+use Indent.*
+data Indent
+  = Laid
+  | Lay Json Int Indent
+  | LayItems #[Json] Int Int Indent
+  | LayMembers #[(String, Json)] Int Int Indent
+
+fun lay (out : Pieces s) (todo : Indent) : () ! { St s | e } =
+  match todo with
+  | Laid -> ()
+  | Lay v depth rest ->
+      (match v with
+       | Array xs ->
+           if V.isEmpty xs then (let a = say out "[]" in lay out rest)
+           else (let a = say out "[\n" in lay out (LayItems (V.toArray xs) 0 depth rest))
+       | Object fs ->
+           if V.isEmpty fs then (let a = say out "{}" in lay out rest)
+           else (let a = say out "{\n" in lay out (LayMembers (V.toArray fs) 0 depth rest))
+       | atom -> (let a = emitAtom out atom in lay out rest))
+  | LayItems xs i depth rest ->
+      if i >= arrayLen xs then (let a = closing out depth "]" in lay out rest)
       else
-        S.concatAll [
-          "[\n",
-          S.join ",\n" (V.map (\x -> S.concat (pad (depth + 1)) (renderAt (depth + 1) x)) xs),
-          "\n",
-          pad depth,
-          "]",
-        ]
-  | Object fs ->
-      if V.isEmpty fs then "{}"
+        (let a = (if i > 0 then say out ",\n" else ()) in
+         let b = say out (pad (depth + 1)) in
+         lay out (Lay (arrayGetOr Null xs i) (depth + 1) (LayItems xs (i + 1) depth rest)))
+  | LayMembers fs i depth rest ->
+      if i >= arrayLen fs then (let a = closing out depth "}" in lay out rest)
       else
-        S.concatAll [
-          "{\n",
-          S.join ",\n" (V.map (\f -> memberAt (depth + 1) f) fs),
-          "\n",
-          pad depth,
-          "}",
-        ]
-  | _ -> render v
+        (match arrayGetOr ("", Null) fs i with
+         | (name, value) ->
+             let a = (if i > 0 then say out ",\n" else ()) in
+             let b = say out (pad (depth + 1)) in
+             let c = emitString out name in
+             let d = say out ": " in
+             lay out (Lay value (depth + 1) (LayMembers fs (i + 1) depth rest)))
 
-fun memberAt depth entry =
-  S.concatAll [pad depth, quote (fst entry), ": ", renderAt depth (snd entry)]
+-- The end of an array or an object at `depth`, on a line of its own.
+fun closing (out : Pieces s) (depth : Int) (bracket : String) : () ! { St s | e } =
+  let a = say out "\n" in
+  let b = say out (pad depth) in
+  say out bracket
 
-fun pad depth = S.repeat "  " depth
+fun pad (depth : Int) : String = S.repeat "  " depth
 
 -- --- escaping ----------------------------------------------------------------
 
@@ -964,3 +1018,79 @@ fun onAThread (f : () -> a) = threadAwait (threadSpawn f)
        | Err _ -> True)
       "and the grammar refuses it"
   in assertEq (parsed " \t\r\n[ 1 ,\t2 ]\r\n") (Array [Int 1, Int 2]) "the four that are"
+
+-- What `renderIndented` wrote when each level was the joined text of the
+-- levels inside it: the meaning the loop keeps, for values shallow enough.
+fun indentedByJoining depth v =
+  match v with
+  | Array xs ->
+      if V.isEmpty xs then "[]"
+      else
+        S.concatAll [
+          "[\n",
+          S.join
+            ",\n"
+            (V.map (\x -> S.concat (pad (depth + 1)) (indentedByJoining (depth + 1) x)) xs),
+          "\n",
+          pad depth,
+          "]",
+        ]
+  | Object fs ->
+      if V.isEmpty fs then "{}"
+      else
+        S.concatAll [
+          "{\n",
+          S.join
+            ",\n"
+            (V.map
+               (\f ->
+                 S.concatAll [
+                   pad (depth + 1),
+                   quote (fst f),
+                   ": ",
+                   indentedByJoining (depth + 1) (snd f),
+                 ])
+               fs),
+          "\n",
+          pad depth,
+          "}",
+        ]
+  | _ -> render v
+
+@test fun indentedRenderingIsWhatItWas () =
+  let texts =
+    [
+      "{\"a\":[1,{\"b\":[]}],\"c\":{},\"d\":\"x\ny\"}",
+      "[[[]],[1,2.5,null,true],{\"k\":{\"l\":[false]}}]",
+      "\"just a string\"",
+      "[{},[],{\"\":0}]",
+    ]
+  in assertTrue
+       (V.all (\t -> renderIndented (parsed t) == indentedByJoining 0 (parsed t)) texts)
+       "the same text, line for line"
+
+-- Deep, its time grows with its text, which grows with the square of the
+-- depth -- not with the depth times the text, as when each level copied what
+-- was inside it: two thousand levels were half a minute then.
+@test fun deepIndentedRenderingCostsItsText () =
+  let depth = 2000 in
+  let arrays = S.concat (S.repeat "[" depth) (S.repeat "]" depth) in
+  let text = onAThread (\() -> renderIndented (parsed arrays)) in
+  let a = assertEq (S.byteLength text) (2 * depth * depth) "its length" in
+  let b = assertTrue (S.startsWith "[\n  [\n    [\n      [" text) "its indent" in
+  assertTrue (onAThread (\() -> render (parsed text) == arrays)) "and it reads back"
+
+-- The depth the grammar would go to is counted over the whole text, not
+-- only as far as the scanner read.
+@test fun theDepthGuardCountsTheWholeText () =
+  let past = S.concat "[1 x" (S.repeat "[" 20000) in
+  let a =
+    match onAThread (\() -> parse past) with
+    | Ok _ -> assertTrue False "it should fail"
+    | Err e -> assertEq e "at offset 3: ${tooDeep}" "brackets after the scanner stopped count"
+  in
+  -- Brackets in a string do not: the grammar says what is wrong.
+  let quoted = S.concatAll ["[\"", S.repeat "[" 20000, "\" x]"] in
+  match onAThread (\() -> parse quoted) with
+  | Ok _ -> assertTrue False "it should fail"
+  | Err e -> assertTrue (S.startsWith "at offset 20004: unexpected" e) e

@@ -26,6 +26,10 @@ last release is under _Unreleased_.
 
 ### Changed
 
+- `Std.Json` refuses a vertical tab and a form feed between tokens, which it
+  took for white space: `"\f[1]"` parsed, and is now `Err`. RFC 8259's white
+  space is a space, a tab, a line feed and a carriage return; see _Fixed_.
+
 - `meadow` is MeadowBoot, the compiler written in Meadow, on Linux, macOS and
   x86-64 Windows. It is what the language is to be built with, and it has
   passed the same differential tests as the Rust compiler, built itself to
@@ -555,10 +559,14 @@ last release is under _Unreleased_.
   first is a loop with the arrays and objects it is inside in a list, too.
   Text that is not JSON was handed to the grammar, which goes down a level a
   few calls at a time, so half a million unclosed `[` overflowed the stack
-  where Glade answered `Err`. Text nested more than 10,000 deep that the
-  scanner stops on is refused there, `at offset N: not JSON, and nested
-  more than 10000 deep, where only JSON is read`, and the grammar still
-  explains what is wrong with anything shallower. Letting go of a deep value
+  where Glade answered `Err`. Text the scanner stops on whose brackets,
+  counted outside strings over the whole text, nest more than 10,000 deep
+  is refused there, `at offset N: not JSON, and nested more than 10000
+  deep, where only JSON is read`, and the grammar still explains what is
+  wrong with anything shallower. `renderIndented` is a loop too, and writes
+  each line's indent as a piece of its own: each level joined the text of
+  the levels inside it, so its time grew with the depth times the text, and
+  a value two thousand deep took half a minute. Letting go of a deep value
   was already a step at a time.
 
 - `Std.Json` takes only RFC 8259's white space -- a space, a tab, a line

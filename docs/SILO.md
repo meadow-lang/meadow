@@ -396,10 +396,10 @@ another may still name it.
 
 **Tokens.** A reuse token -- a dead block kept to build the next one in -- is
 never in a closure: a frame built as one gives its token back first (see
-"Across a call" above). A closure's `Int` fields are still read as possible
-references, as they were when a frame object carried its token as an `Int`:
-what such a field names is kept if the closure is live, and freed with it, as
-memory and without giving up its fields, if only garbage holds it.
+"Across a call" above), so a closure's `Int` fields are numbers to the trace
+like any other's. A token lives only in a frame on a stack, which is scanned
+conservatively, or in a shadow record, which a discarded continuation gives
+up.
 
 **What it costs.** For a program that cannot tie a knot, nothing. For one that
 can: a bit set as each block is carved from a chunk; the barrier's load and
