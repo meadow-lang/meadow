@@ -1531,16 +1531,52 @@ fun samePat src p q : Bool =
      | _ -> False
 
 -- The arm of a `case` that takes apart the constructor `p` is a pattern
--- of: its fields named, and matched in turn.
+-- of: its fields named, and matched in turn. Each field is represented as
+-- the constructor declares it, at the type of the value matched, as
+-- `meadow-seq` has it (`field_types`, `pat_rep`): a name bound says how its
+-- value is represented, but a wildcard -- a field a record pattern leaves
+-- out, `P { x }` -- has no type of its own to say it. Taken for a pointer,
+-- an `Int` left out was counted as one when the value was taken apart, and
+-- the program failed.
 fun taken src out cx (m : Meta) p (fail : String) success =
   let args = corePatPCtorArgs src p in
   let pairs = V.zip (V.map (\i -> "m${show p}_${show i}") (V.range 0 (V.len args))) args in
+  let declared = declaredFields cx (corePatPCtorName src p) (tyCorePat src p) in
+  let held = if V.len declared == V.len args then declared else V.map (\a -> Error) args in
   C.arm
     out
     m
     (symbolOf cx.pkgs (corePatPCtorName src p))
-    (V.map (\q -> C.param out m (fst q) (repIn cx (tyCorePat src (snd q)))) pairs)
+    (V.map
+       (\qt -> C.param out m (fst (fst qt)) (takenRep src cx (snd (fst qt)) (snd qt)))
+       (V.zip pairs held))
     (matchedAll src out cx m pairs fail success)
+
+-- How a constructor's field declared of type `t` is represented where the
+-- pattern `q` takes it: a name bound, or a literal, by its own type; anything
+-- else by the field's, where that is known.
+fun takenRep src cx q (t : Type) : String =
+  let own = repIn cx (tyCorePat src q) in
+  match viewCorePat src q with
+  | CorePatView.PVar _ -> own
+  | CorePatView.PAs _ -> own
+  | CorePatView.PLit _ -> own
+  | _ -> if referencesError t then own else repIn cx t
+
+-- The types of the fields the constructor `ctor` declares, at `t`, the type
+-- of a value of it: none if `t` is not a declared type with that
+-- constructor.
+fun declaredFields cx (ctor : String) (t : Type) : [Type] =
+  match t with
+  | Con name args ->
+      (match dataNamed cx.dataIx name with
+       | Just (_, _, ctors) ->
+           (let sym = symbolOf cx.pkgs ctor in
+            match V.find (\c -> symbolOf cx.pkgs (fst c) == sym) ctors with
+            | Just c -> V.map (given args) (snd c)
+            | None -> [])
+       | None -> [])
+  | _ -> []
 
 -- The value named `x` matched against `p`: what `success` builds where it
 -- matches, with what `p` binds bound, and giving up to `fail` where it does
