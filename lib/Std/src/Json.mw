@@ -108,7 +108,8 @@ fun lookupField key fields =
   match scan text with
   | Whole v -> Ok v
   | Stuck at deepest ->
-      if deepest > grammarDepth then Err "at offset ${show at}: ${tooDeep}"
+      if notSpace text at then Err "at offset ${show at}: ${notSpaceMessage text at}"
+      else if deepest > grammarDepth then Err "at offset ${show at}: ${tooDeep}"
       else
         (match P.runParser document text with
          | Ok v -> Ok v
@@ -120,7 +121,9 @@ fun lookupField key fields =
   match scan text with
   | Whole v -> Ok v
   | Stuck at deepest ->
-      if deepest > grammarDepth then Err ((at, at), tooDeep) else P.parse document text
+      if notSpace text at then Err ((at, at + 1), notSpaceMessage text at)
+      else if deepest > grammarDepth then Err ((at, at), tooDeep)
+      else P.parse document text
 
 -- How deeply nested text the grammar is asked to explain. It goes down a
 -- level of the text a few calls at a time, and a stack -- a native one, on
@@ -130,6 +133,19 @@ fun grammarDepth : Int = 10000
 
 fun tooDeep : String =
   "not JSON, and nested more than ${show grammarDepth} deep, where only JSON is read"
+
+-- Whether the scanner stopped at a vertical tab or a form feed: white space
+-- to `Std.Char.isSpace`, but not to RFC 8259, whose white space is a space, a
+-- tab, a line feed and a carriage return. Outside a string either is an
+-- error wherever it is, said here at once -- the grammar refuses it too, but
+-- only after reading everything before it a character at a time, which on a
+-- megabyte is seconds.
+fun notSpace (s : String) (at : Int) : Bool =
+  at < stringByteLength s and (byteAt s at == 11 or byteAt s at == 12)
+
+fun notSpaceMessage (s : String) (at : Int) : String =
+  let which = if byteAt s at == 11 then "vertical tab" else "form feed" in
+  "unexpected ${which}: JSON's white space is a space, a tab, a line feed or a carriage return"
 
 -- --- parsing, quickly --------------------------------------------------------
 --
@@ -174,8 +190,8 @@ data Text = Read String Int | Unread
 
 fun byteAt (s : String) (i : Int) : Int = toInt (stringByteAt s i)
 
--- Past spaces, tabs and line ends. Anything else the grammar calls a space
--- is left where it is, for the grammar.
+-- Past spaces, tabs and line ends: RFC 8259's white space, and the
+-- grammar's.
 fun skipSpace (s : String) (n : Int) (i : Int) : Int =
   if i < n then
     (let c = byteAt s i in
@@ -381,8 +397,10 @@ fun scanNumber (s : String) (n : Int) (i : Int) : Scan =
   else (let v = digitsValue s start stop 0 in Got (Int (if negative then 0 - v else v)) stop)
 
 -- What sits between tokens: white space, and nothing else -- JSON has no
--- comments.
-fun sc = L.space C.space1 P.empty P.empty
+-- comments. RFC 8259's white space, which is not all `Std.Char.isSpace` takes.
+fun sc = L.space (P.void (P.takeWhile1P "white space" jsonSpace)) P.empty P.empty
+
+fun jsonSpace (c : Char) : Bool = let n = Ch.code c in n == 32 or n == 9 or n == 10 or n == 13
 
 fun lexeme p = L.lexeme sc p
 
@@ -916,3 +934,33 @@ fun onAThread (f : () -> a) = threadAwait (threadSpawn f)
   match onAThread (\() -> parse (S.repeat "[" grammarDepth)) with
   | Ok _ -> assertTrue False "it should fail"
   | Err e -> assertTrue (S.startsWith "at offset ${show grammarDepth}: unexpected" e) e
+
+-- A vertical tab or a form feed is not white space to JSON: refused, by the
+-- scanner at once and by the grammar, rather than read the slow way.
+@test fun onlyJsonsWhiteSpaceIsWhiteSpace () =
+  let vt = charsToString #[charFromCode 11] in
+  let ff = charsToString #[charFromCode 12] in
+  let body = S.concat "[" (S.repeat "1, " 300000) in
+  let at = S.byteLength body + 1 in
+  let a =
+    match parse (S.concatAll [body, "1", vt, "]"]) with
+    | Ok _ -> assertTrue False "a vertical tab is not white space"
+    | Err e ->
+        assertEq
+          e
+          "at offset ${show at}: unexpected vertical tab: JSON's white space is a space, a tab, a line feed or a carriage return"
+          "said where it is, without the grammar"
+  in
+  let b =
+    match parseSpanned (S.concat ff "1") with
+    | Ok _ -> assertTrue False "nor a form feed"
+    | Err (span, _) -> assertEq span (0, 1) "its span"
+  in
+  let c = assertTrue (not (M.isSome (quick (S.concat "1" vt)))) "the scanner stops at it" in
+  let d =
+    assertTrue
+      (match P.runParser document (S.concatAll ["[1,", ff, "2]"]) with
+       | Ok _ -> False
+       | Err _ -> True)
+      "and the grammar refuses it"
+  in assertEq (parsed " \t\r\n[ 1 ,\t2 ]\r\n") (Array [Int 1, Int 2]) "the four that are"

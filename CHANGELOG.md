@@ -561,6 +561,15 @@ last release is under _Unreleased_.
   explains what is wrong with anything shallower. Letting go of a deep value
   was already a step at a time.
 
+- `Std.Json` takes only RFC 8259's white space -- a space, a tab, a line
+  feed and a carriage return. The grammar took a vertical tab and a form
+  feed as well (`Std.Char.isSpace`), and the scanner, which does not, handed
+  text with one to the grammar: a megabyte with one vertical tab in it was
+  parsed a character at a time, over five seconds where the scanner takes
+  under one, and accepted. Both refuse them now, and the scanner says so
+  where it meets one, at once: `at offset N: unexpected vertical tab: JSON's
+  white space is a space, a tab, a line feed or a carriage return`.
+
 - `meadow types --json` (`meadow-types/1`) lists a record's constructor among
   its `refs` where it is built or matched, `Point { x = 1.0 }` and
   `Point { x }`, with the record's own id, `type:Point`: a record and its
