@@ -513,6 +513,9 @@ fn prim(p: Prim, a: &[Val], d: &[i64]) -> Word {
             let t = text(arg(0), "stringSlice");
             string(meadow_rt::text::slice(&t, int(arg(1)), int(arg(2))).as_bytes())
         }
+        // The program stops here, as at an index out of bounds; a thread
+        // other than the first fails with the message.
+        Abort => fail(String::from_utf8_lossy(&text(arg(0), "abort"))),
         StringCompare => meadow_rt::text::compare(
             &text(arg(0), "stringCompare"),
             &text(arg(1), "stringCompare"),

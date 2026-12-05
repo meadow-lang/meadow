@@ -748,6 +748,13 @@ impl Vm<'_> {
                     }
                 }
             }
+            // The program stops here, as at an index out of bounds: the
+            // message is the error, and a thread other than the first fails
+            // with it.
+            Abort => {
+                let message = self.text(arg(self, 0), "abort")?;
+                return err(message);
+            }
             StringCompare => {
                 let a = self.text_addr(arg(self, 0), "stringCompare")?;
                 let b = self.text_addr(arg(self, 1), "stringCompare")?;

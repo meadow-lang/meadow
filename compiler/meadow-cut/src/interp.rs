@@ -970,6 +970,11 @@ impl<'p> Machine<'p> {
                 let slice = s.get(from..to).ok_or("`stringSlice` cuts a character")?;
                 self.one(op, Value::Str(Rc::from(slice)), ks)
             }
+            // The program stops here, with the message as its error.
+            "abort" => {
+                arity(1)?;
+                return err(string(&args[0])?.to_string());
+            }
             "stringCompare" => {
                 arity(2)?;
                 let (a, b) = (string(&args[0])?, string(&args[1])?);

@@ -29,7 +29,7 @@
 --     println (secureToken 32)             -- a session id: 64 hex digits
 
 use Std.Collections.Vector as V
-use Std.Test (Test, fail)
+use Std.Exn (abort)
 
 @pub effect Random {
   -- A uniformly distributed `Int` across the whole 64-bit range.
@@ -158,10 +158,9 @@ fun swapAt v i j =
 -- outside a test.
 --
 -- `secureToken`, `secureInt` and `secureBetween` hold what comes back to the
--- count they asked for, and stop with `Test.fail` -- the program, or the test
--- -- if a handler answered any other number of bytes, rather than make a key
--- of fewer bytes, or a `secureInt` of none that is always 0. That is the only
--- reason they perform `Test`.
+-- count they asked for, and stop the program with `Std.Exn.abort` if a
+-- handler answered any other number of bytes, rather than make a key of fewer
+-- bytes, or a `secureInt` of none that is always 0.
 
 @pub effect Entropy {
   -- `n` bytes from the operating system's secure generator. The runtime
@@ -174,18 +173,17 @@ fun swapAt v i j =
 
 -- `n` secure bytes as text: `2 * n` lowercase hexadecimal digits. 16 bytes
 -- (128 bits) or more for a session id or a CSRF token.
-@pub fun secureToken (n : Int) : String ! { Entropy, Test | e } =
+@pub fun secureToken (n : Int) : String ! { Entropy | e } =
   bytesToHex (secureBytesOf "secureToken" n)
 
 -- A secure `Int`, uniformly distributed across the whole 64-bit range.
-@pub fun secureInt () : Int ! { Entropy, Test | e } =
-  bytesToInt (secureBytesOf "secureInt" 8) 0 0
+@pub fun secureInt () : Int ! { Entropy | e } = bytesToInt (secureBytesOf "secureInt" 8) 0 0
 
 -- A secure `Int` from `lo` inclusive to `hi` exclusive, every one equally
 -- likely; `lo` if the range is empty, as `between` has it. A draw that would
 -- favour the low end of the range -- one of the first `2^64 mod span` -- is
 -- drawn again, as `arc4random_uniform` does, so that `%` is fair.
-@pub fun secureBetween (lo : Int) (hi : Int) : Int ! { Entropy, Test | e } =
+@pub fun secureBetween (lo : Int) (hi : Int) : Int ! { Entropy | e } =
   if hi <= lo then lo
   else
     -- `hi - lo` as an unsigned 64-bit number: right even where the `Int`
@@ -194,22 +192,17 @@ fun swapAt v i j =
     let least = (toUInt64 0 - span) % span in
     lo + toInt (drawFrom least span)
 
-fun drawFrom (least : UInt64) (span : UInt64) : UInt64 ! { Entropy, Test | e } =
+fun drawFrom (least : UInt64) (span : UInt64) : UInt64 ! { Entropy | e } =
   let x = toUInt64 (bytesToInt (secureBytesOf "secureBetween" 8) 0 0) in
   if x >= least then x % span else drawFrom least span
 
 -- `secureBytes n`, held to the `n` bytes it asked for.
-fun secureBytesOf (what : String) (n : Int) : #[UInt8] ! { Entropy, Test | e } =
+fun secureBytesOf (what : String) (n : Int) : #[UInt8] ! { Entropy | e } =
   let b = secureBytes n in
   if arrayLen b == n then b
   else
-    (let u =
-       fail
-         "Random.${what}: a handler of Entropy answered ${show (arrayLen b)} bytes where ${show n} were asked for"
-     in
-     -- `fail` does not come back; if a handler resumed it, there is still no
-     -- key to answer.
-     arrayGet #[] 0)
+    abort
+      "Random.${what}: a handler of Entropy answered ${show (arrayLen b)} bytes where ${show n} were asked for"
 
 -- `b`'s bytes from `i` on, big-endian, shifted in under `acc`.
 fun bytesToInt (b : #[UInt8]) (i : Int) (acc : Int) : Int =
@@ -223,7 +216,7 @@ fun bytesToInt (b : #[UInt8]) (i : Int) (acc : Int) : Int =
 -- numbers -- pinning the output of a PRNG to literals would make the tests a
 -- re-statement of the implementation.
 
-use Std.Test (assertEq, assertTrue, assertFalse, didFail)
+use Std.Test (assertEq, assertTrue, assertFalse)
 use Std.Num (minInt, maxInt)
 -- `[a, b]` in the tests below desugars to a `vecFromArray` call.
 use Std.Collections.Vector (vecFromArray)
@@ -336,15 +329,12 @@ fun answering (bytes : #[UInt8]) (act : () -> a ! { Entropy | e }) : a ! e =
 @test fun secureIntReadsItsBytesBigEndian () =
   let ones = #[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF] in
   let a = assertEq (answering ones (\u2 -> secureInt ())) (0 - 1) "every bit set" in
-  let b = assertEq (answering #[0x80, 0, 0, 0, 0, 0, 0, 0] (\u2 -> secureInt ())) minInt "the top bit" in
-  assertEq (answering #[0, 0, 0, 0, 0, 0, 0, 1] (\u2 -> secureInt ())) 1 "the bottom bit"
+  let b =
+    assertEq (answering #[0x80, 0, 0, 0, 0, 0, 0, 0] (\u2 -> secureInt ())) minInt "the top bit"
+  in assertEq (answering #[0, 0, 0, 0, 0, 0, 0, 1] (\u2 -> secureInt ())) 1 "the bottom bit"
 
-@test fun aHandlerAnsweringTheWrongCountStopsTheHelpers () =
-  -- Not a key of fewer bytes, nor a `secureInt` that is always 0.
-  let a = assertTrue (didFail (\u2 -> answering #[] (\u3 -> secureInt ()))) "secureInt of none" in
-  let b = assertTrue (didFail (\u2 -> answering #[1] (\u3 -> secureToken 16))) "a short token" in
-  let c = assertTrue (didFail (\u2 -> answering #[1, 2, 3] (\u3 -> secureBetween 0 10))) "a short draw" in
-  assertFalse (didFail (\u2 -> answering #[1, 2] (\u3 -> secureToken 2))) "the right count"
+-- A handler that answers the wrong count stops the program, which no test
+-- here can watch: `buildtools/meadow/tests/secure_random.rs` does.
 
 @test fun secureBetweenStaysInItsRange () =
   let inRange = \lo hi v -> v >= lo and v < hi in
@@ -360,8 +350,12 @@ fun answering (bytes : #[UInt8]) (act : () -> a ! { Entropy | e }) : a ! e =
 @test fun secureBetweenMapsADrawOntoItsRange () =
   -- With a span that is a power of two nothing is drawn again, so a fixed
   -- answer gives a fixed value.
-  let a = assertEq (answering #[0, 0, 0, 0, 0, 0, 0, 5] (\u2 -> secureBetween 10 26)) 15 "5 of 16" in
-  let b = assertEq (answering #[0, 0, 0, 0, 0, 0, 0, 9] (\u2 -> secureBetween 7 8)) 7 "a span of 1" in
+  let a =
+    assertEq (answering #[0, 0, 0, 0, 0, 0, 0, 5] (\u2 -> secureBetween 10 26)) 15 "5 of 16"
+  in
+  let b =
+    assertEq (answering #[0, 0, 0, 0, 0, 0, 0, 9] (\u2 -> secureBetween 7 8)) 7 "a span of 1"
+  in
   -- From `minInt` to `maxInt` the span is 2^64 - 1, and only a draw of 0 is
   -- drawn again: all ones but the last bit is `2^64 - 2`, the last value.
   let top = #[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE] in

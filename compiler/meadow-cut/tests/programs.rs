@@ -300,6 +300,18 @@ fn fails(text: &str) -> String {
     }
 }
 
+/// `prim abort` stops the program with its message, whatever comes after.
+#[test]
+fn abort_stops_with_its_message() {
+    let said = fails(&format!(
+        "cut 0\nentry t:Main/main\nanswer str\n{CONSOLE}\n\
+         def t:Main/main (; k: ptr) =\n  \
+         perform idyll:Prelude/Console.putStr(\"before\\n\"; μ̃ u: unit.\n    \
+         prim abort(\"stopped: on purpose\"; μ̃ s: str. <s | k>))\n"
+    ));
+    assert_eq!(said, "stopped: on purpose");
+}
+
 /// `Entropy.secureBytes` is answered from the operating system, as every
 /// runtime answers it (`meadow_rt::entropy`), and a negative count stops the
 /// program.

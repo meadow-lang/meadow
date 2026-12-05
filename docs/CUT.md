@@ -535,6 +535,11 @@ array of strings, joined), `stringByteLength`, `stringByteAt` (the byte at an
 index, as a `u8`; out of bounds is an error), `stringSlice`, `stringCompare`,
 `arrayLen`, `arrayGet`, `arraySlice` and `arrayConcat`.
 
+`prim abort(s; k)` stops the program with the string `s` on standard error and
+status 1, as a run-time error does; in a thread other than the first it fails
+that thread. It never answers, so its continuation may take any
+representation, and it is no effect: no handler sees it.
+
 **The runtimes turn no value into text but a string.** There is no generic
 `show`: a language converts its values to strings in its own code, an
 integer's digits included (`/`, `%`, digit literals and `concatStrings`), and

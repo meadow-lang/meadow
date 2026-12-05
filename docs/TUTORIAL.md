@@ -3792,6 +3792,13 @@ Also: `catch recover act` runs `recover` on the error, `threw act` answers a
 Use `Result` when the caller should inspect the failure; use `Exn` when it should
 travel a long way untouched. `toResult` converts at the boundary.
 
+When nothing should recover -- an invariant broken, a handler that broke its
+contract -- `abort message` stops the program where it is called: the message
+goes to standard error and it exits with status 1, on every engine. It never
+answers, so it fits where a value of any type is wanted, and it performs no
+effect, so no handler catches it. In a thread other than the first it fails
+that thread, and `await` of the thread fails with the message.
+
 #### Yield and Stream — generators
 
 `Std.Yield` is one operation, `yield : a -> ()`. A producer performs it; a

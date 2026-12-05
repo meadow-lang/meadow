@@ -1365,6 +1365,8 @@ fn prim<'p>(
                 to,
             ))))
         }
+        // The program stops here, with the message as its error.
+        Abort => err(text_arg(&args[0], "abort")?.to_string()),
         StringCompare => {
             let a = text_arg(&args[0], "stringCompare")?;
             let b = text_arg(&args[1], "stringCompare")?;

@@ -4499,6 +4499,83 @@ fn meadowboot_compiles_secure_bytes_for_each_runtime() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// `Std.Exn.abort` compiled by MeadowBoot: the program stops where it is
+/// called, with the message on standard error and status 1, on Glade's JIT,
+/// its executable and Silo; and a handler of `Entropy` answering the wrong
+/// count stops `secureInt` with it.
+#[test]
+fn meadowboot_compiles_abort_for_each_runtime() {
+    let root = meadow_scratch::scratch!("meadowboot-abort-{}", std::process::id());
+    let package = |name: &str, main: &str| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("src")).expect("a package directory");
+        std::fs::write(
+            dir.join("Meadow.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        )
+        .expect("a manifest");
+        std::fs::write(dir.join("src").join("Main.mw"), main).expect("the root module");
+        dir
+    };
+    let stops = package(
+        "Stops",
+        "use Std.Exn (abort)\n\n\
+         fun main () =\n  \
+         let u = println \"before\" in\n  \
+         let n = 1 + abort \"stopped: on purpose\" in\n  \
+         println \"after ${n}\"\n",
+    );
+    let wrong = package(
+        "Wrong",
+        "use Std.Random (Entropy, secureInt)\n\n\
+         fun main () =\n  \
+         println (show (handle secureInt () with { secureBytes n k -> k #[1, 2, 3], return x -> x }))\n",
+    );
+    let run = |dir: &Path, flags: &[&str]| {
+        let out = plain_command(meadowboot_exe())
+            .args(flags)
+            .arg(dir)
+            .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
+            .env("MEADOW", meadow())
+            .env_remove("MEADOWBOOT_EXPANSIONS")
+            .output()
+            .expect("it runs");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    };
+    // The message is the line, as a runtime writes it -- or after `error: `,
+    // as MeadowBoot writes the failure of a run it hands the back end.
+    let said = |err: &str, message: &str| {
+        err.lines()
+            .any(|l| l == message || l.strip_prefix("error: ") == Some(message))
+    };
+    for flags in [
+        &["run", "--offline"][..],
+        &["run", "--offline", "--release"],
+        &["run", "--offline", "--runtime", "silo"],
+    ] {
+        // What the build says comes first on standard output.
+        let (out, err, status) = run(&stops, flags);
+        assert_eq!(status, Some(1), "{flags:?}: {out}{err}");
+        assert!(out.ends_with("before\n"), "{flags:?}: {out}");
+        assert!(!out.contains("after"), "{flags:?}: {out}");
+        assert!(said(&err, "stopped: on purpose"), "{flags:?}: {err}");
+        let (out, err, status) = run(&wrong, flags);
+        assert_eq!(status, Some(1), "{flags:?}: {out}{err}");
+        assert!(
+            said(
+                &err,
+                "Random.secureInt: a handler of Entropy answered 3 bytes where 8 were asked for"
+            ),
+            "{flags:?}: {err}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A function written `@export` is one C can call: a package of them is
 /// built by MeadowBoot as a library -- native, through Silo -- and each is a
 /// C function of the C types its Meadow types are. What calls them here is a

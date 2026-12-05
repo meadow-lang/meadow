@@ -115,3 +115,67 @@ fn every_engine_refuses_a_negative_count() {
         );
     }
 }
+
+/// A handler of `Entropy` that answers three bytes, whatever is asked: each
+/// helper stops the program with `Std.Exn.abort`, saying what it got, rather
+/// than make a short key or a `secureInt` of too few bytes.
+#[test]
+fn a_handler_answering_the_wrong_count_stops_the_helpers() {
+    for (name, call, asked) in [
+        ("secureInt", "show (secureInt ())", 8),
+        ("secureToken", "secureToken 16", 16),
+        ("secureBetween", "show (secureBetween 0 10)", 8),
+    ] {
+        // A package's name is written as a module's is.
+        let dir = package(
+            &format!("Wrong{}", &name[6..]),
+            &format!(
+                "use Std.Random (Entropy, secureInt, secureToken, secureBetween)\n\n\
+                 fun main () =\n  \
+                 let s = handle {call} with {{ secureBytes n k -> k #[1, 2, 3], return x -> x }} in\n  \
+                 println s\n"
+            ),
+        );
+        let want = format!(
+            "Random.{name}: a handler of Entropy answered 3 bytes where {asked} were asked for"
+        );
+        for engine in [
+            &["--backend", "jit"][..],
+            &["--cek"],
+            &["--runtime", "silo"],
+        ] {
+            let out = run(&dir, engine);
+            let said = String::from_utf8_lossy(&out.stdout);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{name} {engine:?}: {said}{err}");
+            assert_eq!(said, "", "{name} {engine:?}");
+            assert!(err.lines().any(|l| l == want), "{name} {engine:?}: {err}");
+        }
+    }
+}
+
+/// The helpers perform `Entropy` and nothing else: a function whose type
+/// says exactly that may call each.
+#[test]
+fn the_helpers_perform_only_entropy() {
+    let dir = package(
+        "OnlyEntropy",
+        "use Std.Random (Entropy, secureBytes, secureInt, secureToken, secureBetween)\n\n\
+         fun bytes () : #[UInt8] ! Entropy = secureBytes 4\n\n\
+         fun token () : String ! Entropy = secureToken 4\n\n\
+         fun int () : Int ! Entropy = secureInt ()\n\n\
+         fun pick () : Int ! Entropy = secureBetween 0 10\n\n\
+         fun main () =\n  \
+         let p = pick () in\n  \
+         let i = int () in\n  \
+         println \"${arrayLen (bytes ())} ${stringByteLength (token ())} ${p >= 0 and p < 10}\"\n",
+    );
+    let out = run(&dir, &["--backend", "vm"]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(said, "4 8 True\n");
+}
