@@ -529,6 +529,22 @@ last release is under _Unreleased_.
 
 ### Fixed
 
+- Glade's scheduler, where threads meet sockets, sleeps and cancels:
+  - A program that only reads and writes sockets is no longer now and then
+    told it has deadlocked while it runs (#127). The scheduler counted the
+    last running thread out and then looked for calls under way, and a call
+    answered in between was missed by both. Both are one count now. It is
+    what failed `Std.Http`'s tests under MeadowBoot on a busy machine.
+  - A cancel that came just as a thread began a socket call, a
+    `Time.sleep` or an STM `retry` no longer panics the runtime and ends
+    the run. The canceller could take the thread out of its wait as the
+    thread, seeing the cancel itself, went to take itself back. It could
+    happen to a `Thread.timeout` or a `Thread.race` around a socket call.
+  - A deadlock is reported, rather than the program hanging, when the last
+    thing anyone could have been woken by is a socket call whose thread was
+    cancelled while it was being made, and the call ends after every other
+    thread has begun to wait.
+
 - `meadow` colours its output again, as it did before it was MeadowBoot. On a
   terminal, and unless `NO_COLOR` is set: the verbs of `Finished`, `Running`
   and `Copied` lines bold green and `Executable` bold cyan; `error:` bold red
