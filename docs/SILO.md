@@ -208,7 +208,12 @@ red-black tree taking 4.2 million insertions (`benchmarks/`, `rbtree`):
 (ins l k) x r` -- is built in the frame's code. The token rides in the frame
   as one more capture, an `i64` nobody counts; a frame erased without being
   entered gives it back. Frames are entered once, so this is safe where a
-  closure's code, which may run any number of times, is not.
+  closure's code, which may run any number of times, is not. A frame built
+  as an object -- stored rather than called, as a `handle`'s continuation
+  is -- gives its token back as it is built, and carries none: erasing an
+  object cannot tell a token from an `Int`, so one dropped unentered, as a
+  clause that never resumes drops that continuation, never freed the token,
+  and a trace later swept it as garbage, giving up fields long since freed.
 - **Per arm.** An arm that still wants the scrutinee -- it returns it, or a
   decision tree tested it and an arm uses it whole -- _keeps_ it, borrowing
   the fields it uses, while every other arm consumes it and can build in its
@@ -390,10 +395,11 @@ through, so that no address one garbage block names is handed out while
 another may still name it.
 
 **Tokens.** A reuse token -- a dead block kept to build the next one in -- is
-carried in a frame built as a closure as an `Int`, since it is not counted.
-So a closure's `Int` fields are read as possible references too: a token a
-live frame holds is kept, and one only garbage holds is freed with it, as the
-memory it is, without giving up the fields it no longer has.
+never in a closure: a frame built as one gives its token back first (see
+"Across a call" above), so a closure's `Int` fields are numbers to the trace
+like any other's. A token lives only in a frame on a stack, which is scanned
+conservatively, or in a shadow record, which a discarded continuation gives
+up.
 
 **What it costs.** For a program that cannot tie a knot, nothing. For one that
 can: a bit set as each block is carved from a chunk; the barrier's load and
