@@ -20,10 +20,30 @@
 -- request unless either side says `Connection: close`. `serveTls` is the same
 -- over TLS, from a certificate chain and key in PEM files.
 --
+-- A server reads a request's body whole before its handler is called, so it
+-- takes no more than its `Limits` say: a head -- the request line and the
+-- headers -- of up to 64 KiB, and a body of up to 1 MiB, unless it is served
+-- with others (`serveWith` and its kin). A head over the limit is answered
+-- `431`, a body over it `413`, and a `Content-Length` over it is refused
+-- before any of the body is read. What is not plainly one request is
+-- answered `400`: both `Content-Length` and `Transfer-Encoding`, two lengths
+-- that differ, a length that is not digits, a chunk not ended by a line
+-- break, a header line without a name. A `Transfer-Encoding` other than
+-- `chunked` is `501`. These are what a proxy in front might read otherwise,
+-- and so pass a request hidden in another's body. Each of these refusals
+-- closes the connection.
+--
+-- A header is sent only when its name is a token and its value holds no
+-- line break and no NUL, since either would let what follows be read as a
+-- header, or a response, of its own. A response with such a header is not
+-- sent: the server logs why and answers `500`, `writeResponse` returns an
+-- `Err`, and so does the client for a request.
+--
 -- The client sends `Connection: close` and reads the body by
 -- `Content-Length`, chunk by chunk (`Transfer-Encoding: chunked`), or to the
--- end of the stream. It follows no redirect: a 301 is a response like any
--- other, its `Location` header there to read.
+-- end of the stream, refusing the framing a server refuses. It follows no
+-- redirect: a 301 is a response like any other, its `Location` header there
+-- to read.
 --
 -- Headers are name and value pairs in the order they came; `header` finds one
 -- whatever its case.
@@ -34,6 +54,7 @@ use Std.Tls as Tls
 use Std.Log as Log
 use Std.Eff (Eff)
 use Std.Thread as Thread
+use Std.Time as Time
 use Std.String as S
 use Std.Collections.Vector as V
 use Std.Collections.Vector (vecFromArray)
@@ -42,7 +63,8 @@ use Std.Maybe.Maybe.*
 use Std.Result.Result.*
 use Std.Bytes (bytesEmpty, bytesLength, bytesSlice, bytesConcat)
 use Std.Tuple (fst, snd)
-use Std.Num.Int (max)
+use Std.Num.Int (max, min)
+use Std.Bool (not)
 
 -- --- requests and responses --------------------------------------------------
 
@@ -117,20 +139,103 @@ use Std.Num.Int (max)
   | 415 -> "Unsupported Media Type"
   | 422 -> "Unprocessable Content"
   | 429 -> "Too Many Requests"
+  | 431 -> "Request Header Fields Too Large"
   | 500 -> "Internal Server Error"
   | 501 -> "Not Implemented"
   | 502 -> "Bad Gateway"
   | 503 -> "Service Unavailable"
   | 504 -> "Gateway Timeout"
+  | 505 -> "HTTP Version Not Supported"
   | _ -> if status < 400 then "OK" else if status < 500 then "Client Error" else "Server Error"
+
+-- --- limits ------------------------------------------------------------------
+
+-- The most a server takes of a request, in bytes: its head -- the request
+-- line and the headers, together -- and its body.
+@pub record Limits = {
+  maxHead : Int,
+  maxBody : Int
+}
+
+-- A head of up to 64 KiB and a body of up to 1 MiB: what `serve`,
+-- `serveOn`, `serveOne` and `serveTls` take. For others, serve with
+-- `serveWith` and its kin:
+--
+--   Http.serveWith { Http.defaultLimits | maxBody = 16777216 } "0.0.0.0" 8080 hello
+@pub def defaultLimits : Limits = Limits { maxHead = 65536, maxBody = 1048576 }
+
+-- No limit: what the client takes of a response's body.
+def noLimit : Int = 4611686018427387904
+
+-- --- bytes -------------------------------------------------------------------
+
+-- `parts`, one after another. Joined a half at a time, each byte is copied
+-- once for each halving, where joining them one by one would copy all that
+-- came before again for each.
+fun joinBytes (parts : [#[UInt8]]) : #[UInt8] = joinRange parts 0 (V.len parts)
+
+fun joinRange (parts : [#[UInt8]]) (lo : Int) (hi : Int) : #[UInt8] =
+  if hi - lo <= 0 then bytesEmpty
+  else if hi - lo == 1 then V.getOr bytesEmpty parts lo
+  else
+    (let mid = lo + (hi - lo) / 2 in bytesConcat (joinRange parts lo mid) (joinRange parts mid hi))
+
+-- Does `keep` hold of every byte of `t`?
+fun allBytes (keep : UInt8 -> Bool) (t : String) : Bool = allBytesFrom keep t 0
+
+fun allBytesFrom (keep : UInt8 -> Bool) (t : String) (i : Int) : Bool =
+  if i >= S.byteLength t then True
+  else if keep (stringByteAt t i) then allBytesFrom keep t (i + 1)
+  else False
+
+-- A byte a token -- a method, a header's name -- may hold.
+fun tokenByte (c : UInt8) : Bool =
+  let n = toInt c in
+  (n >= 48 and n <= 57)
+    or (n >= 65 and n <= 90)
+    or (n >= 97 and n <= 122)
+    or n == 33
+    or (n >= 35 and n <= 39)
+    or n == 42
+    or n == 43
+    or n == 45
+    or n == 46
+    or (n >= 94 and n <= 96)
+    or n == 124
+    or n == 126
+
+fun isToken (t : String) : Bool = not (S.isEmpty t) and allBytes tokenByte t
+
+-- A byte a header's value may hold: anything but a line break or a NUL.
+fun valueByte (c : UInt8) : Bool = let n = toInt c in n != 0 and n != 10 and n != 13
+
+-- A byte a request's target may hold: nothing blank, nothing that controls.
+fun targetByte (c : UInt8) : Bool = let n = toInt c in n > 32 and n != 127
+
+-- Why `headers` cannot be sent, if they cannot.
+fun unsendable (headers : [(String, String)]) : Maybe String =
+  match V.find (\h -> not (isToken (fst h)) or not (allBytes valueByte (snd h))) headers with
+  | None -> None
+  | Just (name, _) ->
+      if isToken name then Just "the header `${name}` has a line break or a NUL in its value"
+      else Just "a header's name is not a token"
 
 -- --- reading from a stream ---------------------------------------------------
 --
 -- What is read past what was asked for is handed on, as `rest`: the start of
--- the next request on a kept connection.
+-- the next request on a kept connection. What a peer sends is read into
+-- pieces and joined once a part of the message is whole, so that however
+-- slowly it comes, nothing read is copied again for each piece after it;
+-- and a reader part way through what it has keeps its place, an index into
+-- those bytes, rather than slicing off the rest at each step.
 
--- The most a head -- the request or status line and the headers -- may be.
-def maxHead : Int = 65536
+-- Why a message could not be read: the stream ended before any of it, or it
+-- is refused, with the status a server answers and why.
+data Failure = Ended | Refused Int String
+
+use Failure.*
+
+fun failureText (f : Failure) : String = match f with | Ended -> "closed" | Refused _ why -> why
 
 -- Where the first `\r\n\r\n` at or after `i` starts.
 fun blankAt (b : #[UInt8]) (i : Int) : Maybe Int =
@@ -147,83 +252,141 @@ fun lineEndAt (b : #[UInt8]) (i : Int) : Maybe Int =
   else if arrayGet b i == toUInt8 13 and arrayGet b (i + 1) == toUInt8 10 then Just i
   else lineEndAt b (i + 1)
 
--- A head and what came after it. `Err "closed"` where the stream ended
--- before any of it: a kept connection the other end let go.
-fun readHead (s : Stream) (have : #[UInt8]) (from : Int)
-    : Result String (#[UInt8], #[UInt8]) ! { Net | e } =
-  match blankAt have from with
-  | Just i -> Ok (bytesSlice have 0 i, bytesSlice have (i + 4) (bytesLength have))
+-- A head of at most `most` bytes, and what came after it, from `have` --
+-- what was read past the message before -- and what more `s` sends.
+fun readHead (s : Stream) (most : Int) (have : #[UInt8])
+    : Result Failure (#[UInt8], #[UInt8]) ! { Net | e } =
+  if bytesLength have == 0 then headFrom s most [] 0 bytesEmpty
+  else headWith s most [] 0 bytesEmpty have
+
+-- `parts` are the `total` bytes so far, `tail` the last three of them.
+fun headFrom (s : Stream) (most : Int) (parts : [#[UInt8]]) (total : Int) (tail : #[UInt8])
+    : Result Failure (#[UInt8], #[UInt8]) ! { Net | e } =
+  match Net.read s 16384 with
+  | Err why -> Err (Refused 400 why)
+  | Ok more ->
+      if bytesLength more > 0 then headWith s most parts total tail more
+      else if total == 0 then Err Ended
+      else Err (Refused 400 "the connection closed mid-head")
+
+-- The same, with `more` just read: only it, and the three bytes before it,
+-- are looked through for the blank line.
+fun headWith
+    (s : Stream)
+    (most : Int)
+    (parts : [#[UInt8]])
+    (total : Int)
+    (tail : #[UInt8])
+    (more : #[UInt8])
+    : Result Failure (#[UInt8], #[UInt8]) ! { Net | e } =
+  let window = bytesConcat tail more in
+  let all = V.pushBack parts more in
+  match blankAt window 0 with
+  | Just k ->
+      (let i = total - bytesLength tail + k in
+       if i > most then Err (Refused 431 "the head is too large")
+       else (let b = joinBytes all in Ok (bytesSlice b 0 i, bytesSlice b (i + 4) (bytesLength b))))
   | None ->
-      if bytesLength have > maxHead then Err "the head is too long"
-      else
-        (match Net.read s 16384 with
-         | Err why -> Err why
-         | Ok more ->
-             if bytesLength more == 0 then
-               (if bytesLength have == 0 then Err "closed"
-                else Err "the connection closed mid-head")
-             else readHead s (bytesConcat have more) (max 0 (bytesLength have - 3)))
+      (let now = total + bytesLength more in
+       let last = bytesSlice window (max 0 (bytesLength window - 3)) (bytesLength window) in
+       if now > most then Err (Refused 431 "the head is too large")
+       else headFrom s most all now last)
 
--- At least `n` bytes, starting with `have`.
-fun readAtLeast (s : Stream) (have : #[UInt8]) (n : Int) : Result String #[UInt8] ! { Net | e } =
-  if bytesLength have >= n then Ok have
+-- Exactly `n` bytes from `buf` at `at`, reading what is missing, and where
+-- the reader is then.
+fun takeAt (s : Stream) (buf : #[UInt8]) (at : Int) (n : Int)
+    : Result Failure (#[UInt8], #[UInt8], Int) ! { Net | e } =
+  if bytesLength buf - at >= n then Ok (bytesSlice buf at (at + n), buf, at + n)
   else
-    (match Net.read s (max 16384 (n - bytesLength have)) with
-     | Err why -> Err why
-     | Ok more ->
-         if bytesLength more == 0 then Err "the connection closed mid-body"
-         else readAtLeast s (bytesConcat have more) n)
+    (let first = bytesSlice buf at (bytesLength buf) in
+     match gather s [first] (bytesLength first) n with
+     | Err f -> Err f
+     | Ok b -> Ok (bytesSlice b 0 n, b, n))
 
--- Exactly `n` bytes, and what came after them.
-fun readExact (s : Stream) (have : #[UInt8]) (n : Int)
-    : Result String (#[UInt8], #[UInt8]) ! { Net | e } =
-  match readAtLeast s have n with
-  | Err why -> Err why
-  | Ok b -> Ok (bytesSlice b 0 n, bytesSlice b n (bytesLength b))
+-- Pieces read until there are at least `n` bytes, joined.
+fun gather (s : Stream) (parts : [#[UInt8]]) (got : Int) (n : Int)
+    : Result Failure #[UInt8] ! { Net | e } =
+  if got >= n then Ok (joinBytes parts)
+  else
+    (match Net.read s (max 16384 (min 1048576 (n - got))) with
+     | Err why -> Err (Refused 400 why)
+     | Ok more ->
+         if bytesLength more == 0 then Err (Refused 400 "the connection closed mid-body")
+         else gather s (V.pushBack parts more) (got + bytesLength more) n)
 
 -- Everything to the end of the stream.
-fun readToEnd (s : Stream) (have : #[UInt8]) : Result String #[UInt8] ! { Net | e } =
+fun readToEnd (s : Stream) (parts : [#[UInt8]]) : Result Failure #[UInt8] ! { Net | e } =
   match Net.read s 65536 with
-  | Err why -> Err why
-  | Ok more -> if bytesLength more == 0 then Ok have else readToEnd s (bytesConcat have more)
+  | Err why -> Err (Refused 400 why)
+  | Ok more ->
+      if bytesLength more == 0 then Ok (joinBytes parts) else readToEnd s (V.pushBack parts more)
 
--- A line, without its `\r\n`, and what came after it.
-fun readLine (s : Stream) (have : #[UInt8]) : Result String (String, #[UInt8]) ! { Net | e } =
-  match lineEndAt have 0 with
-  | Just i -> Ok (bytesToString (bytesSlice have 0 i), bytesSlice have (i + 2) (bytesLength have))
+-- A line of at most `most` bytes from `buf` at `at`, without its `\r\n`, and
+-- where the reader is then. `from` is where to look for its end: what was
+-- looked through before was not it.
+fun lineFrom (s : Stream) (buf : #[UInt8]) (at : Int) (from : Int) (most : Int)
+    : Result Failure (String, #[UInt8], Int) ! { Net | e } =
+  match lineEndAt buf from with
+  | Just i ->
+      if i - at > most then Err (Refused 400 "a line of the body is too long")
+      else Ok (bytesToString (bytesSlice buf at i), buf, i + 2)
   | None ->
-      (match Net.read s 16384 with
-       | Err why -> Err why
-       | Ok more ->
-           if bytesLength more == 0 then Err "the connection closed mid-line"
-           else readLine s (bytesConcat have more))
+      if bytesLength buf - at > most then Err (Refused 400 "a line of the body is too long")
+      else
+        (match Net.read s 16384 with
+         | Err why -> Err (Refused 400 why)
+         | Ok more ->
+             if bytesLength more == 0 then Err (Refused 400 "the connection closed mid-body")
+             else
+               (let pending = bytesSlice buf at (bytesLength buf) in
+                lineFrom s (bytesConcat pending more) 0 (max 0 (bytesLength pending - 1)) most))
 
--- A body sent `Transfer-Encoding: chunked`, joined, and what came after it.
-fun readChunked (s : Stream) (have : #[UInt8]) (body : #[UInt8])
-    : Result String (#[UInt8], #[UInt8]) ! { Net | e } =
-  match readLine s have with
-  | Err why -> Err why
-  | Ok (line, rest) ->
-      (let size = M.unwrapOr (0 - 1) (hexOf (S.trim (V.getOr "" (S.split ";" line) 0))) in
-       if size < 0 then Err "a chunk's size is not a number"
-       else if size == 0 then
-         -- The trailer, if any, to the blank line that ends it.
-         (match skipTrailer s rest with
-          | Err why -> Err why
-          | Ok after -> Ok (body, after))
-       else
-         (match readExact s rest (size + 2) with
-          | Err why -> Err why
-          | Ok (chunk, after) -> readChunked s after (bytesConcat body (bytesSlice chunk 0 size))))
+-- A body sent `Transfer-Encoding: chunked` from `buf` at `at`, of at most
+-- `most` bytes, joined, and what came after it. `parts` are the chunks so
+-- far, `total` bytes of them.
+fun chunks (s : Stream) (most : Int) (buf : #[UInt8]) (at : Int) (parts : [#[UInt8]]) (total : Int)
+    : Result Failure (#[UInt8], #[UInt8]) ! { Net | e } =
+  match lineFrom s buf at at 1024 with
+  | Err f -> Err f
+  | Ok (line, buf1, at1) ->
+      (match hexOf (S.trim (V.getOr "" (S.split ";" line) 0)) with
+       | None -> Err (Refused 400 "a chunk's size is not a number")
+       | Just size ->
+           if size > most - total then Err (Refused 413 "the body is too large")
+           else if size == 0 then
+             (match trailer s buf1 at1 0 with
+              | Err f -> Err f
+              | Ok (buf2, at2) -> Ok (joinBytes parts, bytesSlice buf2 at2 (bytesLength buf2)))
+           else
+             (match takeAt s buf1 at1 (size + 2) with
+              | Err f -> Err f
+              | Ok (chunk, buf2, at2) ->
+                  if arrayGet chunk size != toUInt8 13
+                    or arrayGet chunk (size + 1) != toUInt8 10 then
+                    Err (Refused 400 "a chunk is not ended by a line break")
+                  else
+                    chunks
+                      s
+                      most
+                      buf2
+                      at2
+                      (V.pushBack parts (bytesSlice chunk 0 size))
+                      (total + size)))
 
-fun skipTrailer (s : Stream) (have : #[UInt8]) : Result String #[UInt8] ! { Net | e } =
-  match readLine s have with
-  | Err why -> Err why
-  | Ok (line, rest) -> if line == "" then Ok rest else skipTrailer s rest
+-- The trailer, if any, to the blank line that ends it, and where the reader
+-- is then: `seen` bytes of it so far.
+fun trailer (s : Stream) (buf : #[UInt8]) (at : Int) (seen : Int)
+    : Result Failure (#[UInt8], Int) ! { Net | e } =
+  match lineFrom s buf at at 8192 with
+  | Err f -> Err f
+  | Ok (l, buf1, at1) ->
+      if l == "" then Ok (buf1, at1)
+      else if seen > defaultLimits.maxHead then Err (Refused 431 "the trailer is too large")
+      else trailer s buf1 at1 (seen + S.byteLength l)
 
--- A hexadecimal number.
+-- A hexadecimal number of at most fifteen digits, so that it cannot overflow.
 fun hexOf (t : String) : Maybe Int =
-  if t == "" then None
+  if t == "" or S.byteLength t > 15 then None
   else
     V.foldl
       (\acc ch ->
@@ -235,7 +398,12 @@ fun hexDigit (ch : Char) : Int =
   let c = charCode ch in
   if c >= 48 and c <= 57 then c - 48 else if c >= 97 and c <= 102 then c - 87 else 0 - 1
 
--- The start line and the headers of a head.
+-- A length: one to eighteen digits, so that it cannot overflow, and no sign.
+fun lengthOf (t : String) : Maybe Int =
+  if S.isEmpty t or S.byteLength t > 18 or not (allBytes S.isDigitByte t) then None else S.toInt t
+
+-- The start line and the headers of a head, leniently: a line that is not a
+-- header is passed over.
 fun headParts (head : #[UInt8]) : (String, [(String, String)]) =
   let lines = S.split "\r\n" (bytesToString head) in
   (
@@ -248,66 +416,170 @@ fun headParts (head : #[UInt8]) : (String, [(String, String)]) =
       (V.drop lines 1)
   )
 
--- A message's body, by what its headers say: chunked, of a length, or --
--- where `toEnd` -- whatever is left of the stream. A request without either
--- has none.
-fun readBody (s : Stream) (headers : [(String, String)]) (rest : #[UInt8]) (toEnd : Bool)
-    : Result String (#[UInt8], #[UInt8]) ! { Net | e } =
-  if M.unwrapOr "" (M.map S.toLower (header "Transfer-Encoding" headers)) == "chunked" then
-    readChunked s rest bytesEmpty
+-- A request's headers, strictly: a line without a colon, a name that is not
+-- a token -- a space before the colon, a line folded onto the one before --
+-- or a value with a line break in it is refused.
+fun requestHeaders (lines : [String]) : Result Failure [(String, String)] =
+  V.foldl
+    (\acc l ->
+      match acc with
+      | Err f -> Err f
+      | Ok hs ->
+          (match headerLine l with
+           | Err f -> Err f
+           | Ok h -> Ok (V.pushBack hs h)))
+    (Ok [])
+    lines
+
+fun headerLine (l : String) : Result Failure (String, String) =
+  match S.indexOf ":" l with
+  | None -> Err (Refused 400 "a header line has no colon")
+  | Just i ->
+      (let name = S.take l i in
+       let raw = S.drop l (i + 1) in
+       if not (isToken name) then Err (Refused 400 "a header's name is not a token")
+       else if not (allBytes valueByte raw) then
+         Err (Refused 400 "a header's value has a line break in it")
+       else Ok (name, S.trim raw))
+
+-- A request line's method, target and version.
+fun requestLine (start : String) : Result Failure (String, String, String) =
+  let words = S.split " " start in
+  match (V.get words 0, V.get words 1, V.get words 2) with
+  | (Just method, Just target, Just version) ->
+      if V.len words != 3 then Err (Refused 400 "not a request line")
+      else if not (isToken method) then Err (Refused 400 "the method is not a token")
+      else if S.isEmpty target or not (allBytes targetByte target) then
+        Err (Refused 400 "the target has a space or a control character in it")
+      else if version != "HTTP/1.1" and version != "HTTP/1.0" then
+        Err (Refused 505 "only HTTP/1.1 and HTTP/1.0 are spoken here")
+      else Ok (method, target, version)
+  | _ -> Err (Refused 400 "not a request line")
+
+-- A status: three digits.
+fun statusOf (t : String) : Maybe Int =
+  if S.byteLength t == 3 and allBytes S.isDigitByte t then S.toInt t else None
+
+-- Every value of the headers called `name`, whatever its case.
+fun allOf (name : String) (headers : [(String, String)]) : [String] =
+  let want = S.toLower name in
+  V.map snd (V.filter (\h -> S.toLower (fst h) == want) headers)
+
+-- How a message's body is told apart from what follows it.
+data Framing = NoBody | Length Int | Chunks | ToEnd
+
+use Framing.*
+
+-- A message's framing, by what its headers say: chunked, of a length, or --
+-- where neither is said -- none, or where `toEnd`, whatever is left of the
+-- stream. Headers that could be read two ways are refused.
+fun framingOf (headers : [(String, String)]) (toEnd : Bool) : Result Failure Framing =
+  let encodings = allOf "Transfer-Encoding" headers in
+  let lengths = allOf "Content-Length" headers in
+  if not (V.isEmpty encodings) then
+    (if not (V.isEmpty lengths) then Err (Refused 400 "both Content-Length and Transfer-Encoding")
+     else if V.len encodings == 1 and S.toLower (S.trim (V.getOr "" encodings 0)) == "chunked" then
+       Ok Chunks
+     else Err (Refused 501 "a Transfer-Encoding other than chunked"))
   else
-    (match M.andThen (\v -> S.toInt (S.trim v)) (header "Content-Length" headers) with
-     | Just n -> readExact s rest n
-     | None ->
-         if toEnd then
-           (match readToEnd s rest with
-            | Err why -> Err why
-            | Ok b -> Ok (b, bytesEmpty))
-         else Ok (bytesEmpty, rest))
+    (match V.get lengths 0 with
+     | None -> Ok (if toEnd then ToEnd else NoBody)
+     | Just first ->
+         if V.any (\l -> l != first) lengths then Err (Refused 400 "two different Content-Lengths")
+         else
+           (match lengthOf first with
+            | None -> Err (Refused 400 "the Content-Length is not a length")
+            | Just n -> Ok (Length n)))
+
+-- A body of at most `most` bytes, framed so, and what came after it.
+fun readBody (s : Stream) (most : Int) (framing : Framing) (rest : #[UInt8])
+    : Result Failure (#[UInt8], #[UInt8]) ! { Net | e } =
+  match framing with
+  | NoBody -> Ok (bytesEmpty, rest)
+  | Length n ->
+      if n > most then Err (Refused 413 "the body is too large")
+      else
+        (match takeAt s rest 0 n with
+         | Err f -> Err f
+         | Ok (body, buf, at) -> Ok (body, bytesSlice buf at (bytesLength buf)))
+  | Chunks -> chunks s most rest 0 [] 0
+  | ToEnd ->
+      (match readToEnd s [rest] with
+       | Err f -> Err f
+       | Ok b -> Ok (b, bytesEmpty))
+
+-- A request from `s`, of no more than `lim` allows, what came after it, and
+-- whether the connection is to be kept for another.
+fun readRequestWithin (lim : Limits) (s : Stream) (have : #[UInt8])
+    : Result Failure (Request, #[UInt8], Bool) ! { Net | e } =
+  match readHead s lim.maxHead have with
+  | Err f -> Err f
+  | Ok (head, rest) ->
+      (let lines = S.split "\r\n" (bytesToString head) in
+       match requestLine (V.getOr "" lines 0) with
+       | Err f -> Err f
+       | Ok (method, target, version) ->
+           (match requestHeaders (V.drop lines 1) with
+            | Err f -> Err f
+            | Ok headers ->
+                (match framingOf headers False with
+                 | Err f -> Err f
+                 | Ok framing ->
+                     (match readBody s lim.maxBody framing rest with
+                      | Err f -> Err f
+                      | Ok (body, after) ->
+                          Ok (requestOf method target version headers body after)))))
+
+fun requestOf
+    (method : String)
+    (target : String)
+    (version : String)
+    (headers : [(String, String)])
+    (body : #[UInt8])
+    (after : #[UInt8])
+    : (Request, #[UInt8], Bool) =
+  let (path, query) =
+    (match S.indexOf "?" target with
+     | Just i -> (S.take target i, S.drop target (i + 1))
+     | None -> (target, ""))
+  in
+  let connection = M.unwrapOr "" (M.map S.toLower (header "Connection" headers)) in
+  let keep = if version == "HTTP/1.0" then connection == "keep-alive" else connection != "close" in
+  (Request { method, path, query, headers, body }, after, keep)
 
 -- A request from `s`, what came after it, and whether the connection is to
--- be kept for another.
+-- be kept for another; within `defaultLimits`.
 @pub fun readRequest (s : Stream) (have : #[UInt8])
     : Result String (Request, #[UInt8], Bool) ! { Net | e } =
-  match readHead s have 0 with
-  | Err why -> Err why
-  | Ok (head, rest) ->
-      (match headParts head with
-       | (start, headers) ->
-           (let words = S.split " " start in
-            match (V.get words 0, V.get words 1, V.get words 2) with
-            | (Just method, Just target, Just version) ->
-                (match readBody s headers rest False with
-                 | Err why -> Err why
-                 | Ok (body, after) ->
-                     (let (path, query) =
-                        (match S.indexOf "?" target with
-                         | Just i -> (S.take target i, S.drop target (i + 1))
-                         | None -> (target, ""))
-                      in
-                      let connection =
-                        M.unwrapOr "" (M.map S.toLower (header "Connection" headers))
-                      in
-                      let keep =
-                        if version == "HTTP/1.0" then connection == "keep-alive"
-                        else connection != "close"
-                      in Ok (Request { method, path, query, headers, body }, after, keep)))
-            | _ -> Err "not a request line: `${start}`"))
+  match readRequestWithin defaultLimits s have with
+  | Err f -> Err (failureText f)
+  | Ok got -> Ok got
 
 -- A response from `s`, read to its end.
 @pub fun readResponse (s : Stream) : Result String Response ! { Net | e } =
-  match readHead s bytesEmpty 0 with
-  | Err why -> Err why
+  match responseFrom s with
+  | Err f -> Err (failureText f)
+  | Ok r -> Ok r
+
+fun responseFrom (s : Stream) : Result Failure Response ! { Net | e } =
+  match readHead s defaultLimits.maxHead bytesEmpty with
+  | Err f -> Err f
   | Ok (head, rest) ->
       (match headParts head with
        | (start, headers) ->
-           (let words = S.split " " start in
-            match S.toInt (V.getOr "" words 1) with
-            | None -> Err "not a status line: `${start}`"
+           (match statusOf (V.getOr "" (S.split " " start) 1) with
+            | None -> Err (Refused 400 "not a status line: `${start}`")
             | Just status ->
-                (match readBody s headers rest True with
-                 | Err why -> Err why
-                 | Ok (body, _) -> Ok (Response { status, headers, body }))))
+                (match framingOf headers True with
+                 | Err f -> Err f
+                 | Ok framing ->
+                     (match readBody s noLimit (bodiless status framing) rest with
+                      | Err f -> Err f
+                      | Ok (body, _) -> Ok (Response { status, headers, body })))))
+
+-- A `1xx`, a `204` and a `304` have no body, whatever their headers say.
+fun bodiless (status : Int) (framing : Framing) : Framing =
+  if status < 200 or status == 204 or status == 304 then NoBody else framing
 
 -- --- writing -----------------------------------------------------------------
 
@@ -315,39 +587,76 @@ fun headLines (headers : [(String, String)]) : String =
   S.concatAll (V.map (\h -> match h with | (n, v) -> "${n}: ${v}\r\n") headers)
 
 -- `r` to `s`: its own headers, and `Content-Length` and `Connection` where it
--- has not said them.
+-- has not said them. Nothing is written, and the answer is an `Err`, where a
+-- header's name is not a token or its value has a line break or a NUL in it.
 @pub fun writeResponse (s : Stream) (r : Response) (keep : Bool) : Result String () ! { Net | e } =
-  let extra =
-    V.concat [
-      (if M.isSome (header "Content-Length" r.headers) then []
-       else [("Content-Length", show (bytesLength r.body))]),
-      (if M.isSome (header "Connection" r.headers) then []
-       else [("Connection", if keep then "keep-alive" else "close")])
-    ]
-  in
-  let head =
-    "HTTP/1.1 ${show r.status} ${reason r.status}\r\n${headLines (V.append r.headers extra)}\r\n"
-  in match Net.writeText s head with
-     | Err why -> Err why
-     | Ok _ -> if bytesLength r.body == 0 then Ok () else Net.write s r.body
+  match unsendable r.headers with
+  | Just why -> Err why
+  | None ->
+      (let extra =
+         V.concat [
+           (if M.isSome (header "Content-Length" r.headers) then []
+            else [("Content-Length", show (bytesLength r.body))]),
+           (if M.isSome (header "Connection" r.headers) then []
+            else [("Connection", if keep then "keep-alive" else "close")])
+         ]
+       in
+       let head =
+         "HTTP/1.1 ${show r.status} ${reason r.status}\r\n${headLines (V.append r.headers extra)}\r\n"
+       in match Net.writeText s head with
+          | Err why -> Err why
+          | Ok _ -> if bytesLength r.body == 0 then Ok () else Net.write s r.body)
 
 -- --- serving -----------------------------------------------------------------
 
 -- The requests of one connection, each answered, until it is closed.
-fun connection (s : Stream) (handler : Request -> Response ! Eff) (have : #[UInt8]) : () ! Eff =
-  match readRequest s have with
-  | Err why ->
-      (let u =
-         if why == "closed" then ()
-         else
-           (let w = writeResponse s (text 400 "${why}\n") False in
-            Log.debug "a bad request: ${why}")
-       in Net.close s)
-  | Ok (req, rest, keep) ->
-      (let resp = handler req in
-       match writeResponse s resp keep with
+fun connection (lim : Limits) (s : Stream) (handler : Request -> Response ! Eff) (have : #[UInt8])
+    : () ! Eff =
+  match readRequestWithin lim s have with
+  | Err Ended -> Net.close s
+  | Err (Refused status why) ->
+      (let u = Log.debug "a request refused, ${show status}: ${why}" in
+       let w = writeResponse s (text status "${why}\n") False in
+       let d = linger s in
+       Net.close s)
+  | Ok (req, rest, keep) -> answer lim s handler (handler req) rest keep
+
+-- `resp` to `s`, unless it cannot be sent, and then the next request.
+fun answer
+    (lim : Limits)
+    (s : Stream)
+    (handler : Request -> Response ! Eff)
+    (resp : Response)
+    (rest : #[UInt8])
+    (keep : Bool)
+    : () ! Eff =
+  match unsendable resp.headers with
+  | Just why ->
+      (let u = Log.error "a response was not sent: ${why}" in
+       let w = writeResponse s (text 500 "the response could not be sent\n") False in
+       Net.close s)
+  | None ->
+      (match writeResponse s resp keep with
        | Err why -> (let u = Log.debug "a response not sent: ${why}" in Net.close s)
-       | Ok _ -> if keep then connection s handler rest else Net.close s)
+       | Ok _ -> if keep then connection lim s handler rest else Net.close s)
+
+-- Before closing on a client that may still be sending -- a body refused
+-- unread -- read what it sends for a moment, so that the close does not reset
+-- the connection before the client has read why. At most 1 MiB, and at most
+-- 64 reads, each waiting at most 200 ms: a client sending a byte at a time
+-- holds the connection no longer than that.
+fun linger (s : Stream) : () ! { Net | e } =
+  match Net.setTimeout s 200 with
+  | Err _ -> ()
+  | Ok _ -> lingerFor s 1048576
+
+fun lingerFor (s : Stream) (left : Int) : () ! { Net | e } =
+  if left <= 0 then ()
+  else
+    (match Net.read s 65536 with
+     | Err _ -> ()
+     | Ok more ->
+         if bytesLength more == 0 then () else lingerFor s (left - max 16384 (bytesLength more)))
 
 -- Has `l` been closed? Then an `accept` that failed will not succeed again,
 -- where one that failed for want of a file handle, say, may.
@@ -357,26 +666,43 @@ fun closed (l : Listener) : Bool ! { Net | e } =
 -- Each connection `l` takes, answered on a thread of its own, until `l` is
 -- closed.
 @pub fun serveOn (l : Listener) (handler : Request -> Response ! Eff) : () ! Eff =
+  serveOnWith defaultLimits l handler
+
+-- The same, taking no more of a request than `lim` allows.
+@pub fun serveOnWith (lim : Limits) (l : Listener) (handler : Request -> Response ! Eff)
+    : () ! Eff =
   match Net.accept l with
-  | Err why -> if closed l then () else (let u = Log.warn "accept: ${why}" in serveOn l handler)
+  | Err why ->
+      if closed l then () else (let u = Log.warn "accept: ${why}" in serveOnWith lim l handler)
   | Ok (s, _) ->
-      (let t = Thread.spawn (\() -> connection s handler bytesEmpty) in serveOn l handler)
+      (let t = Thread.spawn (\() -> connection lim s handler bytesEmpty) in
+       serveOnWith lim l handler)
 
 -- The next connection `l` takes, answered here, on this thread: what a test
 -- or a server of one client at a time wants.
 @pub fun serveOne (l : Listener) (handler : Request -> Response ! Eff) : () ! Eff =
+  serveOneWith defaultLimits l handler
+
+-- The same, taking no more of a request than `lim` allows.
+@pub fun serveOneWith (lim : Limits) (l : Listener) (handler : Request -> Response ! Eff)
+    : () ! Eff =
   match Net.accept l with
   | Err why -> Log.warn "accept: ${why}"
-  | Ok (s, _) -> connection s handler bytesEmpty
+  | Ok (s, _) -> connection lim s handler bytesEmpty
 
 -- `handler` serving HTTP on `host`'s `port`, until the program ends.
 @pub fun serve (host : String) (port : Int) (handler : Request -> Response ! Eff)
+    : Result String () ! Eff =
+  serveWith defaultLimits host port handler
+
+-- The same, taking no more of a request than `lim` allows.
+@pub fun serveWith (lim : Limits) (host : String) (port : Int) (handler : Request -> Response ! Eff)
     : Result String () ! Eff =
   match Net.listen host port with
   | Err why -> Err why
   | Ok l ->
       (let u = Log.info "serving http on ${host}:${show port}" in
-       let v = serveOn l handler in
+       let v = serveOnWith lim l handler in
        Ok ())
 
 -- The same, over TLS, as the certificate chain in the PEM file `certificate`
@@ -388,26 +714,42 @@ fun closed (l : Listener) : Bool ! { Net | e } =
     (key : String)
     (handler : Request -> Response ! Eff)
     : Result String () ! Eff =
+  serveTlsWith defaultLimits host port certificate key handler
+
+-- The same, taking no more of a request than `lim` allows.
+@pub fun serveTlsWith
+    (lim : Limits)
+    (host : String)
+    (port : Int)
+    (certificate : String)
+    (key : String)
+    (handler : Request -> Response ! Eff)
+    : Result String () ! Eff =
   match Net.listen host port with
   | Err why -> Err why
   | Ok l ->
       (let u = Log.info "serving https on ${host}:${show port}" in
-       let v = tlsOn l certificate key handler in
+       let v = tlsOn lim l certificate key handler in
        Ok ())
 
-fun tlsOn (l : Listener) (certificate : String) (key : String) (handler : Request -> Response ! Eff)
+fun tlsOn
+    (lim : Limits)
+    (l : Listener)
+    (certificate : String)
+    (key : String)
+    (handler : Request -> Response ! Eff)
     : () ! Eff =
   match Net.accept l with
   | Err why ->
       if closed l then ()
-      else (let u = Log.warn "accept: ${why}" in tlsOn l certificate key handler)
+      else (let u = Log.warn "accept: ${why}" in tlsOn lim l certificate key handler)
   | Ok (plain, _) ->
       (let t =
          Thread.spawn (\() ->
            match Tls.accept plain certificate key with
            | Err why -> (let u = Log.debug "a TLS handshake failed: ${why}" in Net.close plain)
-           | Ok s -> connection s handler bytesEmpty)
-       in tlsOn l certificate key handler)
+           | Ok s -> connection lim s handler bytesEmpty)
+       in tlsOn lim l certificate key handler)
 
 -- --- the client --------------------------------------------------------------
 
@@ -442,44 +784,49 @@ fun tlsOn (l : Listener) (certificate : String) (key : String) (handler : Reques
                | None -> Err "`${authority}` has a port that is not a number")
           | None -> Ok (Url { scheme, host = authority, port = defaultPort, target })))
 
--- `method` of `url`, with `headers` and `body`.
+-- `method` of `url`, with `headers` and `body`. A method that is not a
+-- token, a target with a space or a control character in it, or a header
+-- that cannot be sent (see `writeResponse`) is an `Err`, and nothing is sent.
 @pub fun request (method : String) (url : String) (headers : [(String, String)]) (body : #[UInt8])
     : Result String Response ! { Net | e } =
   match parseUrl url with
   | Err why -> Err why
   | Ok (u : Url) ->
-      (match Net.connect u.host u.port with
-       | Err why -> Err why
-       | Ok plain ->
-           (match (if u.scheme == "https" then Tls.connect plain u.host else Ok plain) with
-            | Err why -> (let c = Net.close plain in Err why)
-            | Ok s ->
-                (let host =
-                   if u.port == 80 or u.port == 443 then u.host else "${u.host}:${show u.port}"
-                 in
-                 let fixed = [("Host", host), ("User-Agent", "meadow"), ("Connection", "close")] in
-                 let sized =
-                   if bytesLength body > 0
-                     or method == "POST"
-                     or method == "PUT"
-                     or method == "PATCH" then [("Content-Length", show (bytesLength body))]
-                   else []
-                 in
-                 let head =
-                   "${method} ${u.target} HTTP/1.1\r\n${headLines (V.concat [fixed, sized, headers])}\r\n"
-                 in
-                 let sent =
-                   (match Net.writeText s head with
-                    | Err why -> Err why
-                    | Ok _ -> if bytesLength body == 0 then Ok () else Net.write s body)
-                 in
-                 let got =
-                   (match sent with
-                    | Err why -> Err why
-                    | Ok _ -> readResponse s)
-                 in
-                 let c = Net.close s in
-                 got)))
+      (let host = if u.port == 80 or u.port == 443 then u.host else "${u.host}:${show u.port}" in
+       let fixed = [("Host", host), ("User-Agent", "meadow"), ("Connection", "close")] in
+       let sized =
+         if bytesLength body > 0 or method == "POST" or method == "PUT" or method == "PATCH" then
+           [("Content-Length", show (bytesLength body))]
+         else []
+       in
+       let all = V.concat [fixed, sized, headers] in
+       if not (isToken method) then Err "the method `${method}` is not a token"
+       else if not (allBytes targetByte u.target) then
+         Err "the target has a space or a control character in it"
+       else
+         (match unsendable all with
+          | Just why -> Err why
+          | None -> sendRequest u "${method} ${u.target} HTTP/1.1\r\n${headLines all}\r\n" body))
+
+fun sendRequest (u : Url) (head : String) (body : #[UInt8]) : Result String Response ! { Net | e } =
+  match Net.connect u.host u.port with
+  | Err why -> Err why
+  | Ok plain ->
+      (match (if u.scheme == "https" then Tls.connect plain u.host else Ok plain) with
+       | Err why -> (let c = Net.close plain in Err why)
+       | Ok s ->
+           (let sent =
+              (match Net.writeText s head with
+               | Err why -> Err why
+               | Ok _ -> if bytesLength body == 0 then Ok () else Net.write s body)
+            in
+            let got =
+              (match sent with
+               | Err why -> Err why
+               | Ok _ -> readResponse s)
+            in
+            let c = Net.close s in
+            got))
 
 @pub fun get (url : String) : Result String Response ! { Net | e } = request "GET" url [] bytesEmpty
 
@@ -577,3 +924,327 @@ fun resultMaybe (r : Result String a) : Maybe a = match r with | Ok x -> Just x 
        let x = Net.closeListener l in
        let y = Thread.await t in
        assertEq (M.map bodyText (resultMaybe got)) (Just "at /here") "answered, then stopped")
+
+-- --- what a server refuses ---------------------------------------------------
+
+-- A listener on a port of its own, and a client connected to it.
+fun pair () : Result String (Listener, Stream) ! { Net | e } =
+  match Net.listen "127.0.0.1" 0 with
+  | Err why -> Err why
+  | Ok l ->
+      (match Net.connect "127.0.0.1" (M.unwrapOr 0 (resultMaybe (Net.port l))) with
+       | Err why -> (let y = Net.closeListener l in Err why)
+       | Ok c -> Ok (l, c))
+
+-- Has the other end closed `c`?
+fun ended (c : Stream) : Bool ! { Net | e } =
+  match Net.read c 16 with
+  | Ok b -> bytesLength b == 0
+  | Err _ -> True
+
+-- What a server taking what `lim` allows answers `raw`, sent as it is: the
+-- response, and whether the server closed the connection after it.
+fun served (lim : Limits) (handler : Request -> Response ! Eff) (raw : String)
+    : (Result String Response, Bool) ! Eff =
+  match pair () with
+  | Err why -> (Err why, False)
+  | Ok (l, c) ->
+      (let w = Net.writeText c raw in
+       let u = serveOneWith lim l handler in
+       let got = readResponse c in
+       let closedAfter = ended c in
+       let x = Net.close c in
+       let y = Net.closeListener l in
+       (got, closedAfter))
+
+fun echo (r : Request) : Response = text 200 "${r.method} ${r.path} ${requestText r}"
+
+-- The status a server within `lim` answers `raw` with, or -1 for none, and
+-- whether it closed the connection after.
+fun statusWithin (lim : Limits) (raw : String) : (Int, Bool) ! Eff =
+  match served lim echo raw with
+  | (Ok (r : Response), after) -> (r.status, after)
+  | (Err _, after) -> (0 - 1, after)
+
+fun statusFor (raw : String) : (Int, Bool) ! Eff = statusWithin defaultLimits raw
+
+-- The status and body a server answers `raw` with.
+fun answerTo (raw : String) : Maybe (Int, String) ! Eff =
+  match served defaultLimits echo raw with
+  | (Ok (r : Response), _) -> Just (r.status, bodyText r)
+  | (Err _, _) -> None
+
+@test fun aLengthMustBeDigitsAndNoMore () =
+  let a =
+    assertEq (statusFor "POST / HTTP/1.1\r\nContent-Length: -5\r\n\r\n") (400, True) "negative"
+  in
+  let b =
+    assertEq (statusFor "POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello") (400, True) "a sign"
+  in
+  let c =
+    assertEq
+      (statusFor "POST / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n")
+      (400, True)
+      "too many digits for a number"
+  in
+  let d =
+    assertEq (statusFor "POST / HTTP/1.1\r\nContent-Length: 0x5\r\n\r\nhello") (400, True) "hex"
+  in assertEq
+       (answerTo "POST /a HTTP/1.1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+       (Just (200, "POST /a hello"))
+       "digits are a length"
+
+@test fun lengthsThatDisagreeAreRefused () =
+  let a =
+    assertEq
+      (statusFor "POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!")
+      (400, True)
+      "two lengths"
+  in
+  let b =
+    assertEq
+      (statusFor
+         "POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\n\r\n")
+      (400, True)
+      "a length and chunks"
+  in
+  let c =
+    assertEq
+      (statusFor "POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n")
+      (501, True)
+      "an encoding not spoken here"
+  in assertEq
+       (answerTo
+          "POST /b HTTP/1.1\r\ncontent-length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi")
+       (Just (200, "POST /b hi"))
+       "the same length twice"
+
+@test fun aChunkMustBeEndedByALineBreak () =
+  let a =
+    assertEq
+      (statusFor "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n")
+      (400, True)
+      "no line break after the chunk"
+  in
+  let b =
+    assertEq
+      (statusFor "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n")
+      (400, True)
+      "a size that is not hexadecimal"
+  in assertEq
+       (answerTo
+          "POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5;x=y\r\nhello\r\nA\r\n, world!!!\r\n0\r\nX-Trailer: t\r\n\r\n")
+       (Just (200, "POST /c hello, world!!!"))
+       "chunks, an extension and a trailer"
+
+@test fun aHeaderLineThatIsNotOneIsRefused () =
+  let a =
+    assertEq
+      (statusFor "POST / HTTP/1.1\r\nContent-Length : 5\r\n\r\nhello")
+      (400, True)
+      "a space before the colon"
+  in
+  let b =
+    assertEq
+      (statusFor "GET / HTTP/1.1\r\nX-A: a\r\n b\r\n\r\n")
+      (400, True)
+      "a line folded onto the one before"
+  in
+  let c =
+    assertEq
+      (statusFor "POST / HTTP/1.1\r\nX-A: a\nContent-Length: 5\r\n\r\nhello")
+      (400, True)
+      "a bare line feed"
+  in assertEq (statusFor "GET / HTTP/2.0\r\n\r\n") (505, True) "another version"
+
+@test fun aBodyOverTheLimitIsRefused () =
+  let small = { defaultLimits | maxBody = 10 } in
+  let a =
+    assertEq
+      (statusWithin small "POST / HTTP/1.1\r\nContent-Length: 11\r\n\r\n")
+      (413, True)
+      "a length over the limit, refused before its body"
+  in
+  let b =
+    assertEq
+      (statusWithin
+         small
+         "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nhello \r\n5\r\nworld\r\n0\r\n\r\n")
+      (413, True)
+      "chunks over the limit"
+  in
+  let c =
+    assertEq
+      (statusFor "POST / HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n")
+      (413, True)
+      "a body over the default limit"
+  in assertEq
+       (statusWithin
+          small
+          "POST / HTTP/1.1\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789")
+       (200, True)
+       "a body at the limit"
+
+@test fun aHeadOverTheLimitIsRefused () =
+  let small = { defaultLimits | maxHead = 256 } in
+  let a =
+    assertEq
+      (statusWithin small "GET / HTTP/1.1\r\nX-Long: ${S.repeat "x" 400}\r\n\r\n")
+      (431, True)
+      "a header too long"
+  in
+  let b =
+    assertEq
+      (statusWithin small "GET / HTTP/1.1\r\nX-Long: ${S.repeat "x" 400}")
+      (431, True)
+      "too long, and not yet ended"
+  in assertEq
+       (statusWithin
+          small
+          "GET / HTTP/1.1\r\nX-Short: ${S.repeat "x" 100}\r\nConnection: close\r\n\r\n")
+       (200, True)
+       "a head within the limit"
+
+@test fun requestsOnAKeptConnectionAreEachAnswered () =
+  match pair () with
+  | Err why -> assertEq why "" "a connection"
+  | Ok (l, c) ->
+      (let w =
+         Net.writeText
+           c
+           "POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\nGET /b HTTP/1.1\r\nConnection: close\r\n\r\n"
+       in
+       let u = serveOne l echo in
+       let got = readToEnd c [] in
+       let x = Net.close c in
+       let y = Net.closeListener l in
+       let all = M.unwrapOr "" (M.map bytesToString (failureMaybe got)) in
+       let a = assertTrue (S.contains "POST /a hi" all) "the first: ${all}" in
+       assertTrue (S.contains "GET /b " all) "the second: ${all}")
+
+fun failureMaybe (r : Result Failure a) : Maybe a = match r with | Ok x -> Just x | Err _ -> None
+
+-- --- what is not sent --------------------------------------------------------
+
+@test fun aHeaderWithALineBreakIsNotSent () =
+  let split = withHeader "X-Name" "a\r\nSet-Cookie: stolen=1" (text 200 "hi") in
+  let a =
+    (match served
+       defaultLimits
+       (\(r : Request) -> split)
+       "GET / HTTP/1.1\r\nConnection: close\r\n\r\n" with
+     | (Ok (r : Response), after) ->
+         assertEq
+           (r.status, header "Set-Cookie" r.headers, after)
+           (500, None, True)
+           "a 500 in its place"
+     | (Err why, _) -> assertEq why "" "a response")
+  in
+  let b =
+    (match pair () with
+     | Err why -> assertEq why "" "a connection"
+     | Ok (l, c) ->
+         (let w = writeResponse c split False in
+          let v = writeResponse c (withHeader "X:Y" "z" (text 200 "hi")) False in
+          let x = Net.close c in
+          let y = Net.closeListener l in
+          assertEq (M.isNone (resultMaybe w), M.isNone (resultMaybe v)) (True, True) "refused"))
+  in
+  let c =
+    assertEq
+      (errorOf (request "GET" "http://127.0.0.1:1/" [("X-A", "b\nc")] bytesEmpty))
+      "the header `X-A` has a line break or a NUL in its value"
+      "a request's header"
+  in
+  let d =
+    assertEq
+      (errorOf (request "GET" "http://127.0.0.1:1/a b" [] bytesEmpty))
+      "the target has a space or a control character in it"
+      "a request's target"
+  in assertEq
+       (errorOf (request "GE T" "http://127.0.0.1:1/" [] bytesEmpty))
+       "the method `GE T` is not a token"
+       "a method"
+
+fun errorOf (r : Result String a) : String = match r with | Ok _ -> "" | Err why -> why
+
+-- --- what a client refuses ---------------------------------------------------
+
+-- What the client makes of `raw`, sent as a server's answer.
+fun responseTo (raw : String) : Result String Response ! { Net | e } =
+  match pair () with
+  | Err why -> Err why
+  | Ok (l, c) ->
+      (match Net.accept l with
+       | Err why -> Err why
+       | Ok (s, _) ->
+           (let w = Net.writeText s raw in
+            let v = Net.close s in
+            let got = readResponse c in
+            let x = Net.close c in
+            let y = Net.closeListener l in
+            got))
+
+fun refusedResponse (raw : String) : Bool ! { Net | e } = M.isNone (resultMaybe (responseTo raw))
+
+@test fun aClientRefusesTheFramingAServerDoes () =
+  let a =
+    assertTrue
+      (refusedResponse
+         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+      "a length and chunks"
+  in
+  let b =
+    assertTrue (refusedResponse "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\nhi") "negative"
+  in
+  let c =
+    assertTrue
+      (refusedResponse "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nhi!")
+      "two lengths"
+  in
+  let d =
+    assertTrue
+      (refusedResponse "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhiXX0\r\n\r\n")
+      "a chunk not ended by a line break"
+  in
+  let e = assertTrue (refusedResponse "HTTP/1.1 -20 OK\r\n\r\n") "a status that is not one" in
+  assertEq
+    (M.map bodyText (resultMaybe (responseTo "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")))
+    (Just "hi")
+    "a length"
+
+-- --- reading takes time in step with what is read ----------------------------
+
+-- How long, in nanoseconds, the client takes to read a body sent as `n`
+-- chunks of a byte each; -1 where it was not read whole.
+fun chunkedReadTime (n : Int) : Int ! Eff =
+  match pair () with
+  | Err _ -> 0 - 1
+  | Ok (l, c) ->
+      (match Net.accept l with
+       | Err _ -> 0 - 1
+       | Ok (s, _) ->
+           (let raw =
+              "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n${S.repeat "1\r\na\r\n" n}0\r\n\r\n"
+            in
+            let t = Thread.spawn (\() -> (let w = Net.writeText s raw in Net.close s)) in
+            let (got, ns) = Time.timed (\() -> readResponse c) in
+            let u = Thread.await t in
+            let x = Net.close c in
+            let y = Net.closeListener l in
+            if M.map (\(r : Response) -> bytesLength r.body) (resultMaybe got) == Just n then ns
+            else 0 - 1))
+
+@test fun aChunkedBodyIsReadInTimeInStepWithItsLength () =
+  -- Five times the chunks take about five times as long when reading is
+  -- linear, and twenty-five times when each chunk copies what came before
+  -- it. What a run costs is the time past that of a body of a few chunks;
+  -- a busy machine stretches both runs alike, so the ratio holds where a
+  -- fixed bound would not. Ten times, with room for noise, sits between.
+  let base = min (chunkedReadTime 10) (chunkedReadTime 10) in
+  let few = chunkedReadTime 20000 in
+  let many = chunkedReadTime 100000 in
+  let cost = \(t : Int) -> max 0 (t - base) in
+  assertTrue
+    (base >= 0 and few > 0 and many > 0 and cost many < cost few * 10 + 200000000)
+    "${show many}ns to read 100000 chunks and ${show few}ns to read 20000, where 10 took ${show base}ns"

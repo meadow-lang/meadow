@@ -202,6 +202,36 @@ last release is under _Unreleased_.
   to the parser. It has no `:theme`, and an entry that answers nothing
   writes nothing, where it used to write an empty line.
 
+- `Std.Http`'s server takes no more of a request than its limits allow. It
+  reads a request's body whole before its handler is called, and nothing
+  bounded that body, so a client could make it hold gigabytes. A head (the
+  request line and the headers) over 64 KiB is answered `431`, a body over
+  1 MiB `413`, and the connection is closed; a `Content-Length` over the
+  limit is refused before any of the body is read, and chunks as soon as
+  they pass it. `serveWith` and its kin take other limits (see _Added_).
+
+- `Std.Http`'s server answers `400`, and closes the connection, where a
+  request's framing could be read two ways: `Content-Length` together with
+  `Transfer-Encoding`, two different lengths, a length that is not plain
+  digits (`-5` was taken) or has too many to be a number, a chunk not ended
+  by its line break, a header line without a colon or with a space before
+  it, a line folded onto the one before, a value with a bare line feed in
+  it. A proxy in front that read such a request the other way could be made
+  to pass a second request hidden in the first one's body. A
+  `Transfer-Encoding` other than `chunked` is answered `501`, and a version
+  other than HTTP/1.0 and HTTP/1.1 `505`. The client refuses the same
+  framing in a response, with an `Err`.
+
+- `Std.Http` refuses to send a header whose name is not a token or whose
+  value holds a carriage return, a line feed or a NUL, rather than encoding
+  it. A handler that put what a client sent into a header could otherwise
+  add headers, or a whole second response, of the client's choosing.
+  `writeResponse` writes nothing and returns an `Err`; the server logs why
+  and answers `500` instead. `Http.request` refuses such a header, a method
+  that is not a token and a target with a space or a control character in
+  it, before it connects. No encoding of a line break in a header's value is
+  read back the same by every recipient, so refusing is the one safe answer.
+
 ### Added
 
 - `meadowup vscode [meadow|idyll] [--theme]` sets up VS Code for a language:
@@ -527,7 +557,25 @@ last release is under _Unreleased_.
   declares for `Std.Net`'s constructors. A program that declares neither,
   such as Cut from another front end, keeps its sockets open as before.
 
+- `Std.Http.Limits`, the most a server takes of a request's head and body,
+  and `defaultLimits` (64 KiB and 1 MiB), which `serve`, `serveOn`,
+  `serveOne` and `serveTls` keep using. `serveWith`, `serveOnWith`,
+  `serveOneWith` and `serveTlsWith` take the limits first:
+
+  ```meadow
+  Http.serveWith { Http.defaultLimits | maxBody = 16777216 } "0.0.0.0" 8080 hello
+  ```
+
 ### Fixed
+
+- `Std.Http` reads a message in time in step with its length. It grew what
+  it had read by copying it whole for every piece that came, in the head,
+  in a body of a length, in each chunk of a chunked one and in a body read to
+  the end of the stream, and sliced off what was left after each chunk; a
+  body of 100000 one-byte chunks took 14 seconds where one of 20000 took
+  0.6. Pieces are kept as they come and joined once, and a reader keeps its
+  place in what it has rather than copying the rest: the same bodies take
+  0.6 seconds and 0.1.
 
 - `meadow types --json` (`meadow-types/1`) lists a record's constructor among
   its `refs` where it is built or matched, `Point { x = 1.0 }` and
