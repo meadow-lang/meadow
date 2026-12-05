@@ -212,10 +212,16 @@ last release is under _Unreleased_.
   as they pass it, their size lines counted with them. The client takes a
   head of up to 64 KiB and a body of up to 32 MiB. Both wait 30 seconds at
   most for a read or a write, so a peer that stops sending does not hold a
-  connection for good. A read asks for at most 64 KiB, since the runtime
-  makes room for what is asked before the read waits, and a connection
-  waiting on a body held a megabyte. `serveWith`, `requestWith` and their kin take other
-  limits (see _Added_).
+  connection for good, and a server gives a whole head no longer than that
+  from when it starts waiting for it, so a client sending a byte at a time
+  does not either. A request that stops coming part way is answered `408`;
+  a kept connection left idle past the timeout is closed without a word,
+  where it got a `400` it had not asked for. A body has no deadline of its
+  own, only each read's, and nor has the client's exchange as a whole: run
+  it under `Std.Thread.timeout` to bound it. A read asks for at most
+  64 KiB, since the runtime makes room for what is asked before the read
+  waits, and a connection waiting on a body held a megabyte. `serveWith`,
+  `requestWith` and their kin take other limits (see _Added_).
 
 - `Std.Http` answers `400`, and closes the connection, where a request's
   framing could be read two ways: `Content-Length` together with
@@ -231,14 +237,17 @@ last release is under _Unreleased_.
   `Transfer-Encoding` other than `chunked` is answered `501`, and a version
   other than HTTP/1.0 and HTTP/1.1 `505`. `Connection` is read as a list,
   so `keep-alive, close` closes. The client reads a response as strictly,
-  and wants `HTTP/1.x` and three digits on its status line; it passes over a
-  `1xx` before the response, and reads no body after a `HEAD`, a `204` or a
-  `304`, where a `HEAD` used to fail as closed mid-body. What it quotes of a
-  server in an error is cut to 64 characters, controls shown as `?`.
+  refuses a chunked HTTP/1.0 one, and wants `HTTP/1.x` and a status from 100
+  to 599 on its status line; it passes over a `1xx` before the response, and
+  reads no body after a `HEAD`, a `204` or a `304`, where a `HEAD` used to
+  fail as closed mid-body. What it quotes of a server in an error is cut to
+  64 characters, with control characters and those that turn the direction
+  of text shown as `?`.
 
 - `Std.Http` refuses to send a header whose name is not a token or whose
   value holds a control character other than a tab, and a status outside
-  100 to 599, rather than mending them. A handler that put what a client
+  200 to 599 (a `1xx` says another answer is coming), rather than mending
+  them. A handler that put what a client
   sent into a header could otherwise add headers, or a whole second
   response, of the client's choosing. `writeResponse` writes nothing and
   returns an `Err`; the server logs why and answers `500` instead. No
@@ -254,7 +263,9 @@ last release is under _Unreleased_.
   a hop-by-hop header or two `Host`s among the caller's headers, a method
   that is not a token and a target with a space or a control character,
   before it connects; a caller's `Host` or `User-Agent` is sent in place of
-  the client's own. A URL's fragment is no longer sent.
+  the client's own, if it is a host. The client's own `Host` leaves out the
+  port only where it is the scheme's. A URL's fragment is no longer sent,
+  and a port must be from 1 to 65535.
 
 ### Added
 
