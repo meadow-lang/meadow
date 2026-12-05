@@ -567,6 +567,19 @@ impl<'p> Machine<'p> {
                 // machine counts no coverage -- so a fuzzer steered by it runs
                 // as one that is not.
                 ("Process", "covered", [_]) => Value::Int(0),
+                // The operating system's secure bytes, as every runtime
+                // answers them (`meadow_rt::entropy`): nothing to invent, and
+                // `Std.Random`'s tests of them have to agree with the CEK's.
+                ("Entropy" | "Std.Random.Entropy", "secureBytes", [Value::Int(n)]) => {
+                    match meadow_rt::entropy::bytes(*n) {
+                        Ok(b) => Value::Array(Rc::new(
+                            b.into_iter()
+                                .map(|x| Value::Word(Width::U8, u64::from(x)))
+                                .collect(),
+                        )),
+                        Err(why) => return err(why),
+                    }
+                }
                 ("Console", "writeOutput", [v]) => {
                     match v {
                         Value::Str(s) => print!("{s}"),
