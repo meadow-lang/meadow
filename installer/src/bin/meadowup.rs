@@ -32,7 +32,7 @@
 
 use meadowup::lang::Lang;
 use meadowup::release::{Download, GitHub};
-use meadowup::toolchains::{self, Build, Manager, Note, Request, number};
+use meadowup::toolchains::{self, Build, Manager, Note, Outcome, Request, number};
 use meadowup::ui::{self, bold};
 use meadowup::{
     OnPath, Provenance, bin_dir, closing_hint, exe_name, home, path, uninstall, up_name, version_of,
@@ -381,20 +381,78 @@ fn install(
     let out = m.install(&req)?;
     drop(m);
 
+    let was = Before {
+        version: before,
+        first,
+        new_here,
+    };
+    let mut add = path::add;
+    let mut place_self = install_self;
+    let mut say = sayer();
+    let mut fx = Effects {
+        add: &mut add,
+        place_self: &mut place_self,
+        say: &mut say,
+    };
+    for line in after_install(lang, &out, &was, updating, opts, &mut fx)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// What `install` saw before it put anything in place.
+struct Before {
+    /// What the language's executable in `bin` said of its version.
+    version: Option<String>,
+    /// Whether `bin` held no `meadow`.
+    first: bool,
+    /// Whether `bin` held nothing of the language's.
+    new_here: bool,
+}
+
+/// What [`after_install`] does to the machine: [`path::add`] and
+/// [`install_self`], but in a test what stands in for them.
+struct Effects<'a> {
+    add: &'a mut dyn FnMut(&Path) -> Result<OnPath, String>,
+    place_self: &'a mut dyn FnMut(&Path) -> Result<(), String>,
+    say: &'a mut dyn FnMut(Note),
+}
+
+/// What the command line does after `Manager::install` did `out`: the rest
+/// of an install -- meadowup in `bin`, `bin` on the PATH -- where there is
+/// a rest, and the lines it ends with, to be printed.
+fn after_install(
+    lang: Lang,
+    out: &Outcome,
+    was: &Before,
+    updating: bool,
+    opts: &Options,
+    fx: &mut Effects,
+) -> Result<Vec<String>, String> {
+    let bin = bin_dir(&opts.home);
+    let exe = bin.join(lang.exe());
+    let mut lines = Vec::new();
     if !out.changed {
-        let hint = unchanged_path(lang, updating, opts, &mut path::add, &mut sayer());
-        let have = before.clone().unwrap_or_else(|| out.build.describe());
-        println!();
-        println!("  {} unchanged - {have}", bold(lang.name()));
+        let hint = unchanged_path(lang, updating, opts, fx.add, fx.say);
+        let have = was.version.clone().unwrap_or_else(|| out.build.describe());
+        lines.push(String::new());
+        lines.push(format!("  {} unchanged - {have}", bold(lang.name())));
         for n in &out.notes {
-            println!();
-            ui::info(n);
+            (fx.say)(Note::Info(n.clone()));
         }
-        println!();
-        if let Some(hint) = hint {
-            println!("{hint}");
-        }
-        return Ok(());
+        lines.push(String::new());
+        lines.extend(hint);
+        return Ok(lines);
+    }
+    // Only the default put in `bin`, which held another build: not an
+    // update, nor an install, of anything. Nothing more is put in place.
+    if out.repaired {
+        let hint = unchanged_path(lang, updating, opts, fx.add, fx.say);
+        lines.push(String::new());
+        lines.push(format!("  {}", repaired_line(lang, &out.build)));
+        lines.push(String::new());
+        lines.extend(hint);
+        return Ok(lines);
     }
 
     // meadowup itself. The release's copy is preferred over the running one
@@ -403,17 +461,17 @@ fn install(
     // instead, which is what makes a downloaded meadowup all anyone needs to
     // fetch.
     if !out.meadowup {
-        install_self(&bin)?;
+        (fx.place_self)(&bin)?;
     }
     // Whether `bin` was put on the PATH, or was there already: if not,
     // what is said at the end says to put it there, and not to source an
     // `env` that may not be meadowup's. `None` where the PATH was left alone.
-    let on_path = changed_path(updating, new_here, opts, &mut path::add, &mut sayer());
+    let on_path = changed_path(updating, was.new_here, opts, fx.add, fx.say);
     for name in &out.removed {
-        ui::info(format!(
+        (fx.say)(Note::Info(format!(
             "removed {} {name}, which this replaces",
             lang.name()
-        ));
+        )));
     }
 
     // What changed, in one line, as rustup ends.
@@ -423,17 +481,17 @@ fn install(
         _ => "",
     };
     let lname = bold(lang.name());
-    println!();
-    match (&before, &after) {
+    lines.push(String::new());
+    lines.push(match (&was.version, &after) {
         (Some(b), Some(a)) if b != a => {
-            println!("  {lname} updated - {a}{from} (from {})", number(b))
+            format!("  {lname} updated - {a}{from} (from {})", number(b))
         }
-        (Some(_), Some(a)) => println!("  {lname} reinstalled - {a}{from}"),
-        (None, Some(a)) => println!("  {lname} installed - {a}{from}"),
-        (_, None) => println!("  {lname} installed - {}", out.build.name),
-    }
+        (Some(_), Some(a)) => format!("  {lname} reinstalled - {a}{from}"),
+        (None, Some(a)) => format!("  {lname} installed - {a}{from}"),
+        (_, None) => format!("  {lname} installed - {}", out.build.name),
+    });
     for b in &out.also {
-        println!(
+        lines.push(format!(
             "  {} installed - {} ({})",
             bold(b.lang.name()),
             b.describe(),
@@ -442,32 +500,44 @@ fn install(
             } else {
                 "beside the default, for this"
             }
+        ));
+    }
+    lines.push(String::new());
+    if was.first && bin.join(exe_name()).exists() {
+        lines.extend(
+            [
+                "  meadow                   start the REPL",
+                "  meadow run <path>        build and run a package",
+                "  meadow add <url>         add a dependency",
+                "  meadow test              run a package's @test functions",
+                "  meadowup update          bring the toolchain up to date",
+                "",
+            ]
+            .map(str::to_string),
         );
     }
-    println!();
-    if first && bin.join(exe_name()).exists() {
-        println!("  meadow                   start the REPL");
-        println!("  meadow run <path>        build and run a package");
-        println!("  meadow add <url>         add a dependency");
-        println!("  meadow test              run a package's @test functions");
-        println!("  meadowup update          bring the toolchain up to date");
-        println!();
-    }
-    if before.is_none()
+    if was.version.is_none()
         && let Some(on_path) = on_path
     {
-        println!(
-            "{}",
-            closing_hint(
-                on_path,
-                cfg!(windows),
-                lang.name(),
-                &meadowup::env_file(&opts.home),
-                &bin
-            )
-        );
+        lines.push(closing_hint(
+            on_path,
+            cfg!(windows),
+            lang.name(),
+            &meadowup::env_file(&opts.home),
+            &bin,
+        ));
     }
-    Ok(())
+    Ok(lines)
+}
+
+/// What is said of an install or update whose only change was to put the
+/// default in `bin`, which held another build.
+fn repaired_line(lang: Lang, b: &Build) -> String {
+    format!(
+        "{} {} put in bin, which held another build",
+        bold(lang.name()),
+        b.describe()
+    )
 }
 
 /// After an install that put something in place: `bin` on the PATH --
@@ -1225,5 +1295,114 @@ mod tests {
         assert_eq!(on(true, false), (None, 0));
         // `meadowup update` in an empty home installs: that does.
         assert_eq!(on(true, true), (Some(true), 1));
+    }
+
+    #[test]
+    fn an_update_that_only_put_the_default_in_bin_is_said_to_be_that() {
+        let b = Build {
+            lang: Lang::Idyll,
+            name: "stable-0.1.0-alpha-2026-11-30-1234abc".to_string(),
+            record: Some(meadowup::Record {
+                provenance: Provenance::Release("v0.1.0-alpha".into()),
+                name: Some("stable 0.1.0-alpha 2026-11-30 1234abc".into()),
+                whole: false,
+            }),
+            dir: None,
+            default: true,
+        };
+        let said = repaired_line(Lang::Idyll, &b);
+        assert!(
+            said.ends_with(
+                "stable 0.1.0-alpha 2026-11-30 1234abc put in bin, which held another build"
+            ),
+            "{said}"
+        );
+        assert!(!said.contains("updated"), "{said}");
+    }
+
+    fn stable_build() -> Build {
+        Build {
+            lang: Lang::Idyll,
+            name: "stable-0.1.0-alpha-2026-11-30-1234abc".to_string(),
+            record: Some(meadowup::Record {
+                provenance: Provenance::Release("v0.1.0-alpha".into()),
+                name: Some("stable 0.1.0-alpha 2026-11-30 1234abc".into()),
+                whole: false,
+            }),
+            dir: None,
+            default: true,
+        }
+    }
+
+    /// `after_install` of `out`, answering what it printed, how often it
+    /// changed the PATH, and how often it put itself in `bin`.
+    fn after(out: &Outcome, updating: bool) -> (Vec<String>, usize, usize) {
+        let home = meadowup::scratch_dir("meadowup-after-install").unwrap();
+        let opts = Options {
+            modify_path: true,
+            ..options(&home)
+        };
+        let was = Before {
+            version: Some("idyll 0.1.0-alpha-nightly (2026-12-01 5678def)".into()),
+            first: false,
+            new_here: false,
+        };
+        let (mut added, mut placed) = (0, 0);
+        let mut add = |_: &Path| {
+            added += 1;
+            Ok(OnPath::Already)
+        };
+        let mut place_self = |_: &Path| {
+            placed += 1;
+            Ok(())
+        };
+        let mut say = |_: Note| {};
+        let mut fx = Effects {
+            add: &mut add,
+            place_self: &mut place_self,
+            say: &mut say,
+        };
+        let lines = after_install(Lang::Idyll, out, &was, updating, &opts, &mut fx).unwrap();
+        (lines, added, placed)
+    }
+
+    fn outcome(changed: bool, repaired: bool) -> Outcome {
+        Outcome {
+            build: stable_build(),
+            changed,
+            meadowup: false,
+            also: Vec::new(),
+            removed: Vec::new(),
+            notes: Vec::new(),
+            repaired,
+        }
+    }
+
+    #[test]
+    fn an_update_that_only_put_the_default_in_bin_says_so_and_does_nothing_more() {
+        let (lines, added, placed) = after(&outcome(true, true), true);
+        let said = lines.join("\n");
+        assert!(
+            said.contains(
+                "stable 0.1.0-alpha 2026-11-30 1234abc put in bin, which held another build"
+            ),
+            "{said}"
+        );
+        assert!(!said.contains("updated"), "{said}");
+        assert_eq!(added, 0, "an update changed the PATH");
+        assert_eq!(placed, 0, "meadowup put itself in bin");
+
+        // An install that is only that puts `bin` on the PATH, as an
+        // unchanged one does, and still puts nothing else in place.
+        let (_, added, placed) = after(&outcome(true, true), false);
+        assert_eq!((added, placed), (1, 0));
+    }
+
+    #[test]
+    fn an_update_that_put_a_build_in_place_puts_meadowup_there_too() {
+        let (lines, added, placed) = after(&outcome(true, false), true);
+        assert_eq!(placed, 1);
+        assert_eq!(added, 0, "an update of what was in bin changed the PATH");
+        assert!(!lines.join("\n").contains("put in bin"));
     }
 }

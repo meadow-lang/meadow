@@ -536,6 +536,21 @@ last release is under _Unreleased_.
     cancelled while it was being made, and the call ends after every other
     thread has begun to wait.
 
+- `meadow` colours its output again, as it did before it was MeadowBoot. On a
+  terminal, and unless `NO_COLOR` is set: the verbs of `Finished`, `Running`
+  and `Copied` lines bold green and `Executable` bold cyan; `error:` bold red
+  and `warning:` bold yellow; an error drawn under its source with `Error:`
+  and its span red and every other label yellow; and a test's `ok` green and
+  `FAILED` red. The prompt colours its banner, `:help`, the tour, what an
+  entry binds (the name bold, its type cyan, a keyword bold magenta), `:time`
+  (the total bold, its parts dim), what `:module` says was shadowed (dim) and
+  the errors it draws, by the rule the Rust prompt followed: standard output
+  a terminal, `NO_COLOR` and `CLICOLOR` heeded. Into a pipe or a file it is
+  plain text, as before, unless `CLICOLOR_FORCE` is set: that colours all of
+  it wherever it goes, and `NO_COLOR` still wins over it. The language server
+  and the debug adapter never colour what they write, nor do the runs they
+  start, whatever the environment says.
+
 - `meadowup`, since it installs Idyll and keeps toolchains side by side:
   - Making an installed meadow the default (`meadowup install <version>`
     when it is already installed) writes `idyll.meadow` again, as

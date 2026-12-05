@@ -47,8 +47,13 @@
 --   a constructor, a record's field, an effect's operation, the one a
 --   handler's arm names too -- in the order of where they start, as the
 --   compiler's resolver records them: an effect named in a type's row is
---   not among them. Where a declaration writes its own name is no use of
---   it, and is not among them either. `id` is that declaration's, and
+--   not among them. A record's field is used wherever its label is
+--   written: `p.x`, `{ p | x = e }`, and the braces of its constructor,
+--   built or matched, `Point { x = 1.0 }` and `Point { x = a }`. A field
+--   given by its name alone, `Point { x }`, is a use of the field and, if
+--   `x` is a declaration's, of that too: two refs over the same bytes.
+--   Where a declaration writes its own name is no use of it, and is not
+--   among them either. `id` is that declaration's, and
 --   `module` is `null` for one this file declares, or else the module that
 --   does, as a `use` names it (`Std.List`), whose own ids `id` is one of:
 --   what `meadow-syntax/1` writes for that module's file -- as the editor
@@ -1471,26 +1476,7 @@ fun walkExpr (cx : Reading) (e : TypedExpr) (w : Walk) : Walk =
   | TypedExprView.Tuple r -> each (noted w (spanOf cx e) ty) r.items
   | TypedExprView.Array r -> each (noted w (spanOf cx e) ty) r.items
   | TypedExprView.List r -> each (noted w (spanOf cx e) ty) r.items
-  | TypedExprView.Record r ->
-      let here = noted w (spanOf cx e) ty in
-      let fields =
-        V.foldl
-          (\x f ->
-            let value = typedExprFieldValue a f in
-            walkExpr
-              cx
-              value
-              (fieldNoted
-                 x
-                 (metaTypedName a (typedExprFieldName a f))
-                 ty
-                 (typedNameText a (typedExprFieldName a f))
-                 (typTypedExpr a value)))
-          here
-          r.fields
-      in (match r.base with
-          | Just b -> walkExpr cx b fields
-          | None -> fields)
+  | TypedExprView.Record r -> recordWalked cx e r.fields r.base ty w
   | TypedExprView.Update r ->
       let base = typTypedExpr a r.base in
       V.foldl
@@ -1541,6 +1527,50 @@ fun walkExpr (cx : Reading) (e : TypedExpr) (w : Walk) : Walk =
           | Just x -> walkExpr cx (typedRetBody a x) (walkPat cx (typedRetPat a x) arms)
           | None -> arms)
   | _ -> noted w (spanOf cx e) ty
+
+-- A record `e`, its fields `fields` -- each of the record type `owner` --
+-- and what it extends, `base`.
+fun recordWalked
+    (cx : Reading)
+    (e : TypedExpr)
+    (fields : [TypedExprField])
+    (base : Maybe TypedExpr)
+    (owner : Type)
+    (w : Walk)
+    : Walk =
+  let a = cx.a in
+  let here = noted w (spanOf cx e) (typTypedExpr a e) in
+  let written =
+    V.foldl
+      (\x f ->
+        let value = typedExprFieldValue a f in
+        walkExpr
+          cx
+          value
+          (fieldNoted
+             x
+             (metaTypedName a (typedExprFieldName a f))
+             owner
+             (typedNameText a (typedExprFieldName a f))
+             (typTypedExpr a value)))
+      here
+      fields
+  in match base with
+     | Just b -> walkExpr cx b written
+     | None -> written
+
+-- A constructor's argument `x`, of a constructor that makes a `made`, `one`
+-- if it is the constructor's only argument: the record a constructor with
+-- named fields is given, `Point { x = 1.0 }`, writes that constructor's
+-- fields -- the record is only how they are written -- so that each of its
+-- labels is a use of `type:Point/x`, as the `x` of `p.x` is.
+fun argWalked (cx : Reading) (one : Bool) (made : Type) (x : TypedExpr) (w : Walk) : Walk =
+  match viewTypedExpr cx.a x with
+  | TypedExprView.Record r ->
+      (match (one, r.base) with
+       | (True, None) -> recordWalked cx x r.fields None made w
+       | _ -> walkExpr cx x w)
+  | _ -> walkExpr cx x w
 
 -- A record field written at `m`, of a record of type `record`, its own type
 -- `t`.
@@ -1649,7 +1679,7 @@ fun consed (cx : Reading) (e : TypedExpr) (ref : TypedRef) (args : [TypedExpr]) 
   let isInfix = V.any (\x -> fst (spanOf cx x) < metaStart rm) args in
   let callee = if isInfix then (metaStart rm, metaEnd rm) else through cx.text m rm in
   let called = if V.isEmpty args then here else calling here span callee (V.map (argOf cx) args) in
-  V.foldl (\acc c -> walkExpr cx c acc) called args
+  V.foldl (\acc c -> argWalked cx (V.len args == 1) ty c acc) called args
 
 -- An `if` -- or `a and b`, which is `if a then b else False`, and `a or b`,
 -- `if a then True else b`: a call of the operator, written between its
@@ -1713,32 +1743,47 @@ fun walkPat (cx : Reading) (p : TypedPat) (w : Walk) : Walk =
   | TypedPatView.Cons r ->
       let rm = metaTypedRef a r.ref in
       let ctor = func (V.map (\q -> typTypedPat a q) r.args) ty in
-      each { w | ctors = H.insert (metaStart rm, metaEnd rm) ctor w.ctors } r.args
+      let here = { w | ctors = H.insert (metaStart rm, metaEnd rm) ctor w.ctors } in
+      -- The record a constructor with named fields matches, `Point { x = a }`,
+      -- names that constructor's fields, as a record built does.
+      (match (V.len r.args, M.andThen (\q -> recordPat cx q) (V.get r.args 0)) with
+       | (1, Just fields) -> patFieldsWalked cx fields ty here
+       | _ -> each here r.args)
   | TypedPatView.As r -> walkPat cx r.pat w
   | TypedPatView.Ann r -> walkPat cx r.pat w
   | TypedPatView.Tuple r -> each w r.items
   | TypedPatView.Array r -> each w r.items
   | TypedPatView.Vector r -> each w r.items
   | TypedPatView.List r -> each w r.items
-  | TypedPatView.Record r ->
-      V.foldl
-        (\x f ->
-          let q = typedPatFieldPat a f in
-          walkPat
-            cx
-            q
-            (fieldNoted
-               x
-               (metaTypedName a (typedPatFieldName a f))
-               ty
-               (typedNameText a (typedPatFieldName a f))
-               (typTypedPat a q)))
-        w
-        r.fields
+  | TypedPatView.Record r -> patFieldsWalked cx r.fields ty w
   -- A pattern synonym used is a view of its matcher, `$m…`: the compiler's,
   -- not an expression written, and not answered.
   | TypedPatView.View r -> walkPat cx r.pat (if isMatcher cx r.fn then w else walkExpr cx r.fn w)
   | _ -> w
+
+-- The fields of a record pattern, `p`'s, if it is one.
+fun recordPat (cx : Reading) (p : TypedPat) : Maybe [TypedPatField] =
+  match viewTypedPat cx.a p with
+  | TypedPatView.Record r -> Just r.fields
+  | _ -> None
+
+-- A record pattern's fields, each of the record type `owner`.
+fun patFieldsWalked (cx : Reading) (fields : [TypedPatField]) (owner : Type) (w : Walk) : Walk =
+  let a = cx.a in
+  V.foldl
+    (\x f ->
+      let q = typedPatFieldPat a f in
+      walkPat
+        cx
+        q
+        (fieldNoted
+           x
+           (metaTypedName a (typedPatFieldName a f))
+           owner
+           (typedNameText a (typedPatFieldName a f))
+           (typTypedPat a q)))
+    w
+    fields
 
 -- --- expressions and calls -------------------------------------------------------
 
@@ -2050,20 +2095,23 @@ fun refsOf
              | None -> []))
       w.fields
   in
+  -- Each name once -- but a field given by its name alone, `Point { x }`,
+  -- is a use of the field and of the value `x` both, over the same bytes.
   let all =
     V.filter
       (\x ->
         match x with
-        | (from, to, _, _, _) -> isSpan fs.text from to and not (inDerive fs from))
-      (V.append named fielded)
+        | (_, (from, to, _, _, _)) -> isSpan fs.text from to and not (inDerive fs from))
+      (V.append (V.map (\x -> (0, x)) named) (V.map (\x -> (1, x)) fielded))
   in
   let once =
     snd
       (V.foldl
          (\acc x ->
            match (acc, x) with
-           | ((seen, out), (f, t, _, _, _)) ->
-               if H.member (f, t) seen then acc else (H.insert (f, t) True seen, V.pushBack out x))
+           | ((seen, out), (k, (f, t, id, module, ty))) ->
+               if H.member (k, f, t) seen then acc
+               else (H.insert (k, f, t) True seen, V.pushBack out (f, t, id, module, ty)))
          (H.empty, [])
          all)
   in

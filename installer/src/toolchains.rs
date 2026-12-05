@@ -664,6 +664,9 @@ pub struct Outcome {
     pub removed: Vec<String>,
     /// What is to be said after the summary.
     pub notes: Vec<String>,
+    /// Whether all that changed is that the default, which `bin` did not
+    /// hold, was put there: what a remove that stopped part way left.
+    pub repaired: bool,
 }
 
 /// The operations on a `home`'s toolchains: what the command line runs, and
@@ -924,8 +927,18 @@ impl<'a> Manager<'a> {
                 also: Vec::new(),
                 removed: Vec::new(),
                 notes: Vec::new(),
+                repaired: false,
             };
-            if !have.default && (role == Become::Default || !had_default) {
+            // The default named, whose copy is not the one in `bin`: a remove
+            // that stopped part way left it so, and it is put there now.
+            let stale = have.default && !in_bin(&self.home, &have);
+            if stale {
+                self.make_default(lang, &have.name, false)
+                    .map_err(|e| not_put_in_bin(lang, None, &have.name, &e))?;
+                self.info(put_in_bin(lang, &have.name));
+                outcome.changed = true;
+                outcome.repaired = true;
+            } else if !have.default && (role == Become::Default || !had_default) {
                 self.make_default(lang, &have.name, !updating)?;
                 if let Some(c) = follow.or(have.channel()) {
                     set_channel(&self.home, lang, c)?;
@@ -937,7 +950,8 @@ impl<'a> Manager<'a> {
                 ));
                 outcome.build.default = true;
                 outcome.changed = true;
-            } else if let Some(c) = follow
+            }
+            if let Some(c) = follow
                 && have.default
             {
                 set_channel(&self.home, lang, c)?;
@@ -972,6 +986,7 @@ impl<'a> Manager<'a> {
                      `meadowup update --force` replaces it with the release",
                     release.tag
                 )],
+                repaired: false,
             });
         }
 
@@ -1140,6 +1155,7 @@ impl<'a> Manager<'a> {
             also,
             removed: Vec::new(),
             notes: Vec::new(),
+            repaired: false,
         };
         // An update takes the default it replaces away -- but not a meadow
         // an installed toolchain still needs. One that is only in `bin` is
@@ -1521,7 +1537,14 @@ impl<'a> Manager<'a> {
             )
             .cloned();
             return match pick {
-                Some(b) if b.default => Ok(Some(b)),
+                Some(b) if b.default && in_bin(&self.home, &b) => Ok(Some(b)),
+                // The default named, but not what `bin` holds: put there.
+                Some(b) if b.default => {
+                    self.make_default(lang, &b.name, false)
+                        .map_err(|e| not_put_in_bin(lang, None, &b.name, &e))?;
+                    self.info(put_in_bin(lang, &b.name));
+                    Ok(Some(b))
+                }
                 Some(b) => {
                     self.make_default(lang, &b.name, true)?;
                     self.info(format!("the default {} is {} now", lang.name(), b.name));
@@ -1568,6 +1591,37 @@ impl<'a> Manager<'a> {
         )
     }
 
+    /// Undo what a remove that could not go on wrote of the toolchain it
+    /// named to take `name`'s place (`named`): name `name` the default again,
+    /// and follow `follows` again. Each is tried on its own, and only what
+    /// was written; what cannot be undone is said. Answers whether all of it
+    /// was, so that nothing has changed.
+    fn name_back(&mut self, lang: Lang, name: &str, follows: Channel, named: Named) -> bool {
+        let mut undone = true;
+        if named.default
+            && let Err(e) = write_default(&self.home, lang, name)
+        {
+            undone = false;
+            self.warn(format!(
+                "{e}: another is named the default {l}, though {l} {name} is still \
+                 installed and in bin; run `meadowup default {l} {name}` to name it again",
+                l = lang.name()
+            ));
+        }
+        if named.channel
+            && let Err(e) = set_channel(&self.home, lang, follows)
+        {
+            undone = false;
+            self.warn(format!(
+                "{e}: {l} no longer follows the {} channel; run `meadowup default {l} {name}` \
+                 to follow {name}'s again",
+                follows.name(),
+                l = lang.name()
+            ));
+        }
+        undone
+    }
+
     /// Take `lang`'s toolchain `name` away. Not the default meadow, which is
     /// what `meadow` on the `PATH` is; and not a meadow an Idyll needs,
     /// unless `force`. Taking away the default of another language makes
@@ -1612,19 +1666,39 @@ impl<'a> Manager<'a> {
         // cannot be done -- a program of it is running, on Windows -- the
         // name goes back, and nothing has changed. The default in `bin` is a
         // copy, which runs still meanwhile.
+        // The default named, and the channel it is of, are written together,
+        // before the move: stopped between them, a later `update` would
+        // follow the channel of what was removed, and fetch it again.
+        // A channel that is the one followed already is not written: a
+        // channel file that cannot be written does not then refuse a remove
+        // that changes no channel.
+        let next_channel = next.as_ref().and_then(Build::channel);
+        let mut named = Named::default();
         if let Some(next) = &next {
-            write_default(&self.home, lang, &next.name)?;
+            let mut written = write_default(&self.home, lang, &next.name);
+            if written.is_ok() {
+                named.default = true;
+                if let Some(ch) = next_channel.filter(|ch| *ch != follows) {
+                    written = set_channel(&self.home, lang, ch);
+                    named.channel = written.is_ok();
+                }
+            }
+            if let Err(e) = written {
+                let undone = self.name_back(lang, &b.name, follows, named);
+                return Err(refused(lang, name, &e, undone));
+            }
         }
         let mut left = None;
         if let Some(dir) = &b.dir {
             left = match toolchain::remove_dir(dir) {
                 Ok(left) => left,
                 Err(e) => {
-                    if next.is_some() {
-                        write_default(&self.home, lang, &b.name)?;
-                    }
-                    return Err(format!(
-                        "{e}; if a program from it is running, close it and remove again"
+                    let undone = self.name_back(lang, &b.name, follows, named);
+                    return Err(refused(
+                        lang,
+                        name,
+                        &format!("{e}; if a program from it is running, close it and remove again"),
+                        undone,
                     ));
                 }
             };
@@ -1634,24 +1708,10 @@ impl<'a> Manager<'a> {
             Some(left) => self.warn(busy(lang, name, left)),
         }
         if let Some(next) = &next {
-            let followed = match next.channel() {
-                Some(ch) => set_channel(&self.home, lang, ch).map(|()| Some(ch)),
-                None => Ok(None),
-            };
-            let placed =
-                followed.and_then(|ch| self.make_default(lang, &next.name, false).map(|()| ch));
-            let ch = placed.map_err(|e| {
-                format!(
-                    "{} {name} is removed, but {} could not be put in its place ({e}): \
-                     once that is put right, run `meadowup default {} {}`",
-                    lang.name(),
-                    next.name,
-                    lang.name(),
-                    next.name
-                )
-            })?;
+            self.make_default(lang, &next.name, false)
+                .map_err(|e| not_put_in_bin(lang, Some(name), &next.name, &e))?;
             self.info(format!("the default {} is {} now", lang.name(), next.name));
-            if let Some(ch) = ch
+            if let Some(ch) = next_channel
                 && ch != follows
             {
                 self.info(format!(
@@ -1663,22 +1723,90 @@ impl<'a> Manager<'a> {
             let bin = self.bin();
             for stem in lang.info().binaries {
                 if let Err(e) = toolchain::remove(&bin.join(exe(stem))) {
-                    self.warn(format!(
-                        "{e}: it is still on your PATH, though no {lang} is installed. \
-                         Close the {lang} that is running, then run \
-                         `meadowup remove {lang} legacy`",
-                        lang = lang.name()
-                    ));
+                    self.warn(stuck_in_bin(lang, &bin, &e, cfg!(windows)));
                 }
             }
             if let Some(file) = link_file(lang) {
                 let _ = std::fs::remove_file(bin.join(file));
             }
             let _ = std::fs::remove_file(default_file(&self.home, lang));
+        } else if let Some(default) = default_build(&self.home, lang)
+            && !in_bin(&self.home, &default)
+        {
+            // Another than the default was taken away, and `bin` does not
+            // hold the default: a remove ended after it named the default,
+            // before it put it there. It is put there now.
+            self.make_default(lang, &default.name, false)
+                .map_err(|e| not_put_in_bin(lang, Some(name), &default.name, &e))?;
+            self.info(put_in_bin(lang, &default.name));
         }
         self.relink();
         Ok(())
     }
+}
+
+/// What a remove wrote to name the toolchain to take the removed one's
+/// place, before it moved the removed one aside.
+#[derive(Debug, Default, Clone, Copy)]
+struct Named {
+    /// The default file names it.
+    default: bool,
+    /// The channel file names its channel.
+    channel: bool,
+}
+
+/// The error for a remove of `lang`'s `name` that could not go on (`e`):
+/// saying, where it is so, that nothing was changed.
+fn refused(lang: Lang, name: &str, e: &str, nothing_changed: bool) -> String {
+    format!(
+        "could not remove {} {name}: {e}{}",
+        lang.name(),
+        if nothing_changed {
+            "; nothing was changed"
+        } else {
+            ""
+        }
+    )
+}
+
+/// What is said of a default that was named, but that `bin` did not hold,
+/// once it is put there. Not "back": after a promotion that failed, it was
+/// never there.
+fn put_in_bin(lang: Lang, name: &str) -> String {
+    format!(
+        "{} {name} is the default, and is put in bin, which held another build",
+        lang.name()
+    )
+}
+
+/// The error for a default named that could not be put in `bin` (`e`):
+/// after `removed` was taken away, or when found so.
+fn not_put_in_bin(lang: Lang, removed: Option<&str>, name: &str, e: &str) -> String {
+    let lang = lang.name();
+    let what = match removed {
+        Some(removed) => format!("{lang} {removed} is removed, but {name}"),
+        None => format!("{lang} {name} is the default, but"),
+    };
+    format!(
+        "{what} could not be put in bin ({e}): once that is put right, run \
+         `meadowup default {lang} {name}`"
+    )
+}
+
+/// The warning for the last toolchain's copy in `bin`, which could not be
+/// taken away (`e`): on Windows because a program of it is running, and
+/// elsewhere because `bin` cannot be written.
+fn stuck_in_bin(lang: Lang, bin: &Path, e: &str, windows: bool) -> String {
+    let lang = lang.name();
+    let first = if windows {
+        format!("close the {lang} that is running")
+    } else {
+        format!("make {} writable", bin.display())
+    };
+    format!(
+        "{e}: it is still on your PATH, though no {lang} is installed. First {first}, \
+         then run `meadowup remove {lang} legacy`"
+    )
 }
 
 /// What becomes `b`'s language's default when `b`, the default, is taken

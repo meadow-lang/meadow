@@ -44,7 +44,9 @@ use Std.Result as Res
 use Std.Result.Result.*
 use Std.Fs (readToString, removeFile, createDirAll, exists, isDir)
 use Std.Console (writeOutput, writeError)
-use Std.Process (exit, getEnv, isTerminal)
+use Std.Process (exit, getEnv)
+use MeadowBoot.Paint (colourOn, status)
+use MeadowBoot.Paint as Paint
 use Std.Process as Proc
 use Std.Thread (spawn, await, newChannel, send, receive)
 use Std.Time (monotonic)
@@ -148,10 +150,12 @@ record Case = {
           let total = V.len cases in
           let u1 =
             writeError
-              "    Finished `test` profile [O${show a.level}, ${engineOf a}] in ${elapsed (monotonic () - started)}\n"
+              (status
+                 "Finished"
+                 "`test` profile [O${show a.level}, ${engineOf a}] in ${elapsed (monotonic () - started)}")
           in
           let u2 =
-            writeError "     Running ${show total} test${if total == 1 then "" else "s"}\n"
+            writeError (status "Running" "${show total} test${if total == 1 then "" else "s"}")
           in
           let u3 = writeOutput "running ${show total} test${if total == 1 then "" else "s"}\n" in
           if total == 0 then
@@ -219,8 +223,7 @@ fun elapsed (nanos : Int) : String =
 fun twoDigits (n : Int) : String = if n < 10 then "0${show n}" else show n
 
 -- `text` coloured `code`, where standard output is a terminal that wants it.
-fun paint (text : String) (code : String) =
-  if isTerminal 1 and M.isNone (getEnv "NO_COLOR") then "\u{1b}[${code}m${text}\u{1b}[0m" else text
+fun paint (text : String) (code : String) = Paint.paint (colourOn 1) code text
 
 -- --- making the program ready ----------------------------------------------
 

@@ -89,6 +89,7 @@ use Std.Console (writeOutput, writeError)
 use Std.Exn (catch)
 use Lingua.Query (QueryError)
 use Std.Process (exit, getEnv)
+use MeadowBoot.Paint (status, note, errorLine, warningLine, invalidValue)
 use Std.Process as Proc
 use Std.Ffi as Ffi
 use Std.Ffi (Arg)
@@ -784,7 +785,7 @@ fun prepared (path : Maybe String) (b : CliBuild) =
   let dir = if S.endsWith ".mw" place then M.unwrapOr place (Path.parent place) else place in
   match checkToolchain dir with
   | Just why ->
-      (let u = writeError "error: ${written}: ${why}\n" in
+      (let u = writeError (errorLine "${written}: ${why}") in
        let v = exit 1 in
        b)
   | None ->
@@ -812,7 +813,8 @@ fun withProfile (r : String) (b : CliBuild) =
       let warned =
         (if silo and M.isSome p.backend then
            writeError
-             "warning: `[profile.${name}]` picks Silo, which is always compiled ahead of time; its `backend` is Glade's, and is ignored\n"
+             (warningLine
+                "`[profile.${name}]` picks Silo, which is always compiled ahead of time; its `backend` is Glade's, and is ignored")
          else ())
       in
       let named = M.isSome b.backend or b.jit or b.aot in
@@ -998,7 +1000,10 @@ fun drivenWith (path : Maybe String) (b : CliBuild) (args : Maybe [String]) (ask
   if not (V.isEmpty wrongKinds) then
     (let u =
        writeError
-         "error: invalid value '${V.getOr "" wrongKinds 0}' for '--emit <KIND>': expected image, bytecode, asm, exe or expanded\n"
+         (invalidValue
+            (V.getOr "" wrongKinds 0)
+            "--emit <KIND>"
+            ": expected image, bytecode, asm, exe or expanded")
      in exit 2)
   else
     let unacted =
@@ -1095,9 +1100,7 @@ fun runtimeTold (b : CliBuild) =
         (match nurseryBytes size with
          | Ok bytes -> Proc.setEnv ("MEADOW_GC_NURSERY", show (bytes / 8))
          | Err why ->
-             (let u =
-                writeError "error: invalid value '${size}' for '--nursery <SIZE>': ${why}\n"
-              in exit 2))
+             (let u = writeError (invalidValue size "--nursery <SIZE>" ": ${why}") in exit 2))
   in if b.leaks then Proc.setEnv ("MEADOW_SILO_LEAKS", "1") else ()
 
 -- `--nursery`'s size in bytes: `8M`, `512K`, `1G`, or bytes, from 256K to
@@ -1213,7 +1216,7 @@ fun handedBuilt
          if not library then exit 0
          else
            (match placed r profile libraryRuntime goal with
-            | Ok at -> (let u = writeError "      Copied ${at}\n" in exit 0)
+            | Ok at -> (let u = writeError (status "Copied" at) in exit 0)
             | Err why ->
                 (let u =
                    writeError "meadowboot: what was built could not be put in place: ${why}\n"
@@ -1285,7 +1288,7 @@ fun emitted
         ok
           and (match one k with
            | Ok _ -> True
-           | Err why -> (let u = writeError "error: ${why}\n" in False)))
+           | Err why -> (let u = writeError (errorLine why) in False)))
       True
       -- In the order `meadow` writes them, whatever the order asked.
       (V.filter (\k -> V.elem k kinds) ["image", "bytecode", "asm", "exe"])
@@ -1335,7 +1338,7 @@ fun executable
        | Err why -> Err why
        | Ok _ ->
            (match copy (built, dest) with
-            | Ok _ -> (let u = writeError "  Executable ${dest}\n" in Ok dest)
+            | Ok _ -> (let u = writeError (note "Executable" dest) in Ok dest)
             | Err why -> Err why))
   | Ok code -> Err "the back end ended with ${show code}"
   | Err why -> Err why
@@ -1352,12 +1355,12 @@ fun cekRun (profile : String) (cfg : Cfg) (r : String) (gcStats : Bool) =
     | Ok text -> packageName text
     | Err _ -> "main"
   in match cekOf profile (\(u : Given Interface) -> unitDatabaseFor (decidedFor cfg u) u) r with
-     | Err why -> (let u = writeError "error: ${why}\n" in exit 1)
+     | Err why -> (let u = writeError (errorLine why) in exit 1)
      | Ok l ->
          (match placeOf l pkg [] "main" with
-          | None -> (let u = writeError "error: `${pkg}` has no `main` to run\n" in exit 1)
+          | None -> (let u = writeError (errorLine "`${pkg}` has no `main` to run") in exit 1)
           | Just f ->
-              let u = writeError "     Running `${pkg}::main` on the CEK machine\n" in
+              let u = writeError (status "Running" "`${pkg}::main` on the CEK machine") in
               let ran = Cek.call l.machine f [Value.Unit] in
               let g =
                 if gcStats then
