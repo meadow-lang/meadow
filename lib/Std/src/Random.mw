@@ -18,7 +18,8 @@
 -- is not cryptographic -- do not use it for keys, tokens or anything an
 -- adversary should not be able to predict.
 --
--- For those, use `secureBytes` (and `secureToken`, `secureInt`), further down:
+-- For those, use `secureBytes` (and `secureToken`, `secureInt`, `secureBetween`),
+-- further down:
 -- bytes from the operating system's cryptographically secure generator, under
 -- an effect of their own, `Entropy`, which `withSeed` does not touch.
 --
@@ -28,6 +29,7 @@
 --     println (secureToken 32)             -- a session id: 64 hex digits
 
 use Std.Collections.Vector as V
+use Std.Test (Test, fail)
 
 @pub effect Random {
   -- A uniformly distributed `Int` across the whole 64-bit range.
@@ -146,28 +148,68 @@ fun swapAt v i j =
 -- deterministic handler of `Random` a program or a library writes, leave
 -- `secureBytes` alone, and it goes on answering fresh bytes from the operating
 -- system inside them. With no handler the runtime answers it, and `Entropy` is
--- in `Std.Eff`, so `main` and a thread may perform it.
+-- in `Std.Eff`, so `main` and a thread may perform it. A procedural macro may
+-- not: what it made would be baked into the build.
 --
 -- A program can still handle `Entropy` itself, as it can any effect -- to make
 -- a test of code that makes keys repeatable, say. Whoever installs such a
 -- handler takes over its security: what the handler answers is what every
 -- `secureBytes` under it gets, whatever it calls itself. Never handle it
 -- outside a test.
+--
+-- `secureToken`, `secureInt` and `secureBetween` hold what comes back to the
+-- count they asked for, and stop with `Test.fail` -- the program, or the test
+-- -- if a handler answered any other number of bytes, rather than make a key
+-- of fewer bytes, or a `secureInt` of none that is always 0. That is the only
+-- reason they perform `Test`.
 
 @pub effect Entropy {
   -- `n` bytes from the operating system's secure generator. The runtime
-  -- refuses a negative `n`, or more than a gibibyte, by stopping the program;
-  -- so too if the operating system cannot answer, which a program asking for
-  -- a secret must not carry on past. `secureBytes 0` is `#[]`.
+  -- refuses a negative `n`, or more than a mebibyte (1048576), by stopping
+  -- the program; so too if the operating system cannot answer, which a
+  -- program asking for a secret must not carry on past. `secureBytes 0` is
+  -- `#[]`.
   secureBytes : Int -> #[UInt8],
 }
 
 -- `n` secure bytes as text: `2 * n` lowercase hexadecimal digits. 16 bytes
 -- (128 bits) or more for a session id or a CSRF token.
-@pub fun secureToken (n : Int) : String ! { Entropy | e } = bytesToHex (secureBytes n)
+@pub fun secureToken (n : Int) : String ! { Entropy, Test | e } =
+  bytesToHex (secureBytesOf "secureToken" n)
 
 -- A secure `Int`, uniformly distributed across the whole 64-bit range.
-@pub fun secureInt () : Int ! { Entropy | e } = bytesToInt (secureBytes 8) 0 0
+@pub fun secureInt () : Int ! { Entropy, Test | e } =
+  bytesToInt (secureBytesOf "secureInt" 8) 0 0
+
+-- A secure `Int` from `lo` inclusive to `hi` exclusive, every one equally
+-- likely; `lo` if the range is empty, as `between` has it. A draw that would
+-- favour the low end of the range -- one of the first `2^64 mod span` -- is
+-- drawn again, as `arc4random_uniform` does, so that `%` is fair.
+@pub fun secureBetween (lo : Int) (hi : Int) : Int ! { Entropy, Test | e } =
+  if hi <= lo then lo
+  else
+    -- `hi - lo` as an unsigned 64-bit number: right even where the `Int`
+    -- would overflow, as from `minInt` to `maxInt`.
+    let span = toUInt64 hi - toUInt64 lo in
+    let least = (toUInt64 0 - span) % span in
+    lo + toInt (drawFrom least span)
+
+fun drawFrom (least : UInt64) (span : UInt64) : UInt64 ! { Entropy, Test | e } =
+  let x = toUInt64 (bytesToInt (secureBytesOf "secureBetween" 8) 0 0) in
+  if x >= least then x % span else drawFrom least span
+
+-- `secureBytes n`, held to the `n` bytes it asked for.
+fun secureBytesOf (what : String) (n : Int) : #[UInt8] ! { Entropy, Test | e } =
+  let b = secureBytes n in
+  if arrayLen b == n then b
+  else
+    (let u =
+       fail
+         "Random.${what}: a handler of Entropy answered ${show (arrayLen b)} bytes where ${show n} were asked for"
+     in
+     -- `fail` does not come back; if a handler resumed it, there is still no
+     -- key to answer.
+     arrayGet #[] 0)
 
 -- `b`'s bytes from `i` on, big-endian, shifted in under `acc`.
 fun bytesToInt (b : #[UInt8]) (i : Int) (acc : Int) : Int =
@@ -181,7 +223,8 @@ fun bytesToInt (b : #[UInt8]) (i : Int) (acc : Int) : Int =
 -- numbers -- pinning the output of a PRNG to literals would make the tests a
 -- re-statement of the implementation.
 
-use Std.Test (assertEq, assertTrue, assertFalse)
+use Std.Test (assertEq, assertTrue, assertFalse, didFail)
+use Std.Num (minInt, maxInt)
 -- `[a, b]` in the tests below desugars to a `vecFromArray` call.
 use Std.Collections.Vector (vecFromArray)
 use Std.Maybe.Maybe.*
@@ -282,3 +325,44 @@ use Std.Maybe.Maybe.*
     (handle secureToken 2 with { secureBytes n k -> k #[1, 2], return x -> x })
     "0102"
     "the handler's bytes"
+
+-- `act`, with every `secureBytes` in it answered `bytes`, whatever it asked.
+fun answering (bytes : #[UInt8]) (act : () -> a ! { Entropy | e }) : a ! e =
+  handle act () with { secureBytes n k -> k bytes, return x -> x }
+
+@test fun secureTokenWritesLowercaseHex () =
+  assertEq (answering #[0xAB, 0xCD] (\u2 -> secureToken 2)) "abcd" "two bytes"
+
+@test fun secureIntReadsItsBytesBigEndian () =
+  let ones = #[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF] in
+  let a = assertEq (answering ones (\u2 -> secureInt ())) (0 - 1) "every bit set" in
+  let b = assertEq (answering #[0x80, 0, 0, 0, 0, 0, 0, 0] (\u2 -> secureInt ())) minInt "the top bit" in
+  assertEq (answering #[0, 0, 0, 0, 0, 0, 0, 1] (\u2 -> secureInt ())) 1 "the bottom bit"
+
+@test fun aHandlerAnsweringTheWrongCountStopsTheHelpers () =
+  -- Not a key of fewer bytes, nor a `secureInt` that is always 0.
+  let a = assertTrue (didFail (\u2 -> answering #[] (\u3 -> secureInt ()))) "secureInt of none" in
+  let b = assertTrue (didFail (\u2 -> answering #[1] (\u3 -> secureToken 16))) "a short token" in
+  let c = assertTrue (didFail (\u2 -> answering #[1, 2, 3] (\u3 -> secureBetween 0 10))) "a short draw" in
+  assertFalse (didFail (\u2 -> answering #[1, 2] (\u3 -> secureToken 2))) "the right count"
+
+@test fun secureBetweenStaysInItsRange () =
+  let inRange = \lo hi v -> v >= lo and v < hi in
+  let a = assertTrue (inRange 10 20 (secureBetween 10 20)) "10 to 20" in
+  let b = assertTrue (inRange (0 - 10) 0 (secureBetween (0 - 10) 0)) "a negative range" in
+  let c = assertTrue (inRange 0 3 (secureBetween 0 3)) "a span that is no power of two" in
+  -- A span past `maxInt`, which overflows as an `Int`.
+  let d = assertTrue (inRange minInt maxInt (secureBetween minInt maxInt)) "the widest range" in
+  let e = assertEq (secureBetween 5 6) 5 "a span of 1" in
+  let f = assertEq (secureBetween 5 5) 5 "empty" in
+  assertEq (secureBetween 5 1) 5 "inverted"
+
+@test fun secureBetweenMapsADrawOntoItsRange () =
+  -- With a span that is a power of two nothing is drawn again, so a fixed
+  -- answer gives a fixed value.
+  let a = assertEq (answering #[0, 0, 0, 0, 0, 0, 0, 5] (\u2 -> secureBetween 10 26)) 15 "5 of 16" in
+  let b = assertEq (answering #[0, 0, 0, 0, 0, 0, 0, 9] (\u2 -> secureBetween 7 8)) 7 "a span of 1" in
+  -- From `minInt` to `maxInt` the span is 2^64 - 1, and only a draw of 0 is
+  -- drawn again: all ones but the last bit is `2^64 - 2`, the last value.
+  let top = #[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE] in
+  assertEq (answering top (\u2 -> secureBetween minInt maxInt)) (maxInt - 1) "the widest range"

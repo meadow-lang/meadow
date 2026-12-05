@@ -3136,7 +3136,7 @@ fun main () : () ! Eff =
 ```
 
 `Eff` is one of these. The standard library declares it as
-`effect Eff = { Console, Fs, Process, Random, Time, Test, Mut, Thread }` —
+`effect Eff = { Console, Fs, Process, Random, Time, Test, Log, Net, Entropy, Mut, Thread }` —
 every effect the runtime answers — and it is always in scope, so `main` can say
 in its own signature what it is allowed to do, as this one does. Leave the
 signature off and `main`'s effects are inferred like any other function's, and

@@ -3,9 +3,10 @@
 //!
 //! `getrandom(2)` on Linux and Android (`/dev/urandom` on a kernel too old to
 //! have it, once `/dev/random` has been seeded), `getentropy` on macOS,
-//! `SecRandomCopyBytes` on iOS, `BCryptGenRandom` with the system's preferred
-//! generator on Windows: the `getrandom` crate's choice on each, which is the
-//! source `ring` already draws on for TLS. Nothing here is seeded, cached or
+//! `CCRandomGenerateBytes` on iOS, and on Windows `BCryptGenRandom` with the
+//! system's preferred generator, falling back to `RtlGenRandom` if that
+//! fails: the `getrandom` crate's choice on each, which is the source `ring`
+//! already draws on for TLS. Nothing here is seeded, cached or
 //! derived, so nothing a program does -- `Std.Random.withSeed` included --
 //! can make two answers repeat.
 //!
@@ -14,10 +15,15 @@
 //! bytes, or none: a program that asked for a secret must never go on with a
 //! guessable one.
 
-/// The most bytes one call gives: a gibibyte. A key, a nonce or a token is
+/// The most bytes one call gives: a mebibyte. A key, a nonce or a token is
 /// tens of bytes; a count past this is a mistake, and refusing it is better
-/// than an allocation that aborts the process.
-pub const MOST: i64 = 1 << 30;
+/// than an allocation that aborts the process. Silo and the CEK machine hold
+/// a byte array a word to a byte, so a gibibyte would be several times that
+/// before this message could be written.
+pub const MOST: i64 = 1 << 20;
+
+// Glade's array header holds a length in 32 bits.
+const _: () = assert!(MOST as u64 <= u32::MAX as u64);
 
 /// `n` bytes from the operating system's secure generator, or why not: `n`
 /// is negative or past [`MOST`], or the system could not answer.
@@ -47,7 +53,7 @@ mod tests {
     fn it_gives_as_many_bytes_as_asked() {
         assert_eq!(bytes(0).unwrap().len(), 0);
         assert_eq!(bytes(16).unwrap().len(), 16);
-        assert_eq!(bytes(1 << 20).unwrap().len(), 1 << 20);
+        assert_eq!(bytes(MOST).unwrap().len(), MOST as usize);
     }
 
     #[test]

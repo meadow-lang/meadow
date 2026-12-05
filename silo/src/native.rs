@@ -330,6 +330,10 @@ pub unsafe extern "C" fn meadow_native(
             std::ffi::CStr::from_ptr(op).to_string_lossy(),
         )
     };
+    // `Std.Random`'s `Entropy` by its whole name, before the path is dropped:
+    // the operating system's secret bytes go to it, and to no effect of a
+    // program's own that happens to share its last segment.
+    let secure = matches!(&*effect, "Entropy" | "Std.Random.Entropy");
     let effect = meadow_rt::spelling(&effect).to_string();
     // Where a cancelled thread stops, as at a thread operation: see
     // `meadow_core::thread`.
@@ -344,7 +348,7 @@ pub unsafe extern "C" fn meadow_native(
         "Time" => time(&op, arg),
         "Log" => log(&op, arg),
         "Net" => net(&op, arg),
-        "Entropy" => entropy(&op, arg),
+        "Entropy" if secure => entropy(&op, arg),
         _ => None,
     };
     match built {

@@ -1215,6 +1215,28 @@ use Std.Fs (readToString)
 }
 
 #[test]
+fn a_procedural_macro_may_not_draw_secure_bytes() {
+    // What a macro makes is cached and compiled in, so a key it drew would be
+    // the same key in every copy of the program.
+    let app = with_macro(
+        "entropy",
+        r#"
+use Std.Macro.TokenTree.*
+use Std.Random (secureToken)
+
+@macro
+@pub fun key ts = [Code (show (secureToken 16))]
+"#,
+        "use Maker (key!)\n\ndef result = key!()\n",
+    );
+    let errs = build(&app).expect_err("it does not build");
+    assert!(
+        errs.iter().any(|e| e.contains("it performs `Entropy`")),
+        "{errs:?}"
+    );
+}
+
+#[test]
 fn a_procedural_macro_may_not_use_the_console() {
     // Under an editor, what the compiler prints goes down the channel the
     // language server answers on: one line from a macro breaks the protocol.
