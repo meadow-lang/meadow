@@ -89,7 +89,9 @@ use Std.Console (writeOutput, writeError)
 use Std.Exn (catch)
 use Lingua.Query (QueryError)
 use Std.Process (exit, getEnv)
-use MeadowBoot.Paint (status, note, errorLine, warningLine, invalidValue)
+use MeadowBoot.Paint (status, note, errorLine, warningLine, invalidValue, drawnForErr)
+use Lingua.Cli (orExit, arguments)
+use Lingua.Cli.Asked.*
 use Std.Process as Proc
 use Std.Ffi as Ffi
 use Std.Ffi (Arg)
@@ -524,7 +526,21 @@ fun main () =
     | Just "-V" -> versionSaid ()
     | _ -> parsedAndRun ())
 
-fun parsedAndRun () = match argsCli () with | (every, cli) -> run every cli
+fun parsedAndRun () = match commandLine () with | (every, cli) -> run every cli
+
+-- The command line, as `argsCli` reads it, but with a mistake in it drawn
+-- on standard error, status 2, as every other mistake of this program's is:
+-- `argsCli` draws one on standard output, where an editor that runs
+-- `syntax --json` or `types --json` reads the answer. Help and the
+-- completion scripts are still written to standard output.
+fun commandLine () =
+  let asked = askCli (arguments ()) in
+  let u =
+    match asked with
+    | Err (Wrong d line) -> (let w = writeError (drawnForErr "command line" line [d]) in exit 2)
+    | _ -> ()
+  in
+  orExit asked
 
 -- `--version`: the toolchain's, as the release that built it says it -- its
 -- channel, and a nightly's day and commit, which `buildtools/meadow/build.rs`
@@ -1672,8 +1688,9 @@ fun writtenFrom (args : [String]) (i : Int) : String =
       else if S.startsWith "--stdin=" a then S.drop a 8
       else writtenFrom args (i + 1)
 
--- Whether the count read is the number written: the command line reads a
--- number too big for an `Int` as another, wrapped round.
+-- Whether the count read is the number written: the command line reads
+-- `010` as 10. (A number too big for an `Int` it refuses itself, since
+-- `Std.String.toInt` stopped wrapping it round.)
 fun countAsWritten (n : Int) = S.fromInt n == countWritten ()
 
 -- --- standard input, as bytes ---------------------------------------------------
