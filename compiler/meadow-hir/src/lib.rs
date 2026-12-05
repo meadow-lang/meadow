@@ -296,6 +296,9 @@ pub const PRIMS: &[&str] = &[
     "stringSlice",
     "stringIndexOf",
     "stringCompare",
+    // Stopping the program with a message: `Std.Exn.abort`. Last, so that
+    // every primitive before it keeps its binder.
+    "_primAbort",
 ];
 use std::ops::Deref;
 

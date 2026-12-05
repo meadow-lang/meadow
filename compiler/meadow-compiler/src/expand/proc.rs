@@ -91,8 +91,18 @@ pub enum Outcome {
 /// `Console` too, both ways: input is the world outside, and output goes
 /// where the compiler's does -- which, under an editor, is the channel the
 /// language server answers on, so one line printed breaks the protocol.
+///
+/// `Entropy` above all: what a macro makes is cached and compiled into the
+/// program, so a key it drew from `Std.Random.secureBytes` would be the same
+/// key in every copy of the binary -- secret to no one who has one.
+///
+/// `Net` is the world outside as much as `Fs` is, and a socket a build opens
+/// can send what it is building anywhere.
+///
+/// `Log` for `Console`'s reason: its line goes to standard error, where the
+/// compiler's diagnostics go, and it is written with the time it was written.
 pub const FORBIDDEN: &[&str] = &[
-    "Fs", "Process", "Random", "Time", "Thread", "Stm", "Console",
+    "Fs", "Process", "Random", "Time", "Thread", "Stm", "Console", "Entropy", "Net", "Log",
 ];
 
 /// Whether `scheme` is `[TokenTree] -> [TokenTree]`, and what is wrong when it

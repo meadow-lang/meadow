@@ -300,6 +300,49 @@ fn fails(text: &str) -> String {
     }
 }
 
+/// `prim abort` stops the program with its message, whatever comes after:
+/// in the reference interpreter, and lowered, on the AxCut machine.
+#[test]
+fn abort_stops_with_its_message() {
+    let text = format!(
+        "cut 0\nentry t:Main/main\nanswer str\n{CONSOLE}\n\
+         def t:Main/main (; k: ptr) =\n  \
+         perform idyll:Prelude/Console.putStr(\"before\\n\"; μ̃ u: unit.\n    \
+         prim abort(\"stopped: on purpose\"; μ̃ s: str. <s | k>))\n"
+    );
+    assert_eq!(fails(&text), "stopped: on purpose");
+    let lowered = meadow_cut::lower::lower(&parse(&text).unwrap()).expect("it lowers");
+    match meadow_axcut::machine::Machine::run(&lowered, 100_000_000) {
+        Err(e) => assert_eq!(e.msg, "stopped: on purpose", "the AxCut machine"),
+        Ok(v) => panic!("the AxCut machine ran to the end: {v}"),
+    }
+}
+
+/// `Entropy.secureBytes` is answered from the operating system, as every
+/// runtime answers it (`meadow_rt::entropy`), and a negative count stops the
+/// program.
+#[test]
+fn secure_bytes_are_the_operating_system_s() {
+    let program = |a: i64, b: i64| {
+        format!(
+            "cut 0\nentry t:Main/main\nanswer str\n\
+             native {{\n  t:Main/Entropy.bytes = Entropy.secureBytes\n}}\n\n\
+             effect t:Main/Entropy {{ bytes(i64) -> ptr }}\n\n\
+             def t:Main/main (; k: ptr) =\n  \
+             prim sub({a}, {b}; μ̃ n: i64.\n    \
+             perform t:Main/Entropy.bytes(n; μ̃ bs: ptr.\n      \
+             prim arrayLen(bs; μ̃ m: i64.\n        \
+             prim eq(m, 16; μ̃ w: unit. <\"wrong\" | k>, μ̃ w: unit. <\"16\" | k>))))\n"
+        )
+    };
+    let text = program(16, 0);
+    let p = parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let out = run(&p, &Options::default()).unwrap_or_else(|(e, out)| panic!("{e}\n{out:?}"));
+    assert_eq!(out.output, "16");
+    let refused = fails(&program(0, 1));
+    assert!(refused.contains("cannot be negative"), "{refused}");
+}
+
 const CONSOLE: &str = "
 native {
   idyll:Prelude/Console.putStr = Console.writeOutput

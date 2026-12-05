@@ -201,6 +201,7 @@ dependencies = [
 name = "meadow-rt"
 version = "0.5.0"
 dependencies = [
+ "getrandom",
  "libc",
  "meadow-intern",
  "meadow-span",

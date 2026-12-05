@@ -3136,7 +3136,7 @@ fun main () : () ! Eff =
 ```
 
 `Eff` is one of these. The standard library declares it as
-`effect Eff = { Console, Fs, Process, Random, Time, Test, Mut, Thread }` —
+`effect Eff = { Console, Fs, Process, Random, Time, Test, Log, Net, Entropy, Mut, Thread }` —
 every effect the runtime answers — and it is always in scope, so `main` can say
 in its own signature what it is allowed to do, as this one does. Leave the
 signature off and `main`'s effects are inferred like any other function's, and
@@ -3549,7 +3549,8 @@ things that are otherwise hard to test.
 | `Std.Console`     | `writeOutput`, `readLine`          | real stdout and stdin | `withOutput`, `withInput`                     |
 | `Std.Exn`         | `throw`                            | aborts                | `toResult`, `catch`, `withDefault`, `toMaybe` |
 | `Std.Yield`       | `yield`                            | —                     | everything in `Std.Stream`                    |
-| `Std.Random`      | `nextInt`, `intBetween`, …         | real entropy          | `withSeed`, `withSeedFrom`                    |
+| `Std.Random`      | `nextInt`, `intBetween`, …         | a clock-seeded PRNG   | `withSeed`, `withSeedFrom`                    |
+| `Std.Random`      | `secureBytes` (`Entropy`)          | the OS's secure RNG   | any `handle`, in a test only                  |
 | `Std.Time`        | `now`, `monotonic`, `sleep`        | real clock            | `withClock`, `withTickingClock`               |
 | `Std.Fs`          | `readToString`, `writeString`, …   | real filesystem       | any `handle`                                  |
 | `Std.Process`     | `spawn`, `status`, `argv`, …       | real subprocesses     | any `handle`                                  |
@@ -3790,6 +3791,15 @@ Also: `catch recover act` runs `recover` on the error, `threw act` answers a
 
 Use `Result` when the caller should inspect the failure; use `Exn` when it should
 travel a long way untouched. `toResult` converts at the boundary.
+
+When nothing should recover -- an invariant broken, a handler that broke its
+contract -- `abort message` stops the program where it is called: the message
+goes to standard error and it exits with status 1, on every engine. It never
+answers, so it fits where a value of any type is wanted, and it performs no
+effect, so no handler catches it. In a thread other than the first it fails
+that thread, and `await` of the thread fails with the message; in a thread
+nobody awaits, the message is not shown, so await it, or log from a
+`Thread.defer` release.
 
 #### Yield and Stream — generators
 

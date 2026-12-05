@@ -12,6 +12,15 @@
 -- between has to mention it. `toResult` converts at the boundary, so the two
 -- meet wherever you want them to.
 --
+-- When nothing should catch it -- a broken invariant, a handler that broke its
+-- contract -- `abort` stops the program where it is, with a message: the third
+-- kind of failure, with no type to carry it and no handler to take it.
+--
+--   use Std.Exn (abort)
+--
+--   fun nth (xs : [a]) (i : Int) : a =
+--     match V.get xs i with | Just x -> x | None -> abort "nth: past the end"
+--
 -- The error type is a parameter, so it can be a `String`, a `data` type of your
 -- own, or anything else. `throw` is declared as returning `()` because an
 -- effect operation has to declare *some* result; no handler here ever resumes
@@ -27,6 +36,25 @@ use Std.Bool (not)
 -- type and `throw` declares `()`, so `if p then 1 else throw e` does not
 -- typecheck; `raise` is the same throw with a type that fits anywhere.
 @pub fun raise (e : a) : b ! { Exn a | e } = absurd (throw e)
+
+-- Stop the program here: `message` goes to standard error and it exits with
+-- status 1, as at a failed assertion or an index out of bounds, on every
+-- engine. It never answers, so it fits where a value of any type is wanted,
+-- and it performs nothing: no handler can catch it, `toResult` and the rest
+-- included, and a test that reaches it fails. For a failure something should
+-- be able to recover from, `raise` or a `Result`.
+--
+-- Where the program is not the whole story:
+--
+-- - In a thread other than the first it fails only that thread, as any
+--   runtime failure does, and `await` of the thread fails with the message.
+--   In a thread nobody awaits, the message is not shown and the program goes
+--   on: await it, or log from a `Thread.defer` release.
+-- - In a function a library `@export`s, it ends only that call: C gets zero
+--   back, the message goes to standard error, and `Std.Ffi.failure` says it.
+-- - A top-level `def x = abort "..."` fires when `x` is first read, and never
+--   if nothing reads it.
+@pub fun abort (message : String) : a = _primAbort message
 
 -- --- handling ----------------------------------------------------------------
 
@@ -67,10 +95,10 @@ use Std.Bool (not)
 
 -- An effect operation has to declare a result type, so `throw` claims `()` --
 -- but no handler in this module resumes it, so the value is never produced.
--- `absurd` bridges that: it has type `a -> b`, which lets `ofResult` claim the
+-- `absurd` bridges that: it has type `() -> b`, which lets `ofResult` claim the
 -- element type instead of `()`. It is only reachable if a handler resumes a
 -- `throw`, and then it fails loudly rather than quietly returning nonsense.
-fun absurd () = arrayGet #[] 0
+fun absurd () = abort "Std.Exn: a handler resumed a `throw`, which has no value to come back with"
 
 -- --- tests -------------------------------------------------------------------
 

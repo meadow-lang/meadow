@@ -1215,6 +1215,101 @@ use Std.Fs (readToString)
 }
 
 #[test]
+fn a_procedural_macro_that_aborts_fails_the_build_and_is_not_kept() {
+    // `abort` performs nothing, so the sandbox lets it through; what it does
+    // is stop the macro's run, which fails the build with its message -- and
+    // nothing is kept as its answer: a second build fails the same way,
+    // rather than build from something cached.
+    let app = with_macro(
+        "aborts",
+        r#"
+use Std.Macro (TokenTree)
+use Std.Exn (abort)
+
+@macro
+@pub fun refuse (ts : [TokenTree]) : [TokenTree] = abort "the macro gave up"
+"#,
+        "use Maker (refuse!)\n\ndef result = refuse!()\n",
+    );
+    for round in ["first", "second"] {
+        let errs = build(&app).expect_err("it does not build");
+        assert!(
+            errs.iter().any(|e| e.contains("the macro gave up")),
+            "{round}: {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn a_procedural_macro_may_not_log() {
+    // A log line goes to standard error, beside the compiler's own
+    // diagnostics, and says when it was written.
+    let app = with_macro(
+        "log",
+        r#"
+use Std.Macro.TokenTree.*
+use Std.Log (info)
+
+@macro
+@pub fun noted ts = let u = info "expanding" in [Code "1"]
+"#,
+        "use Maker (noted!)\n\ndef result = noted!()\n",
+    );
+    let errs = build(&app).expect_err("it does not build");
+    assert!(
+        errs.iter().any(|e| e.contains("it performs `Log`")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn a_procedural_macro_may_not_open_a_socket() {
+    // A socket is the world outside as much as a file is, and one a build
+    // opens can send what it is building anywhere.
+    let app = with_macro(
+        "net",
+        r#"
+use Std.Macro.TokenTree.*
+use Std.Net (connect)
+
+@macro
+@pub fun call ts =
+  match connect "127.0.0.1" 9 with
+  | Ok s -> [Code "1"]
+  | Err e -> [Code "2"]
+"#,
+        "use Maker (call!)\n\ndef result = call!()\n",
+    );
+    let errs = build(&app).expect_err("it does not build");
+    assert!(
+        errs.iter().any(|e| e.contains("it performs `Net`")),
+        "{errs:?}"
+    );
+}
+
+#[test]
+fn a_procedural_macro_may_not_draw_secure_bytes() {
+    // What a macro makes is cached and compiled in, so a key it drew would be
+    // the same key in every copy of the program.
+    let app = with_macro(
+        "entropy",
+        r#"
+use Std.Macro.TokenTree.*
+use Std.Random (secureToken)
+
+@macro
+@pub fun key ts = [Code (show (secureToken 16))]
+"#,
+        "use Maker (key!)\n\ndef result = key!()\n",
+    );
+    let errs = build(&app).expect_err("it does not build");
+    assert!(
+        errs.iter().any(|e| e.contains("it performs `Entropy`")),
+        "{errs:?}"
+    );
+}
+
+#[test]
 fn a_procedural_macro_may_not_use_the_console() {
     // Under an editor, what the compiler prints goes down the channel the
     // language server answers on: one line from a macro breaks the protocol.
