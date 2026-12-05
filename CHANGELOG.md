@@ -1071,6 +1071,12 @@ last release is under _Unreleased_.
   outside 100 to 599 with nothing, where `0` was `Informational` and `600`
   `Server Error`.
 
+- `meadow` draws a mistake on its command line, such as a value that is not
+  a number, on standard error with status 2, as it does every other
+  mistake. It drew it on standard output, where an editor that runs
+  `meadow syntax --json` or `meadow types --json` reads the answer. Help and
+  completion scripts are still written to standard output.
+
 ## 0.4.0 - 2026-10-24
 
 Meadow on phones: Silo builds a program, or a library an app loads, for
