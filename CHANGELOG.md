@@ -529,6 +529,25 @@ last release is under _Unreleased_.
 
 ### Fixed
 
+- A program built for Silo no longer crashes after a handler's clause drops
+  its continuation when a reuse token was riding in the continuation of a
+  `handle`. A Trellis server stacking `recover` and `logRequests` (or
+  `timing`) around a router segfaulted right after it answered a request
+  whose handler raised, and refused every connection after. The block a
+  `match` took apart was kept as a reuse token for a constructor built after
+  a `handle` -- `Answered (halting h req)`, the router's -- so the token went
+  into the `handle`'s continuation, which `meadow_enter` holds as an object.
+  A clause that never resumes drops that object, and erasing it gave up what
+  it held but could not see the token among them, an uncounted block whose
+  fields were gone. The trace a thread runs as it ends then swept the token
+  as garbage and gave up its fields again, which had long been freed: a
+  write through a freed block, a crash or a corrupted heap depending on what
+  had reused it, and why some stacks seemed to be spared. A frame built as
+  an object now gives its token back as it is built, and carries none. It
+  showed in what MeadowBoot builds, where `halting`'s `handle` is inlined
+  into the route; a `handle` written in place does the same in a debug
+  build by `meadow-rust`.
+
 - `meadow types --json` (`meadow-types/1`) lists a record's constructor among
   its `refs` where it is built or matched, `Point { x = 1.0 }` and
   `Point { x }`, with the record's own id, `type:Point`: a record and its

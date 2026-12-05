@@ -684,10 +684,10 @@ impl<'p> Module<'p> {
     fn desc(&self, n: Name, env: &HashMap<Name, V>) -> D {
         // A reuse token is a block nobody counts -- its fields already taken
         // -- or nothing: never shared, and given back only by `Clean`, or by
-        // erasing the frame that carries it (`erase_frame`). A frame that
-        // carries one and is built as an object, then dropped unentered,
-        // leaks the block: the one thing a token cannot be is erased as a
-        // reference.
+        // erasing the frame that carries it (`erase_frame`). The one thing a
+        // token cannot be is erased as a reference, so a frame built as an
+        // object gives its token back first and carries none
+        // (`materialize`).
         if crate::linear::is_token(n) {
             return D::Known(desc::INT);
         }
@@ -1171,6 +1171,19 @@ impl<'p> Module<'p> {
         let mut descs = Vec::with_capacity(ncap);
         for (i, c) in fr.captured.iter().enumerate() {
             let v = match c {
+                // A reuse token goes back now, and the object carries none:
+                // its method then builds in a new block. An object may be
+                // dropped without being entered -- the continuation of a
+                // `handle`, held by `meadow_enter`, when an operation's
+                // clause never resumes -- and erasing it gives up its
+                // references but cannot see a token among them, which is a
+                // block whose fields are gone. Left in it, the token was
+                // never freed, and a trace sweeping it as garbage gave up
+                // fields that other code had long since freed.
+                V::Val(v) if crate::linear::is_token(fr.method.params[i]) => {
+                    self.clean_token(f, v);
+                    "0".to_string()
+                }
                 V::Val(v) => v.clone(),
                 V::Frame(inner) => self.materialize(inner, env, f)?,
             };
