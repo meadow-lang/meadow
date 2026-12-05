@@ -21,10 +21,14 @@ permissions:
   contents: read
   statuses: read
 
-# A new push to a branch makes the run in flight irrelevant.
+# A new push to a pull request's branch makes the run in flight irrelevant.
+# A push to `master` does not: its run is the one that saves MeadowBoot's
+# objects for every run after it (see below), and on 2026-12-04 four of nine
+# such runs were cancelled by the next merge and saved nothing. A run on
+# `master` waits for the one before it instead.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
   # The suite, as legs of one matrix. Linux runs all of `check.sh` in one leg.

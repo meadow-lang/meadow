@@ -50,8 +50,10 @@ fn as_meadowboot_builds() -> meadow::Options {
 /// run at once.
 fn meadowboot_exe() -> PathBuf {
     // The answer is kept whichever it is: after a build that failed, every
-    // test fails at once with why, rather than each building again -- half a
-    // minute a test -- to fail the same way.
+    // test fails at once, rather than each building again -- half a minute a
+    // test -- to fail the same way. The first says why, in full; the rest
+    // point to it, so that the reason is in the log once and not seventy
+    // times.
     static BUILT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
     let built = BUILT.get_or_init(|| {
         let dir = repo().join("bootstrap");
@@ -85,7 +87,13 @@ fn meadowboot_exe() -> PathBuf {
     });
     match built {
         Ok(exe) => exe.clone(),
-        Err(why) => panic!("{why}"),
+        Err(why) => {
+            static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                panic!("MeadowBoot did not build: the first test that failed for it says why");
+            }
+            panic!("{why}")
+        }
     }
 }
 
