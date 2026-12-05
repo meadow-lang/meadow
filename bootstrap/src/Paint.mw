@@ -1,0 +1,226 @@
+-- Colour: where the Rust `meadow` wrote it, in the colours it chose, and
+-- only where it would have written it.
+--
+-- Two rules decide whether there is any. What is said while a command works
+-- -- a status line, `error:`, `warning:`, an error drawn under its source, a
+-- test's `ok` -- follows `meadow`'s status lines (`buildtools/meadow/src/
+-- status.rs`): coloured where the stream it goes to is a terminal and
+-- `NO_COLOR` is not set at all (`colourOn`). The prompt follows the Rust
+-- prompt's (`repl.rs`, `COLOUR`), which looks at standard output alone and
+-- at `CLICOLOR` (`promptColour`). Either way `CLICOLOR_FORCE` colours it
+-- wherever it goes, as it does the Rust prompt's output, and `NO_COLOR`
+-- still wins over it: that is how a test, which has no terminal, sees the
+-- colour. A pipe, a file and every differential test get plain text.
+--
+-- On Windows `Process.isTerminal` also turns on the console's drawing of
+-- escapes, as `meadow` did (`meadow_rt::console::ansi`), and answers no where
+-- the console would print them instead.
+
+use Lingua.Diagnostic (Diagnostic, Severity, renderAll, errorAt, withLabel)
+use Lingua.Diagnostic.Diagnostic.*
+use Lingua.Lang (Meta)
+use Lingua.Lang.Meta.*
+use Nettle.Report as N
+use Nettle.Report (ReportKind, IndexType)
+use Nettle.Color (Color)
+use Nettle.Source as NS
+use Nettle.Write (render)
+use Std.Collections.Vector as V
+use Std.String as S
+use Std.Char as C
+use Std.Maybe.Maybe.*
+use Std.Process (Process, isTerminal, getEnv, command, withArgs, withEnv, spawn)
+
+-- --- whether there is colour -----------------------------------------------------
+
+-- Whether what is written to `fd` -- 1, standard output, or 2, standard
+-- error -- is coloured, as `meadow`'s status lines and test results were.
+@pub fun colourOn (fd : Int) : Bool ! { Process | e } =
+  match getEnv "NO_COLOR" with
+  | Just _ -> False
+  | None -> envFlag "CLICOLOR_FORCE" or isTerminal fd
+
+-- Whether the prompt colours what it writes: `NO_COLOR` turns it off, then
+-- `CLICOLOR_FORCE` on, and otherwise standard output must be a terminal that
+-- `CLICOLOR` does not say is to have none.
+@pub fun promptColour () : Bool ! { Process | e } =
+  if envFlag "NO_COLOR" then False
+  else if envFlag "CLICOLOR_FORCE" then True
+  else
+    isTerminal 1
+      and (match getEnv "CLICOLOR" with
+       | Just v -> v != "0"
+       | None -> True)
+
+-- `program` run with `args` to its end, what it wrote kept, and told
+-- `NO_COLOR`, which wins over `CLICOLOR_FORCE`: a run a language server or
+-- a debug adapter starts, whose output reaches an editor -- a build's error,
+-- drawn, becomes the message a refused launch shows -- and an editor draws
+-- no escapes. Only the run is told: the server's own environment, which a
+-- program being debugged in it reads, is left as it was given.
+@pub fun runUncoloured (program : String) (args : [String])
+    : Result String (Int, String, String) ! { Process | e } =
+  command program |> withArgs args |> withEnv ("NO_COLOR", "1") |> spawn
+
+-- A variable set as such a flag is: to something, and not to `0`.
+fun envFlag (name : String) : Bool ! { Process | e } =
+  match getEnv name with
+  | Just v -> not (S.isEmpty v) and v != "0"
+  | None -> False
+
+-- --- painting --------------------------------------------------------------------
+
+-- `text` under the SGR parameters `code` -- `32` green, `1;32` bold green --
+-- and put back after, where `on`; and as it is where not.
+@pub fun paint (on : Bool) (code : String) (text : String) : String =
+  if on and not (S.isEmpty text) then "\u{1b}[${code}m${text}\u{1b}[0m" else text
+
+-- --- what a command says ---------------------------------------------------------
+
+-- `    Finished …`: `word` right-aligned to twelve columns, in bold `code`,
+-- then `msg` -- a status line, for standard error. Padded first, then
+-- coloured, since an escape takes no columns.
+fun statusIn (code : String) (word : String) (msg : String) : String ! { Process | e } =
+  "${paint (colourOn 2) "1;${code}" (S.repeat " " (12 - S.charLength word) ++ word)} ${msg}\n"
+
+-- A status line in bold green, for what is done: `Finished`, `Running`.
+@pub fun status (word : String) (msg : String) : String ! { Process | e } = statusIn "32" word msg
+
+-- The same in bold cyan, for what is noted rather than done: `Executable`.
+@pub fun note (word : String) (msg : String) : String ! { Process | e } = statusIn "36" word msg
+
+-- `error: …`, `error:` in bold red, for standard error.
+@pub fun errorLine (msg : String) : String ! { Process | e } =
+  "${paint (colourOn 2) "1;31" "error:"} ${msg}\n"
+
+-- `warning: …`, `warning:` in bold yellow, for standard error.
+@pub fun warningLine (msg : String) : String ! { Process | e } =
+  "${paint (colourOn 2) "1;33" "warning:"} ${msg}\n"
+
+-- `error: invalid value 'V' for 'FLAG': why`, as the command line's parser
+-- said it: the value yellow and the flag bold, as clap's styles have them.
+@pub fun invalidValue (value : String) (flag : String) (why : String) : String ! { Process | e } =
+  let on = colourOn 2 in
+  errorLine "invalid value '${paint on "33" value}' for '${paint on "1" flag}'${why}"
+
+-- --- errors, drawn ---------------------------------------------------------------
+
+-- Every diagnostic about `text`, the source called `path`, drawn under it --
+-- in colour where `on`, and otherwise exactly as `renderAll` draws it.
+@pub fun drawn (on : Bool) (path : String) (text : String) (ds : [Diagnostic]) : String =
+  if not on then renderAll path text ds
+  else S.join "" (V.map (\d -> render (coloured path d) (NS.namedSource path (NS.source text))) ds)
+
+-- The same, for standard error, where a build writes what is wrong.
+@pub fun drawnForErr (path : String) (text : String) (ds : [Diagnostic])
+    : String ! { Process | e } =
+  drawn (colourOn 2) path text ds
+
+-- `d` as Lingua draws it (`Lingua.Diagnostic`), with the colours the Rust
+-- compiler gave its labels (`meadow-diagnostics`): the span it is about in
+-- red -- yellow for a warning -- and every other in yellow.
+fun coloured (path : String) (d : Diagnostic) =
+  match d with
+  | Diagnostic s msg at labels notes ->
+      let span = \m -> (match m with | Meta a b -> NS.spanIn path a b) in
+      let main = mainColour s in
+      let primary =
+        if V.isEmpty labels then N.labelMessage msg (N.label (span at)) else N.label (span at)
+      in
+      let others =
+        V.map
+          (\l -> N.labelColor Color.Yellow (N.labelMessage (snd l) (N.label (span (fst l)))))
+          labels
+      in N.build (kindOf s) (span at)
+           |> N.withConfig (N.config |> N.withColor True |> N.withIndexType IndexType.Byte)
+           |> N.withMessage msg
+           |> N.withLabel (N.labelColor main primary)
+           |> N.withLabels others
+           |> N.withNotes notes
+
+fun mainColour (s : Severity) : Color =
+  match s with
+  | Severity.Error -> Color.Red
+  | Severity.Warning -> Color.Yellow
+  | Severity.Advice -> Color.Fixed 147
+
+fun kindOf (s : Severity) : ReportKind =
+  match s with
+  | Severity.Error -> ReportKind.Error
+  | Severity.Warning -> ReportKind.Warning
+  | Severity.Advice -> ReportKind.Advice
+
+-- --- a type, as the prompt shows one ---------------------------------------------
+
+-- `name : scheme`, as the Rust prompt says what an entry bound: the name
+-- bold, every capitalised word of the type -- a type's name, whatever else
+-- is spelled so -- in cyan, and a keyword bold magenta. `forall` is no
+-- keyword to the lexer, and stays as it is, as it did.
+@pub fun signature (on : Bool) (name : String) (scheme : String) : String =
+  if not on then "${name} : ${scheme}" else "${paint on "1" name} : ${typeColoured scheme}"
+
+fun typeColoured (scheme : String) : String =
+  let cs = S.chars scheme in
+  let n = V.len cs in
+  -- A letter, a digit, `_` or `'`.
+  let word = \c -> C.isAlphaNum c or C.code c == 95 or C.code c == 39 in
+  let rec go i acc =
+    if i >= n then S.join "" acc
+    else
+      let c = V.getOr ' ' cs i in
+      if C.isAlpha c or C.code c == 95 then
+        (let rec stop j = if j < n and word (V.getOr ' ' cs j) then stop (j + 1) else j in
+         let k = stop (i + 1) in
+         let w = S.fromChars (V.drop (V.take cs k) i) in
+         go
+           k
+           (V.pushBack
+              acc
+              (if C.isUpper c then paint True "36" w
+               else if V.elem w keywords then paint True "1;35" w
+               else w)))
+      else go (i + 1) (V.pushBack acc (C.toString c))
+  in go 0 []
+
+-- What the language server calls a keyword (`meadow-lsp`'s `tokens.rs`), and
+-- so the Rust prompt coloured as one.
+def keywords : [String] =
+  [
+    "mod", "use", "def", "fun", "let", "in", "match", "with", "if", "then", "else", "data",
+    "record", "effect", "handle", "type", "trait", "impl", "where", "infix", "infixl", "infixr",
+    "as", "and", "or"
+  ]
+
+-- --- tests -----------------------------------------------------------------------
+
+use Std.Test (assertEq)
+
+@test fun paintingIsNothingWithoutColour () =
+  let a = assertEq (paint False "1;32" "Finished") "Finished" "as it is" in
+  assertEq (paint True "1;32" "Finished") "\u{1b}[1;32mFinished\u{1b}[0m" "bold green"
+
+@test fun aDrawingWithoutColourIsRenderAlls () =
+  let ds = [errorAt (Meta 12 16) "cannot unify Bool with Int" |> withLabel (Meta 8 9) "an `Int`"] in
+  let t = "let x = 1 + true in x" in
+  let a = assertEq (drawn False "m.mw" t ds) (renderAll "m.mw" t ds) "the same drawing" in
+  let b = assertEq (S.contains "\u{1b}[31m" (drawn True "m.mw" t ds)) True "the span red" in
+  assertEq (S.contains "\u{1b}[33m" (drawn True "m.mw" t ds)) True "the other label yellow"
+
+@test fun aSignatureColoursItsKeywordsAsKeywords () =
+  let a =
+    assertEq
+      (signature True "f" "index in user use M.in")
+      "\u{1b}[1mf\u{1b}[0m : index \u{1b}[1;35min\u{1b}[0m user \u{1b}[1;35muse\u{1b}[0m \u{1b}[36mM\u{1b}[0m.\u{1b}[1;35min\u{1b}[0m"
+      "a keyword bold magenta, a name that starts with one as it is"
+  in assertEq
+       (signature True "f" "forall a. a -> a ! { e }")
+       "\u{1b}[1mf\u{1b}[0m : forall a. a -> a ! { e }"
+       "`forall` is a name to the lexer"
+
+@test fun aSignatureColoursItsTypes () =
+  let a =
+    assertEq (signature False "xs" "Vector (Maybe a) -> Int") "xs : Vector (Maybe a) -> Int" "plain"
+  in assertEq
+       (signature True "f" "Maybe a -> Int")
+       "\u{1b}[1mf\u{1b}[0m : \u{1b}[36mMaybe\u{1b}[0m a -> \u{1b}[36mInt\u{1b}[0m"
+       "the name bold, the types cyan"
