@@ -330,6 +330,10 @@ pub unsafe extern "C" fn meadow_native(
             std::ffi::CStr::from_ptr(op).to_string_lossy(),
         )
     };
+    // `Std.Random`'s `Entropy` by its whole name, before the path is dropped:
+    // the operating system's secret bytes go to it, and to no effect of a
+    // program's own that happens to share its last segment.
+    let secure = matches!(&*effect, "Entropy" | "Std.Random.Entropy");
     let effect = meadow_rt::spelling(&effect).to_string();
     // Where a cancelled thread stops, as at a thread operation: see
     // `meadow_core::thread`.
@@ -344,6 +348,7 @@ pub unsafe extern "C" fn meadow_native(
         "Time" => time(&op, arg),
         "Log" => log(&op, arg),
         "Net" => net(&op, arg),
+        "Entropy" if secure => entropy(&op, arg),
         _ => None,
     };
     match built {
@@ -732,6 +737,25 @@ fn random(op: &str, arg: Val) -> Option<Build> {
                 )),
             }
         }
+        _ => return None,
+    })
+}
+
+/// `Std.Random`'s `Entropy`: the operating system's secure generator, see
+/// `meadow_rt::entropy`. Nothing of [`random`]'s is shared with it, so no
+/// seed can make it repeat. A count it refuses stops the program.
+fn entropy(op: &str, arg: Val) -> Option<Build> {
+    Some(match op {
+        "secureBytes" => match arg {
+            Val::Int(n) => match meadow_rt::entropy::bytes(n) {
+                Ok(b) => Build::Bytes(b),
+                Err(why) => fail(why),
+            },
+            other => fail(format!(
+                "Random.secureBytes: expected an Int, got {}",
+                shown(other)
+            )),
+        },
         _ => return None,
     })
 }

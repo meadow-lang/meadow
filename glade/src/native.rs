@@ -425,6 +425,26 @@ impl Vm<'_> {
         }
     }
 
+    /// `Std.Random`'s `Entropy`: the operating system's secure generator, see
+    /// `meadow_rt::entropy`. Nothing of [`Vm::native_random`]'s is shared with
+    /// it, so no seed can make it repeat. A count it refuses stops the
+    /// program, as a failed assertion does.
+    fn native_entropy(&mut self, op: &str, arg: Value) -> Result<Option<Build>, Error> {
+        match op {
+            "secureBytes" => match arg {
+                Value::Int(n) => match meadow_rt::entropy::bytes(n) {
+                    Ok(b) => Ok(Some(Build::Bytes(b))),
+                    Err(why) => err(why),
+                },
+                other => err(format!(
+                    "Random.secureBytes: expected an Int, got {}",
+                    self.show(other)
+                )),
+            },
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn native(
         &mut self,
         effect: &str,
@@ -441,6 +461,7 @@ impl Vm<'_> {
             // canonical one, and through Cut by its bare one.
             "Log" | "Std.Log.Log" => self.native_log(op, arg)?,
             "Net" | "Std.Net.Net" => self.native_net(op, arg)?,
+            "Entropy" | "Std.Random.Entropy" => self.native_entropy(op, arg)?,
             // Not the runtime's own: the host's, if this machine has one.
             _ => return self.ask_host(effect, op, arg),
         };

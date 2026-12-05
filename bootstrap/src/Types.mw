@@ -845,7 +845,7 @@ fun writeEach (nm : Namer) (ts : [Type]) (prec : Int) (hidden : [Int]) (sep : St
 @pub def runtimeRow : [String] =
   [
     "Thread", "Console", "Fs", "Process", "Random", "Time", "Test", "Mut", "Std.Log.Log",
-    "Std.Net.Net"
+    "Std.Net.Net", "Std.Random.Entropy"
   ]
 
 fun effectSuffix (nm : Namer) (eff : Type) (hidden : [Int]) : (String, Namer) =
