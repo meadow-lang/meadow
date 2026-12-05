@@ -548,6 +548,19 @@ last release is under _Unreleased_.
   into the route; a `handle` written in place does the same in a debug
   build by `meadow-rust`.
 
+- `Std.Json` renders a value, and reads text, nested to any depth in the
+  room the value takes. `render` was a call per level of nesting, and on
+  Silo two million levels overflowed a thread's stack of 256 MiB; it keeps
+  what is still to write in a list of its own now. The scanner `parse` tries
+  first is a loop with the arrays and objects it is inside in a list, too.
+  Text that is not JSON was handed to the grammar, which goes down a level a
+  few calls at a time, so half a million unclosed `[` overflowed the stack
+  where Glade answered `Err`. Text nested more than 10,000 deep that the
+  scanner stops on is refused there, `at offset N: not JSON, and nested
+  more than 10000 deep, where only JSON is read`, and the grammar still
+  explains what is wrong with anything shallower. Letting go of a deep value
+  was already a step at a time.
+
 - `meadow types --json` (`meadow-types/1`) lists a record's constructor among
   its `refs` where it is built or matched, `Point { x = 1.0 }` and
   `Point { x }`, with the record's own id, `type:Point`: a record and its
