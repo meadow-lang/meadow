@@ -1215,6 +1215,31 @@ use Std.Fs (readToString)
 }
 
 #[test]
+fn a_procedural_macro_may_not_open_a_socket() {
+    // A socket is the world outside as much as a file is, and one a build
+    // opens can send what it is building anywhere.
+    let app = with_macro(
+        "net",
+        r#"
+use Std.Macro.TokenTree.*
+use Std.Net (connect)
+
+@macro
+@pub fun call ts =
+  match connect "127.0.0.1" 9 with
+  | Ok s -> [Code "1"]
+  | Err e -> [Code "2"]
+"#,
+        "use Maker (call!)\n\ndef result = call!()\n",
+    );
+    let errs = build(&app).expect_err("it does not build");
+    assert!(
+        errs.iter().any(|e| e.contains("it performs `Net`")),
+        "{errs:?}"
+    );
+}
+
+#[test]
 fn a_procedural_macro_may_not_draw_secure_bytes() {
     // What a macro makes is cached and compiled in, so a key it drew would be
     // the same key in every copy of the program.

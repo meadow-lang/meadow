@@ -95,8 +95,11 @@ pub enum Outcome {
 /// `Entropy` above all: what a macro makes is cached and compiled into the
 /// program, so a key it drew from `Std.Random.secureBytes` would be the same
 /// key in every copy of the binary -- secret to no one who has one.
+///
+/// `Net` is the world outside as much as `Fs` is, and a socket a build opens
+/// can send what it is building anywhere.
 pub const FORBIDDEN: &[&str] = &[
-    "Fs", "Process", "Random", "Time", "Thread", "Stm", "Console", "Entropy",
+    "Fs", "Process", "Random", "Time", "Thread", "Stm", "Console", "Entropy", "Net",
 ];
 
 /// Whether `scheme` is `[TokenTree] -> [TokenTree]`, and what is wrong when it

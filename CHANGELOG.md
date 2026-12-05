@@ -550,6 +550,10 @@ last release is under _Unreleased_.
 
 ### Fixed
 
+- A procedural macro may not perform `Net`, as it already could not
+  perform `Fs` or `Process`. It could open sockets while a build ran: a
+  build that depended on the network, and one that could send what it was
+  building anywhere.
 - `meadow types --json` (`meadow-types/1`) lists a record's constructor among
   its `refs` where it is built or matched, `Point { x = 1.0 }` and
   `Point { x }`, with the record's own id, `type:Point`: a record and its
