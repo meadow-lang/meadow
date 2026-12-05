@@ -3549,7 +3549,8 @@ things that are otherwise hard to test.
 | `Std.Console`     | `writeOutput`, `readLine`          | real stdout and stdin | `withOutput`, `withInput`                     |
 | `Std.Exn`         | `throw`                            | aborts                | `toResult`, `catch`, `withDefault`, `toMaybe` |
 | `Std.Yield`       | `yield`                            | —                     | everything in `Std.Stream`                    |
-| `Std.Random`      | `nextInt`, `intBetween`, …         | real entropy          | `withSeed`, `withSeedFrom`                    |
+| `Std.Random`      | `nextInt`, `intBetween`, …         | a clock-seeded PRNG   | `withSeed`, `withSeedFrom`                    |
+| `Std.Random`      | `secureBytes` (`Entropy`)          | the OS's secure RNG   | any `handle`, in a test only                  |
 | `Std.Time`        | `now`, `monotonic`, `sleep`        | real clock            | `withClock`, `withTickingClock`               |
 | `Std.Fs`          | `readToString`, `writeString`, …   | real filesystem       | any `handle`                                  |
 | `Std.Process`     | `spawn`, `status`, `argv`, …       | real subprocesses     | any `handle`                                  |

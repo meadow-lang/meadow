@@ -55,7 +55,7 @@ pub mod trmc;
 pub use lower::Lowerer;
 pub mod desc;
 pub use meadow_rt::{
-    args, compact, console, ffi, hash, log, net, num, stm, terminal, text, thread,
+    args, compact, console, entropy, ffi, hash, log, net, num, stm, terminal, text, thread,
 };
 
 use meadow_hir as hir;

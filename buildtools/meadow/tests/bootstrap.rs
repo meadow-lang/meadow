@@ -4420,6 +4420,85 @@ fn a_constructor_is_written_through_the_module_an_alias_names() {
     assert!(ours.contains("42"), "{ours}{why}");
 }
 
+/// `Std.Random.secureBytes` compiled by MeadowBoot: `Entropy` is one of the
+/// effects it binds to the runtime's operations, so Glade -- its JIT and its
+/// executable -- and Silo each answer it from the operating system, no seed
+/// makes it repeat, two runs never agree, and a negative count stops the
+/// program.
+#[test]
+fn meadowboot_compiles_secure_bytes_for_each_runtime() {
+    let root = meadow_scratch::scratch!("meadowboot-secure-{}", std::process::id());
+    let package = |name: &str, main: &str| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("src")).expect("a package directory");
+        std::fs::write(
+            dir.join("Meadow.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        )
+        .expect("a manifest");
+        std::fs::write(dir.join("src").join("Main.mw"), main).expect("the root module");
+        dir
+    };
+    let draws = package(
+        "Draws",
+        "use Std.Random (secureBytes, secureToken, withSeed)\n\n\
+         fun main () =\n  \
+         let same = withSeed 42 (\\u -> secureToken 16) == withSeed 42 (\\u -> secureToken 16) in\n  \
+         let u = println \"${arrayLen (secureBytes 16)} ${arrayLen (secureBytes 0)} ${arrayLen (secureBytes 1048576)} ${same}\" in\n  \
+         println (secureToken 32)\n",
+    );
+    let negative = package(
+        "Negative",
+        "use Std.Random (secureBytes)\n\n\
+         fun main () =\n  \
+         let u = println \"before\" in\n  \
+         let b = secureBytes (0 - 1) in\n  \
+         println \"after ${arrayLen b}\"\n",
+    );
+    let run = |dir: &Path, flags: &[&str]| {
+        plain_command(meadowboot_exe())
+            .args(flags)
+            .arg(dir)
+            .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
+            .env("MEADOW", meadow())
+            .env_remove("MEADOWBOOT_EXPANSIONS")
+            .output()
+            .expect("it runs")
+    };
+    for flags in [
+        &["run", "--offline"][..],
+        &["run", "--offline", "--release"],
+        &["run", "--offline", "--runtime", "silo"],
+    ] {
+        let mut tokens = Vec::new();
+        for _ in 0..2 {
+            let out = run(&draws, flags);
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(
+                out.status.success(),
+                "{flags:?}: {said}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // The program's two lines come last, after what the build says.
+            let lines: Vec<&str> = said.lines().collect();
+            let [.., checked, token] = lines[..] else {
+                panic!("{flags:?}: {said}");
+            };
+            assert_eq!(checked, "16 0 1048576 False", "{flags:?}: {said}");
+            assert_eq!(token.len(), 64, "{flags:?}: {said}");
+            tokens.push(token.to_string());
+        }
+        assert_ne!(tokens[0], tokens[1], "{flags:?}");
+        let out = run(&negative, flags);
+        let said = String::from_utf8_lossy(&out.stdout);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{flags:?} went on: {said}{err}");
+        assert!(!said.contains("after"), "{flags:?} went on: {said}");
+        assert!(err.contains("cannot be negative"), "{flags:?}: {said}{err}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A function written `@export` is one C can call: a package of them is
 /// built by MeadowBoot as a library -- native, through Silo -- and each is a
 /// C function of the C types its Meadow types are. What calls them here is a

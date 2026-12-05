@@ -7,6 +7,7 @@
 //! rules ([`text`], [`hash`]), compact regions ([`compact`]), what may cross
 //! between threads or sit in a `TVar` ([`thread`], [`stm`]), the console's
 //! colours ([`console`]) and the process's arguments ([`args`]), the
+//! operating system's secure randomness ([`entropy`]), the
 //! primitives ([`Prim`]) and their literals ([`Lit`]). The front ends reach
 //! all of it through `meadow-core`, which re-exports it; the engines reach it
 //! here, so that a language other than Meadow can compile for them.
@@ -15,6 +16,7 @@ pub mod args;
 pub mod compact;
 pub mod console;
 pub mod desc;
+pub mod entropy;
 pub mod ffi;
 pub mod hash;
 pub mod log;

@@ -4452,6 +4452,7 @@ pub const THREAD_EFFECTS: &[&str] = &[
     // reserve, so a program's own `Log` is its own: by its canonical name.
     "Std.Log.Log",
     "Std.Net.Net",
+    "Std.Random.Entropy",
 ];
 
 /// The row `{ Stm | Bound(tail) }` -- what a transaction operation costs.

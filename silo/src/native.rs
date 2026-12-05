@@ -344,6 +344,7 @@ pub unsafe extern "C" fn meadow_native(
         "Time" => time(&op, arg),
         "Log" => log(&op, arg),
         "Net" => net(&op, arg),
+        "Entropy" => entropy(&op, arg),
         _ => None,
     };
     match built {
@@ -732,6 +733,25 @@ fn random(op: &str, arg: Val) -> Option<Build> {
                 )),
             }
         }
+        _ => return None,
+    })
+}
+
+/// `Std.Random`'s `Entropy`: the operating system's secure generator, see
+/// `meadow_rt::entropy`. Nothing of [`random`]'s is shared with it, so no
+/// seed can make it repeat. A count it refuses stops the program.
+fn entropy(op: &str, arg: Val) -> Option<Build> {
+    Some(match op {
+        "secureBytes" => match arg {
+            Val::Int(n) => match meadow_rt::entropy::bytes(n) {
+                Ok(b) => Build::Bytes(b),
+                Err(why) => fail(why),
+            },
+            other => fail(format!(
+                "Random.secureBytes: expected an Int, got {}",
+                shown(other)
+            )),
+        },
         _ => return None,
     })
 }

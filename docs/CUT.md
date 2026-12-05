@@ -358,6 +358,7 @@ a `str` error.
 | `Net.tcpLocalPort`                                 | `i64`                        | fallible `i64`                                              |
 | `Net.resolve`                                      | `str`, a host's name         | fallible sequence of `str`, its addresses                   |
 | `Net.tlsConnect`, `Net.tlsAccept`                  | `(i64, str, str)`: see `Std.Tls` | fallible `i64`, the session that takes the stream's place |
+| `Entropy.secureBytes`                              | `i64`, how many              | array of `u8` from the OS's secure generator; a count below 0 or past 2^30 stops the program |
 
 A sequence a runtime makes -- `Process.argv`'s, and any other an operation
 answers as a sequence -- is a vector if the program declares the vector roles,

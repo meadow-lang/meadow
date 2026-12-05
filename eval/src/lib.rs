@@ -1547,6 +1547,11 @@ impl<'a> Machine<'a> {
                 self.ctrl = Control::Ret(result);
                 return Ok(());
             }
+            if &*effect == "Entropy" || &*effect == "Std.Random.Entropy" {
+                let result = native_entropy(&op, arg)?;
+                self.ctrl = Control::Ret(result);
+                return Ok(());
+            }
             let effect = meadow_core::spelling(&effect);
             return err(format!("unhandled effect {effect}.{op}"));
         };
@@ -3318,6 +3323,24 @@ fn native_log(op: &str, arg: Value) -> Result<Value, RuntimeError> {
         },
         ("logAt", other) => err(format!("Log.logAt: expected (Int, String), got {other}")),
         _ => err(format!("unhandled effect Log.{op}")),
+    }
+}
+
+/// `Std.Random`'s `Entropy`: the operating system's secure generator, see
+/// `meadow_rt::entropy`. Nothing of `native_random`'s is shared with it, so
+/// no seed can make it repeat.
+fn native_entropy(op: &str, arg: Value) -> Result<Value, RuntimeError> {
+    match (op, &arg) {
+        ("secureBytes", Value::Int(n)) => match meadow_core::entropy::bytes(*n) {
+            Ok(b) => Ok(Value::Array(Rc::new(
+                b.into_iter()
+                    .map(|x| Value::Word(num::Width::U8, u64::from(x)))
+                    .collect(),
+            ))),
+            Err(why) => err(why),
+        },
+        ("secureBytes", other) => err(format!("Random.secureBytes: expected an Int, got {other}")),
+        _ => err(format!("unhandled effect Entropy.{op}")),
     }
 }
 

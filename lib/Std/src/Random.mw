@@ -1,7 +1,8 @@
 -- Std.Random: random numbers as an effect, plus a pure generator to handle it
 -- with when you want the same numbers twice.
 --
--- With no handler the runtime supplies real entropy:
+-- With no handler the runtime answers, from a generator it seeds from the
+-- clock:
 --
 --   use Std.Random (between)
 --   fun main () = println (between 1 7)             -- a die roll
@@ -16,6 +17,15 @@
 -- single `Int`. It is fast and good enough for shuffling, sampling and tests. It
 -- is not cryptographic -- do not use it for keys, tokens or anything an
 -- adversary should not be able to predict.
+--
+-- For those, use `secureBytes` (and `secureToken`, `secureInt`), further down:
+-- bytes from the operating system's cryptographically secure generator, under
+-- an effect of their own, `Entropy`, which `withSeed` does not touch.
+--
+--   use Std.Random (secureBytes, secureToken)
+--   fun main () =
+--     let key = secureBytes 16 in          -- a WebSocket key, a salt, a nonce
+--     println (secureToken 32)             -- a session id: 64 hex digits
 
 use Std.Collections.Vector as V
 
@@ -123,11 +133,53 @@ fun swapAt v i j =
   | (Just a, Just b) -> V.set (V.set v i b) j a
   | (_, _) -> v
 
+-- --- secure randomness -------------------------------------------------------
+--
+-- Bytes no one can predict: for keys, nonces, salts, session ids, CSRF tokens,
+-- a WebSocket's mask keys and `Sec-WebSocket-Key`. They come from the operating
+-- system's cryptographically secure generator -- `getrandom` on Linux,
+-- `getentropy` on macOS, `BCryptGenRandom` on Windows -- on every runtime, and
+-- nothing in a program seeds them.
+--
+-- `Entropy` is an effect of its own, not an operation of `Random`, so that a
+-- handler of `Random` never sees it: `withSeed`, `withSeedFrom`, and any
+-- deterministic handler of `Random` a program or a library writes, leave
+-- `secureBytes` alone, and it goes on answering fresh bytes from the operating
+-- system inside them. With no handler the runtime answers it, and `Entropy` is
+-- in `Std.Eff`, so `main` and a thread may perform it.
+--
+-- A program can still handle `Entropy` itself, as it can any effect -- to make
+-- a test of code that makes keys repeatable, say. Whoever installs such a
+-- handler takes over its security: what the handler answers is what every
+-- `secureBytes` under it gets, whatever it calls itself. Never handle it
+-- outside a test.
+
+@pub effect Entropy {
+  -- `n` bytes from the operating system's secure generator. The runtime
+  -- refuses a negative `n`, or more than a gibibyte, by stopping the program;
+  -- so too if the operating system cannot answer, which a program asking for
+  -- a secret must not carry on past. `secureBytes 0` is `#[]`.
+  secureBytes : Int -> #[UInt8],
+}
+
+-- `n` secure bytes as text: `2 * n` lowercase hexadecimal digits. 16 bytes
+-- (128 bits) or more for a session id or a CSRF token.
+@pub fun secureToken (n : Int) : String ! { Entropy | e } = bytesToHex (secureBytes n)
+
+-- A secure `Int`, uniformly distributed across the whole 64-bit range.
+@pub fun secureInt () : Int ! { Entropy | e } = bytesToInt (secureBytes 8) 0 0
+
+-- `b`'s bytes from `i` on, big-endian, shifted in under `acc`.
+fun bytesToInt (b : #[UInt8]) (i : Int) (acc : Int) : Int =
+  if i >= arrayLen b then acc
+  else bytesToInt b (i + 1) (bitOr (acc << 8) (toInt (arrayGetOr (toUInt8 0) b i)))
+
 -- --- tests -------------------------------------------------------------------
 --
--- Everything here runs under `withSeed`, so the assertions are about properties
--- and reproducibility rather than particular numbers -- pinning the output of a
--- PRNG to literals would make the tests a re-statement of the implementation.
+-- Everything here but the secure randomness runs under `withSeed`, so the
+-- assertions are about properties and reproducibility rather than particular
+-- numbers -- pinning the output of a PRNG to literals would make the tests a
+-- re-statement of the implementation.
 
 use Std.Test (assertEq, assertTrue, assertFalse)
 -- `[a, b]` in the tests below desugars to a `vecFromArray` call.
@@ -189,3 +241,44 @@ use Std.Maybe.Maybe.*
   let (x, s) = withSeedFrom 42 (\u2 -> nextInt ()) in
   let a = assertEq x (withSeed 42 (\u2 -> nextInt ())) "the same first value" in
   assertFalse (s == seed 42) "the state moved on"
+
+-- The secure draws below are not seeded by anything, so their tests say only
+-- what holds of every draw. Two draws of 32 bytes agreeing by chance is a
+-- 2^-256 event, and of two `secureInt`s a 2^-64 one.
+
+@test fun secureBytesGivesAsManyBytesAsAsked () =
+  let a = assertEq (arrayLen (secureBytes 16)) 16 "sixteen" in
+  let b = assertEq (arrayLen (secureBytes 0)) 0 "none" in
+  assertEq (arrayLen (secureBytes 1048576)) 1048576 "a mebibyte"
+
+@test fun twoSecureDrawsDiffer () =
+  let a = assertFalse (bytesToHex (secureBytes 32) == bytesToHex (secureBytes 32)) "two draws" in
+  let b = assertFalse (secureToken 32 == secureToken 32) "two tokens" in
+  assertFalse (secureInt () == secureInt ()) "two Ints"
+
+@test fun withSeedDoesNotMakeSecureBytesRepeat () =
+  let a =
+    assertFalse
+      (withSeed 42 (\u2 -> secureToken 32) == withSeed 42 (\u2 -> secureToken 32))
+      "the same seed twice"
+  in
+  -- Mixed with seeded draws, the seeded part repeats and the secure part does
+  -- not.
+  let draw = \u2 -> withSeed 7 (\u3 -> (nextInt (), secureToken 32)) in
+  let (n1, t1) = draw () in
+  let (n2, t2) = draw () in
+  let b = assertEq n1 n2 "the seeded part repeats" in
+  assertFalse (t1 == t2) "the secure part does not"
+
+@test fun aSecureTokenIsTwoHexDigitsAByte () =
+  let t = secureToken 16 in
+  let a = assertEq (stringByteLength t) 32 "32 digits" in
+  assertEq (secureToken 0) "" "no bytes, no digits"
+
+@test fun aHandlerOfEntropyAnswersInsteadOfTheSystem () =
+  -- What a test of code that makes keys does to repeat itself, and what the
+  -- module's docs warn is then the handler's responsibility.
+  assertEq
+    (handle secureToken 2 with { secureBytes n k -> k #[1, 2], return x -> x })
+    "0102"
+    "the handler's bytes"
