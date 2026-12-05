@@ -2895,7 +2895,7 @@ fun roles (datas : [(String, Int, [(String, [Type])])]) : String =
 def answered : [String] =
   [
     "Std/Console", "Std/Fs", "Std/Process", "Std/Random", "Std/Time", "Std/Test", "Std/Log",
-    "Std/Net"
+    "Std/Net", "Std/Entropy"
   ]
 
 -- `native { ... }` for those of them a unit declares: every operation bound

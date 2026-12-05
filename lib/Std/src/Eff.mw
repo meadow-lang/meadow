@@ -14,13 +14,15 @@
 -- `Console`, `Fs`, `Process`, `Random` and `Time` are the outside world;
 -- `Log` is what a program says it is doing, written to standard error;
 -- `Net` is its sockets, plain and TLS;
+-- `Entropy` is the operating system's secure random bytes (`Std.Random`'s
+-- `secureBytes`);
 -- `Test` is a failed assertion; `Mut` is a `Ref`'s, and `Thread` a green
 -- thread's.
 
 use Std.Console (Console)
 use Std.Fs (Fs)
 use Std.Process (Process)
-use Std.Random (Random)
+use Std.Random (Random, Entropy)
 use Std.Time (Time)
 use Std.Test (Test)
 use Std.Log (Log)
@@ -35,6 +37,7 @@ use Std.Net (Net)
   Test,
   Log,
   Net,
+  Entropy,
   Mut,
   Thread
 }

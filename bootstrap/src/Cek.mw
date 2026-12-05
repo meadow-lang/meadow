@@ -708,6 +708,10 @@ fun prim (op : String) (args : [Value]) : Result String Value ! { Mut | e } =
       (match (a, b, c) with
        | (Str s, Int x, Int y) -> Ok (Str (stringSlice s x y))
        | _ -> Err "stringSlice: expected a String")
+  | "Abort" ->
+      (match a with
+       | Str x -> Err x
+       | _ -> Err "abort: expected a String")
   | "StringCompare" ->
       (match (a, b) with
        | (Str x, Str y) -> Ok (Int (stringCompare x y))

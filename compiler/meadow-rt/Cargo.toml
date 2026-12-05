@@ -19,6 +19,10 @@ serde.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 webpki-roots = "1"
+# The operating system's secure random generator, for `Std.Random`'s
+# `Entropy`: `entropy.rs`. The version `ring` already takes, so every
+# workspace has it locked.
+getrandom = "0.2"
 
 # What a terminal is set with and asked through: `terminal.rs`.
 [target.'cfg(unix)'.dependencies]

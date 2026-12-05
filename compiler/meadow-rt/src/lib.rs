@@ -7,6 +7,7 @@
 //! rules ([`text`], [`hash`]), compact regions ([`compact`]), what may cross
 //! between threads or sit in a `TVar` ([`thread`], [`stm`]), the console's
 //! colours ([`console`]) and the process's arguments ([`args`]), the
+//! operating system's secure randomness ([`entropy`]), the
 //! primitives ([`Prim`]) and their literals ([`Lit`]). The front ends reach
 //! all of it through `meadow-core`, which re-exports it; the engines reach it
 //! here, so that a language other than Meadow can compile for them.
@@ -15,6 +16,7 @@ pub mod args;
 pub mod compact;
 pub mod console;
 pub mod desc;
+pub mod entropy;
 pub mod ffi;
 pub mod hash;
 pub mod log;
@@ -214,6 +216,14 @@ pub enum Prim {
     /// before, with or after `b`, byte by byte: for UTF-8, the order of the
     /// code points.
     StringCompare,
+    // --- stopping ---
+    /// `_primAbort : String -> a` -- stop the program here, with the message
+    /// on standard error and status 1, as a failed assertion or an index out
+    /// of bounds stops it. In a thread other than the first it fails that
+    /// thread, as any of those does, and whoever awaits it fails with the
+    /// message. It never answers, so it may stand for a value of any type,
+    /// and it performs nothing a handler could take: `Std.Exn.abort`.
+    Abort,
     /// `newRef : a -> Ref a ! { Mut | e }` — allocate a mutable cell.
     NewRef,
     /// `getRef : Ref a -> a ! { Mut | e }`
@@ -510,6 +520,7 @@ impl Prim {
             Prim::ThreadCancelled => 127,
             Prim::ThreadDefer => 128,
             Prim::ThreadTake => 129,
+            Prim::Abort => 130,
         }
     }
 
@@ -640,6 +651,7 @@ impl Prim {
             127 => Prim::ThreadCancelled,
             128 => Prim::ThreadDefer,
             129 => Prim::ThreadTake,
+            130 => Prim::Abort,
             _ => return None,
         })
     }
@@ -814,6 +826,7 @@ impl Prim {
             "stringSlice" => Prim::StringSlice,
             "stringIndexOf" => Prim::StringIndexOf,
             "stringCompare" => Prim::StringCompare,
+            "_primAbort" => Prim::Abort,
             "newRef" => Prim::NewRef,
             "getRef" => Prim::GetRef,
             "setRef" => Prim::SetRef,
@@ -883,6 +896,7 @@ impl Prim {
             | Prim::CharsToString
             | Prim::ConcatStrings
             | Prim::StringByteLength
+            | Prim::Abort
             | Prim::NewRef
             | Prim::GetRef
             | Prim::RunSt

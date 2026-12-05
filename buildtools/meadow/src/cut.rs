@@ -208,12 +208,14 @@ pub struct GladeRun {
 /// or, on [`Engine::Vm`](crate::runtime::Engine::Vm), interpreted
 /// throughout, as it is where there is no JIT for the machine. What `how`
 /// asks for besides is said as `meadow run` says it.
-pub fn run_on_glade(path: &Path, how: &GladeRun) -> Result<(), String> {
+pub fn run_on_glade(path: &Path, how: &GladeRun) -> Result<(), GladeFailure> {
     use crate::runtime::Engine;
+    use GladeFailure::{Build, Program};
     if let Some((to, sampling)) = &how.sampling {
         // Frames are named by the debug info, which the kept image has none
         // of: one is compiled with it, the same instructions beside it.
-        let image = meadow_codegen::compile_with_debug_info(&lowered(path)?).map_err(|e| e.msg)?;
+        let image = meadow_codegen::compile_with_debug_info(&lowered(path).map_err(Build)?)
+            .map_err(|e| Build(e.msg))?;
         let jit = native(&image, how.engine, how.opt);
         let (result, profile, _) =
             crate::runtime::run_image_sampled(&image, jit.as_ref(), *sampling);
@@ -228,9 +230,9 @@ pub fn run_on_glade(path: &Path, how: &GladeRun) -> Result<(), String> {
                 }
             }
         }
-        return result.map(|_| ());
+        return result.map(|_| ()).map_err(Program);
     }
-    let image = image(path)?;
+    let image = image(path).map_err(Build)?;
     // Training is the JIT watching, whatever else was asked.
     let engine = if how.train.is_some() {
         Engine::Jit
@@ -241,7 +243,9 @@ pub fn run_on_glade(path: &Path, how: &GladeRun) -> Result<(), String> {
     let (result, stats) = crate::runtime::run_image_with_stats(&image, jit.as_ref());
     if let Some(to) = &how.train {
         let Some(jit) = &jit else {
-            return Err("training needs the JIT, and there is none here".to_string());
+            return Err(Build(
+                "training needs the JIT, and there is none here".to_string(),
+            ));
         };
         let calls = jit.calls();
         match crate::pgo::write(to, &image, &calls) {
@@ -261,7 +265,19 @@ pub fn run_on_glade(path: &Path, how: &GladeRun) -> Result<(), String> {
     {
         eprintln!("{stats}");
     }
-    result.map(|_| ())
+    result.map(|_| ()).map_err(Program)
+}
+
+/// Why [`run_on_glade`] did not run a program to its end.
+#[derive(Debug)]
+pub enum GladeFailure {
+    /// It never ran: it did not read, lower or compile -- the compiler's
+    /// error, said as one.
+    Build(String),
+    /// It ran and failed -- an `abort`, an index out of bounds, a failed
+    /// assertion: the program's own error, said bare, as `meadow run` and the
+    /// executables say it.
+    Program(String),
 }
 
 /// The JIT for `image` on `engine`, at `opt` -- none on the interpreter,
