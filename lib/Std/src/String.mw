@@ -215,8 +215,14 @@ fun lowerByte (c : UInt8) = if c >= 65 and c <= 90 then c + 32 else c
 fun reverseFrom (a : #[UInt8]) i (acc : #[UInt8]) =
   if i < 0 then acc else reverseFrom a (i - 1) (arrayPush acc (arrayGetOr 0 a i))
 
+-- The ASCII digit for `d`, a remainder of a division by ten: below zero for a
+-- negative number, since division truncates toward zero.
+fun digitByte d = toUInt8 (if d < 0 then 48 - d else 48 + d)
+
+-- A negative `n` is never negated: the least of a signed type has no
+-- positive counterpart, and `0 - n` would be itself again.
 fun collectDigits n (acc : #[UInt8]) =
-  if n == 0 then acc else collectDigits (n / 10) (arrayPush acc (toUInt8 (48 + n % 10)))
+  if n == 0 then acc else collectDigits (n / 10) (arrayPush acc (digitByte (n % 10)))
 
 fun digitsToString n =
   let ds = collectDigits n #[] in
@@ -224,26 +230,45 @@ fun digitsToString n =
 
 -- `n` in base ten.
 @pub fun fromInt (n : n) : String =
-  if n == 0 then "0" else if n < 0 then concat "-" (digitsToString (0 - n)) else digitsToString n
+  if n == 0 then "0" else if n < 0 then concat "-" (digitsToString n) else digitsToString n
 
 @pub fun isDigitByte (c : UInt8) = c >= 48 and c <= 57
 
-fun digitsFrom s i acc =
+-- The digits of `s` from `i` on, added to `acc`, or `None` past `Int`'s top.
+-- Each step checks before it multiplies: `acc * 10 + d` fits while `acc` is
+-- below a tenth of the top (922337203685477580), or at it with `d` at most
+-- the top's last digit, 7.
+fun digitsFrom (s : String) (i : Int) (acc : Int) : Maybe Int =
   if i >= byteLength s then Just acc
   else
     let c = stringByteAt s i in
-    if isDigitByte c then digitsFrom s (i + 1) (acc * 10 + toInt64 (c - 48)) else None
+    if c < 48 or c > 57 then None
+    else
+      let d = toInt64 (c - 48) in
+      if acc > 922337203685477580 or (acc == 922337203685477580 and d > 7) then None
+      else digitsFrom s (i + 1) (acc * 10 + d)
+
+-- The same below zero: `acc` counts down, so that the bottom, one further
+-- from zero than the top (its last digit is 8), is reached without negating.
+fun negativeDigitsFrom (s : String) (i : Int) (acc : Int) : Maybe Int =
+  if i >= byteLength s then Just acc
+  else
+    let c = stringByteAt s i in
+    if c < 48 or c > 57 then None
+    else
+      let d = toInt64 (c - 48) in
+      if acc < 0 - 922337203685477580 or (acc == 0 - 922337203685477580 and d > 8) then None
+      else negativeDigitsFrom s (i + 1) (acc * 10 - d)
 
 -- `s` read as a base-ten integer, with an optional leading `-`. `None` unless
--- the whole string is digits.
+-- the whole string is digits, and `None` for a number an `Int` cannot hold
+-- rather than whatever it would wrap round to.
 @pub fun toInt (s : String) : Maybe Int =
   if byteLength s == 0 then None
-  else if stringByteAt s 0 == 45 then negateParsed (digitsAfterSign s)
+  else if stringByteAt s 0 == 45 then digitsAfterSign s
   else digitsFrom s 0 0
 
-fun digitsAfterSign s = if byteLength s == 1 then None else digitsFrom s 1 0
-
-fun negateParsed m = match m with | None -> None | Just n -> Just (0 - n)
+fun digitsAfterSign s = if byteLength s == 1 then None else negativeDigitsFrom s 1 0
 
 -- --- characters --------------------------------------------------------------
 --
@@ -341,6 +366,27 @@ use Std.Test (assertEq, assertTrue, assertFalse)
   let g = assertEq (toInt "") None "empty" in
   let h = assertEq (toInt "-") None "a lone sign" in
   assertEq (toInt (fromInt 987654)) (Just 987654) "round trip"
+
+@test fun toIntRefusesWhatAnIntCannotHold () =
+  let a = assertEq (toInt "9223372036854775807") (Just 9223372036854775807) "the top" in
+  let b =
+    assertEq (toInt "-9223372036854775808") (Just (0 - 9223372036854775807 - 1)) "the bottom"
+  in
+  let c = assertEq (toInt "9223372036854775808") None "one past the top" in
+  let d = assertEq (toInt "-9223372036854775809") None "one past the bottom" in
+  let e = assertEq (toInt "18446744073709551617") None "two to the 64 and one, not 1" in
+  let f = assertEq (toInt "99999999999999999999") None "twenty nines" in
+  let g = assertEq (toInt "00000000000000000000042") (Just 42) "leading zeros are no overflow" in
+  assertEq (toInt "-0") (Just 0) "minus zero"
+
+@test fun fromIntWritesEachEndOfAType () =
+  let least = 0 - 9223372036854775807 - 1 in
+  let a = assertEq (fromInt least) "-9223372036854775808" "the least Int" in
+  let b = assertEq (toInt (fromInt least)) (Just least) "and back" in
+  let c = assertEq (fromInt 9223372036854775807) "9223372036854775807" "the greatest Int" in
+  let d = assertEq (fromInt (toInt8 (0 - 128))) "-128" "the least Int8" in
+  let e = assertEq (fromInt (toInt32 (0 - 2147483648))) "-2147483648" "the least Int32" in
+  assertEq (fromInt (toUInt8 255)) "255" "an unsigned type"
 
 @test fun charactersAreNotBytes () =
   let a = assertEq (charLength "héllo") 5 "five characters" in

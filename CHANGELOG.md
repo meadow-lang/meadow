@@ -269,6 +269,40 @@ last release is under _Unreleased_.
 
 ### Added
 
+- `Std.Exn.abort (message : String) : a` stops the program where it is
+  called: the message goes to standard error and it exits with status 1, as
+  at a failed assertion or an index out of bounds, on Glade's VM, JIT and
+  native code, Silo, the CEK machine and Cut's reference interpreter, and
+  as MeadowBoot compiles it. It never answers, so it fits where a value of
+  any type is wanted, and it performs no effect, so no handler catches it
+  and its callers' types say nothing of it. In a thread other than the
+  first it fails that thread, as any runtime failure does, and `await` of
+  the thread fails with the message; in a thread nobody awaits, the message
+  is not shown, so await it, or log from a `Thread.defer` release. In a
+  function a library `@export`s it ends that call, and `Std.Ffi.failure`
+  says why. It is the primitive `_primAbort`.
+  `Std.Exn`'s own unreachable case, a handler resuming a `throw`, now stops
+  with it, saying so, where it indexed an empty array.
+- `Std.Random.secureBytes n`: `n` bytes from the operating system's
+  cryptographically secure generator (`getrandom` on Linux and Android,
+  `getentropy` on macOS, `BCryptGenRandom` on Windows), for keys, nonces,
+  salts, session ids, CSRF tokens and a WebSocket's mask keys, which
+  `Std.Random`'s SplitMix64 must never make. `secureToken n` is them as
+  `2 * n` hex digits, `secureInt ()` a secure `Int`, and `secureBetween lo hi`
+  one from `lo` to `hi` (exclusive) with no bias toward either end. They
+  perform `Entropy`, an effect of their own and not an operation of `Random`,
+  so `withSeed`, `withSeedFrom` and any deterministic handler of `Random`
+  leave them alone: they go on answering fresh bytes inside one. `Entropy` is
+  in `Std.Eff`, every runtime answers it (Glade's VM, JIT and native code,
+  Silo, the CEK machine, and Cut's reference interpreter), and MeadowBoot
+  compiles it as the Rust compiler does. A procedural macro may not perform
+  it, since what a macro makes is compiled into the program. A program may
+  handle `Entropy` itself, to repeat a test say, and then answers for the
+  security of what its handler gives; `secureToken`, `secureInt` and
+  `secureBetween` stop the program with `Std.Exn.abort` if a handler answers a
+  different number of bytes than they asked for. A negative count, or one past
+  a mebibyte, stops the program, as does an operating system that cannot
+  answer: a program that asked for a secret does not carry on without one.
 - `meadowup vscode [meadow|idyll] [--theme]` sets up VS Code for a language:
   its toolchain, which has the language server in it, if it is not installed,
   then the extension from the release that toolchain came from (or the
@@ -614,6 +648,13 @@ last release is under _Unreleased_.
   keeps its place in what it has rather than copying the rest: the same
   bodies take 0.34 seconds and 0.07.
 
+- A procedural macro may not perform `Net`, as it already could not
+  perform `Fs` or `Process`. It could open sockets while a build ran: a
+  build that depended on the network, and one that could send what it was
+  building anywhere.
+- A procedural macro may not perform `Log`, for `Console`'s reason: its line
+  went to standard error beside the compiler's diagnostics, stamped with
+  when it was written. No macro in the repository logged.
 - `meadow types --json` (`meadow-types/1`) lists a record's constructor among
   its `refs` where it is built or matched, `Point { x = 1.0 }` and
   `Point { x }`, with the record's own id, `type:Point`: a record and its
@@ -1124,6 +1165,43 @@ last release is under _Unreleased_.
   rarely, and a receive failed
   `no_handler_in_the_thread_catches_the_cancel` in CI. Both now look again
   under that lock.
+
+- `Std.String.toInt` is `None` for a number an `Int` cannot hold, rather
+  than what it wraps round to: `toInt "18446744073709551617"` was `Just 1`
+  and `toInt "9223372036854775808"` was `Just -9223372036854775808`, so an
+  id that differs as text could read as another. `-9223372036854775808`,
+  the least `Int`, still reads. `Std.Http`'s `Content-Length`, status and
+  port go through it. `Std.String.Parse.Lexer`'s `decimal`, `binary`,
+  `octal` and `hexadecimal` fail on such a number in the same way, with the
+  error where its digits start (by the new `Std.String.Parse.failAt`, a
+  `fail` at an offset of your own); the result is a signed `Int`, so
+  `hexadecimal` reads `ffffffffffffffff` as nothing rather than -1. A
+  `\u{…}` escape in `charLiteral` that large, which read
+  `\u{10000000000000041}` as `A`, is not a Unicode scalar value. The new
+  `Std.String.Parse.Lexer.signedDecimal` reads every `Int`, the least too,
+  which `signed sc decimal` cannot.
+
+- `Std.String.fromInt` writes the least value of a signed type:
+  `fromInt (toInt8 (0 - 128))` came out as garbage rather than `-128`, as
+  it did for the least `Int`, since negating it gives it back.
+
+- `charLiteral`'s `\x` escape takes two hexadecimal digits: `\xzz` read as
+  NUL.
+
+- `Std.Http.reason` gives each status the phrase IANA's registry gives it,
+  for all 61 it names, from RFC 9110, RFC 6585, WebDAV and the rest. It
+  knew 27 and said the rest by class, wrongly for some: `101` was `OK`,
+  `431` `Client Error` and `505` `Server Error`. A status the registry has
+  not assigned is said with its class's name, `Informational`,
+  `Successful`, `Redirection`, `Client Error` or `Server Error`, and one
+  outside 100 to 599 with nothing, where `0` was `Informational` and `600`
+  `Server Error`.
+
+- `meadow` draws a mistake on its command line, such as a value that is not
+  a number, on standard error with status 2, as it does every other
+  mistake. It drew it on standard output, where an editor that runs
+  `meadow syntax --json` or `meadow types --json` reads the answer. Help and
+  completion scripts are still written to standard output.
 
 ## 0.4.0 - 2026-10-24
 

@@ -970,6 +970,11 @@ impl<'p> Machine<'p> {
                 let slice = s.get(from..to).ok_or("`stringSlice` cuts a character")?;
                 self.one(op, Value::Str(Rc::from(slice)), ks)
             }
+            // The program stops here, with the message as its error.
+            "abort" => {
+                arity(1)?;
+                return err(string(&args[0])?.to_string());
+            }
             "stringCompare" => {
                 arity(2)?;
                 let (a, b) = (string(&args[0])?, string(&args[1])?);
@@ -1325,6 +1330,22 @@ impl<'p> Machine<'p> {
                     _ => return err("`Random.intBetween` expects two i64s"),
                 }
             }
+            // The operating system's secure generator, as every runtime
+            // answers it: `meadow_rt::entropy`. Nothing of `random`'s.
+            "Entropy.secureBytes" => match one(&vals)? {
+                Value::Int(n) => match meadow_rt::entropy::bytes(n) {
+                    Ok(b) => Value::Array(Rc::new(
+                        b.into_iter().map(|x| Value::Int(i64::from(x))).collect(),
+                    )),
+                    Err(why) => return err(why),
+                },
+                other => {
+                    return err(format!(
+                        "`Entropy.secureBytes` expects an i64, got {}",
+                        other.kind()
+                    ));
+                }
+            },
             "Time.now" => Value::Int(
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

@@ -358,6 +358,7 @@ a `str` error.
 | `Net.tcpLocalPort`                                 | `i64`                        | fallible `i64`                                              |
 | `Net.resolve`                                      | `str`, a host's name         | fallible sequence of `str`, its addresses                   |
 | `Net.tlsConnect`, `Net.tlsAccept`                  | `(i64, str, str)`: see `Std.Tls` | fallible `i64`, the session that takes the stream's place |
+| `Entropy.secureBytes`                              | `i64`, how many              | array of `u8` from the OS's secure generator; a count below 0 or past 2^20 stops the program |
 
 A sequence a runtime makes -- `Process.argv`'s, and any other an operation
 answers as a sequence -- is a vector if the program declares the vector roles,
@@ -533,6 +534,11 @@ Text and arrays have their own primitives, among them `concatStrings` (an
 array of strings, joined), `stringByteLength`, `stringByteAt` (the byte at an
 index, as a `u8`; out of bounds is an error), `stringSlice`, `stringCompare`,
 `arrayLen`, `arrayGet`, `arraySlice` and `arrayConcat`.
+
+`prim abort(s; k)` stops the program with the string `s` on standard error and
+status 1, as a run-time error does; in a thread other than the first it fails
+that thread. It never answers, so its continuation may take any
+representation, and it is no effect: no handler sees it.
 
 **The runtimes turn no value into text but a string.** There is no generic
 `show`: a language converts its values to strings in its own code, an

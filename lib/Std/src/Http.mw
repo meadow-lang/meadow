@@ -130,37 +130,80 @@ use Std.Bool (not)
 -- A response's body as text.
 @pub fun bodyText (r : Response) : String = bytesToString r.body
 
--- The phrase a status is said with.
+-- The phrase a status is said with: the one IANA's registry gives it, for
+-- every status it names (RFC 9110's, RFC 6585's, WebDAV's and the rest).
+-- One it has not assigned is said with its class's name, `Client Error`
+-- for a 499, and one outside 100 to 599, which is no status, with nothing.
 @pub fun reason (status : Int) : String =
   match status with
   | 100 -> "Continue"
+  | 101 -> "Switching Protocols"
+  | 102 -> "Processing"
+  | 103 -> "Early Hints"
   | 200 -> "OK"
   | 201 -> "Created"
   | 202 -> "Accepted"
+  | 203 -> "Non-Authoritative Information"
   | 204 -> "No Content"
+  | 205 -> "Reset Content"
+  | 206 -> "Partial Content"
+  | 207 -> "Multi-Status"
+  | 208 -> "Already Reported"
+  | 226 -> "IM Used"
+  | 300 -> "Multiple Choices"
   | 301 -> "Moved Permanently"
   | 302 -> "Found"
   | 303 -> "See Other"
   | 304 -> "Not Modified"
+  | 305 -> "Use Proxy"
   | 307 -> "Temporary Redirect"
   | 308 -> "Permanent Redirect"
   | 400 -> "Bad Request"
   | 401 -> "Unauthorized"
+  | 402 -> "Payment Required"
   | 403 -> "Forbidden"
   | 404 -> "Not Found"
   | 405 -> "Method Not Allowed"
+  | 406 -> "Not Acceptable"
+  | 407 -> "Proxy Authentication Required"
   | 408 -> "Request Timeout"
   | 409 -> "Conflict"
+  | 410 -> "Gone"
+  | 411 -> "Length Required"
+  | 412 -> "Precondition Failed"
   | 413 -> "Content Too Large"
+  | 414 -> "URI Too Long"
   | 415 -> "Unsupported Media Type"
+  | 416 -> "Range Not Satisfiable"
+  | 417 -> "Expectation Failed"
+  | 421 -> "Misdirected Request"
   | 422 -> "Unprocessable Content"
+  | 423 -> "Locked"
+  | 424 -> "Failed Dependency"
+  | 425 -> "Too Early"
+  | 426 -> "Upgrade Required"
+  | 428 -> "Precondition Required"
   | 429 -> "Too Many Requests"
+  | 431 -> "Request Header Fields Too Large"
+  | 451 -> "Unavailable For Legal Reasons"
   | 500 -> "Internal Server Error"
   | 501 -> "Not Implemented"
   | 502 -> "Bad Gateway"
   | 503 -> "Service Unavailable"
   | 504 -> "Gateway Timeout"
-  | _ -> if status < 400 then "OK" else if status < 500 then "Client Error" else "Server Error"
+  | 505 -> "HTTP Version Not Supported"
+  | 506 -> "Variant Also Negotiates"
+  | 507 -> "Insufficient Storage"
+  | 508 -> "Loop Detected"
+  | 510 -> "Not Extended"
+  | 511 -> "Network Authentication Required"
+  | _ ->
+      if status < 100 or status > 599 then ""
+      else if status < 200 then "Informational"
+      else if status < 300 then "Successful"
+      else if status < 400 then "Redirection"
+      else if status < 500 then "Client Error"
+      else "Server Error"
 
 -- --- limits ------------------------------------------------------------------
 
@@ -1125,6 +1168,30 @@ fun sendRequest (lim : Limits) (method : String) (u : Url) (head : String) (body
 -- for the other to read.
 
 use Std.Test (assertEq, assertTrue)
+
+@test fun aStatusIsSaidWithItsRegisteredPhrase () =
+  let a = assertEq (reason 101) "Switching Protocols" "101" in
+  let b = assertEq (reason 200) "OK" "200" in
+  let c = assertEq (reason 413) "Content Too Large" "413, as RFC 9110 names it" in
+  let d = assertEq (reason 422) "Unprocessable Content" "422" in
+  let e = assertEq (reason 429) "Too Many Requests" "429" in
+  let f = assertEq (reason 431) "Request Header Fields Too Large" "431" in
+  let g = assertEq (reason 505) "HTTP Version Not Supported" "505" in
+  let h = assertEq (reason 511) "Network Authentication Required" "511" in
+  let i = assertEq (reason 199) "Informational" "an unregistered 1xx is not OK" in
+  let j = assertEq (reason 299) "Successful" "an unregistered 2xx" in
+  let k = assertEq (reason 399) "Redirection" "an unregistered 3xx" in
+  let l = assertEq (reason 499) "Client Error" "an unregistered 4xx" in
+  let m = assertEq (reason 599) "Server Error" "an unregistered 5xx" in
+  let n = assertEq (reason 102) "Processing" "WebDAV's 102" in
+  let o = assertEq (reason 207) "Multi-Status" "207" in
+  let p = assertEq (reason 226) "IM Used" "226" in
+  let q = assertEq (reason 423) "Locked" "423" in
+  let r = assertEq (reason 507) "Insufficient Storage" "507" in
+  let s = assertEq (reason 510) "Not Extended" "510" in
+  let t = assertEq (reason 0) "" "no status" in
+  let u = assertEq (reason 99) "" "below 100" in
+  assertEq (reason 600) "" "above 599"
 
 @test fun aUrlIsTakenApart () =
   let a =

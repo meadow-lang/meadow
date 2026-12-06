@@ -1409,7 +1409,17 @@ fn command(cli: Cli) -> i32 {
                     // The process is `meadow`, not the program: what the
                     // program was given is what followed `--`.
                     meadow_compiler::core::args::set(args);
-                    crate::cut::run_on_glade(&file, &how).map(|()| 0)
+                    match crate::cut::run_on_glade(&file, &how) {
+                        Ok(()) => Ok(0),
+                        // The program's own failure, said bare and with
+                        // status 1, as `meadow run` and the executables say
+                        // it: not `error: `, which is the compiler's.
+                        Err(crate::cut::GladeFailure::Program(e)) => {
+                            eprintln!("{e}");
+                            Ok(1)
+                        }
+                        Err(crate::cut::GladeFailure::Build(e)) => Err(e),
+                    }
                 }
                 Some(aot::Runtime::Silo) => {
                     crate::cut::build_for_silo(&file, &place, opt, target).and_then(|exe| {
