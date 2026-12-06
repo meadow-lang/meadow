@@ -9,6 +9,72 @@ use std::cell::RefCell;
 
 pub(crate) const TARGET: &str = "x86_64-unknown-linux-gnu";
 
+/// What a fake meadowup prints as its version follows the last of these in
+/// its own file.
+const SAYS: &str = "\n#MEADOWUP-FAKE-SAYS#";
+
+/// A program that runs here and answers `--version` with the line after the
+/// last [`SAYS`] in its own file, compiled once for every test: a copy with
+/// `SAYS` and a version written on its end is a meadowup that runs and says
+/// that version, as a release's would. Executables run with bytes added to
+/// their end, on every system. Its bytes are kept, and the directory it was
+/// built in taken away.
+fn runnable() -> &'static [u8] {
+    static EXE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        let dir = scratch_dir("meadowup-runnable").unwrap();
+        let source = dir.join("says.rs");
+        let program = [
+            "fn main() {",
+            "    let me = std::fs::read(std::env::current_exe().unwrap()).unwrap();",
+            "    let says: &[u8] = &[10, 35, 77, 69, 65, 68, 79, 87, 85, 80, 45, 70, 65, 75, 69,",
+            "        45, 83, 65, 89, 83, 35];",
+            "    if std::env::args().nth(1).as_deref() != Some(\"--version\") { return; }",
+            "    let at = (0..me.len().saturating_sub(says.len()))",
+            "        .rev()",
+            "        .find(|&i| &me[i..i + says.len()] == says);",
+            "    let Some(at) = at else { std::process::exit(1) };",
+            "    let rest = &me[at + says.len()..];",
+            "    let line = rest.split(|b| *b == 10).next().unwrap_or(&[]);",
+            "    println!(\"{}\", String::from_utf8_lossy(line));",
+            "}",
+        ]
+        .join("\n");
+        assert_eq!(
+            SAYS.as_bytes(),
+            [
+                10, 35, 77, 69, 65, 68, 79, 87, 85, 80, 45, 70, 65, 75, 69, 45, 83, 65, 89, 83, 35
+            ]
+        );
+        std::fs::write(&source, program).unwrap();
+        let exe = dir.join(exe("says"));
+        let out = std::process::Command::new(std::env::var("RUSTC").unwrap_or("rustc".into()))
+            .arg("--edition=2021")
+            .arg("-Cdebuginfo=0")
+            .arg("-o")
+            .arg(&exe)
+            .arg(&source)
+            .output()
+            .expect("rustc runs, to build a fake meadowup");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read(&exe).unwrap()
+    })
+}
+
+/// A meadowup that runs and says `said` of its version, at `path`; `build`
+/// makes its bytes its own, as two nightlies of one version differ.
+pub(crate) fn fake_meadowup(path: &Path, said: &str, build: &str) {
+    let mut bytes = runnable().to_vec();
+    bytes.extend_from_slice(format!("{SAYS}{said}\n{build}").as_bytes());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+    toolchain::make_runnable(path);
+}
+
 fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
@@ -25,6 +91,9 @@ pub(crate) struct Fake {
     /// (repo, release, whether it is `/releases/latest`, its files)
     releases: RefCell<Vec<(String, Release, bool, PathBuf)>>,
     fetched: RefCell<Vec<String>>,
+    /// Files a release holds beside its language's archive: (repo, tag,
+    /// asset, its files), the asset a tool's archive or a file on its own.
+    attached: RefCell<Vec<(String, String, String, PathBuf)>>,
     /// What every lookup of a tag answers instead, while it is set: GitHub
     /// refusing, or a release that is not there.
     failing: RefCell<Option<LookupError>>,
@@ -55,6 +124,9 @@ impl Fake {
         make(&files);
         let mut all = self.releases.borrow_mut();
         all.retain(|(repo, r, _, _)| !(repo == lang.repo() && r.tag == tag));
+        self.attached
+            .borrow_mut()
+            .retain(|(repo, t, _, _)| !(repo == lang.repo() && t == tag));
         if latest {
             for r in all.iter_mut().filter(|r| r.0 == lang.repo()) {
                 r.2 = false;
@@ -77,6 +149,63 @@ impl Fake {
         self.publish(Lang::Meadow, tag, name, latest, |d| {
             meadow_archive(d, &said)
         });
+    }
+
+    /// Give the release `tag` of `lang`'s repository `lang`'s asset too,
+    /// its files made by `make`: a tool published beside its language.
+    pub(crate) fn attach(&self, lang: Lang, tag: &str, make: impl FnOnce(&Path)) {
+        self.attach_as(lang, tag, &lang.asset(TARGET), make);
+    }
+
+    /// Give the release `tag` of `lang`'s repository the file `asset`, its
+    /// files made by `make`: a build for another machine, say.
+    pub(crate) fn attach_as(&self, lang: Lang, tag: &str, asset: &str, make: impl FnOnce(&Path)) {
+        let n = self.attached.borrow().len();
+        let files = self.dir.as_ref().unwrap().join(format!("a{n}"));
+        std::fs::create_dir_all(&files).unwrap();
+        make(&files);
+        let asset = asset.to_string();
+        let mut all = self.releases.borrow_mut();
+        let (_, release, _, _) = all
+            .iter_mut()
+            .find(|(repo, r, _, _)| repo == lang.repo() && r.tag == tag)
+            .expect("a tool is attached to a release published already");
+        release
+            .assets
+            .get_or_insert_with(Vec::new)
+            .push(asset.clone());
+        self.attached
+            .borrow_mut()
+            .push((lang.repo().to_string(), tag.to_string(), asset, files));
+    }
+
+    /// The release `tag` of meadow holds meadow-fmt, saying `said`.
+    pub(crate) fn meadow_fmt(&self, tag: &str, said: &str) {
+        let said = said.to_string();
+        self.attach(Lang::MeadowFmt, tag, |d| {
+            write(&d.join(exe("meadow-fmt")), &format!("meadow-fmt {said}"))
+        });
+    }
+
+    /// The release `tag` of meadow holds meadowup on its own: one that runs
+    /// and says it is `meadowup <version>`, its bytes its release's own.
+    pub(crate) fn meadowup(&self, tag: &str, version: &str) {
+        let n = self.attached.borrow().len();
+        self.meadowup_saying(tag, &format!("meadowup {version}"), &format!("{tag} {n}"));
+    }
+
+    /// The release `tag` of meadow holds, as its meadowup on its own, a
+    /// program that says `said` of its version, its bytes made its own by
+    /// `build`.
+    pub(crate) fn meadowup_saying(&self, tag: &str, said: &str, build: &str) {
+        self.attach(Lang::Meadowup, tag, |d| {
+            fake_meadowup(&d.join("meadowup"), said, build)
+        });
+    }
+
+    /// What was fetched or downloaded, as `<repo> <tag>`.
+    pub(crate) fn fetched(&self) -> Vec<String> {
+        self.fetched.borrow().clone()
     }
 
     pub(crate) fn idyll(&self, tag: &str, name: &str, requires: Option<&str>) {
@@ -118,17 +247,27 @@ impl Releases for Fake {
         progress: &mut dyn FnMut(Download),
     ) -> Result<Scratch, String> {
         let all = self.releases.borrow();
-        let (_, _, _, files) = all
+        let (_, release, _, files) = all
             .iter()
             .find(|(r, rel, _, _)| r == repo && rel.tag == tag)
             .ok_or_else(|| format!("no release {tag} of {repo}"))?;
-        assert_eq!(
-            asset,
-            Lang::all()
+        // The language's own archive, or a tool's attached beside it.
+        let attached = self.attached.borrow();
+        let files = if asset
+            == Lang::all()
                 .find(|l| l.repo() == repo)
                 .unwrap()
                 .asset(TARGET)
-        );
+        {
+            files
+        } else {
+            &attached
+                .iter()
+                .find(|(r, t, a, _)| r == repo && t == tag && a == asset)
+                .ok_or_else(|| format!("the {tag} release of {repo} holds no {asset}"))?
+                .3
+        };
+        assert!(release.may_have(asset), "{asset} fetched, not listed");
         self.fetched.borrow_mut().push(format!("{repo} {tag}"));
         progress(Download::Started(Some(100)));
         progress(Download::Got(50));
@@ -136,6 +275,42 @@ impl Releases for Fake {
         toolchain::copy_dir(files, &into)?;
         progress(Download::Finished(100));
         Ok(into)
+    }
+
+    fn download(
+        &self,
+        repo: &str,
+        tag: &str,
+        asset: &str,
+        progress: &mut dyn FnMut(Download),
+    ) -> Result<(Scratch, PathBuf), String> {
+        self.download_attached(repo, tag, asset, progress)
+    }
+}
+
+impl Fake {
+    /// A file on its own attached to a release, as `Releases::download`
+    /// answers it.
+    fn download_attached(
+        &self,
+        repo: &str,
+        tag: &str,
+        asset: &str,
+        progress: &mut dyn FnMut(Download),
+    ) -> Result<(Scratch, PathBuf), String> {
+        let attached = self.attached.borrow();
+        let (_, _, _, files) = attached
+            .iter()
+            .find(|(r, t, a, _)| r == repo && t == tag && a == asset)
+            .ok_or_else(|| format!("the {tag} release of {repo} holds no {asset}"))?;
+        self.fetched.borrow_mut().push(format!("{repo} {tag}"));
+        progress(Download::Started(Some(10)));
+        let into = scratch_dir("meadowup-downloaded").unwrap();
+        let file = into.join(asset);
+        let only = std::fs::read_dir(files).unwrap().next().unwrap().unwrap();
+        std::fs::copy(only.path(), &file).unwrap();
+        progress(Download::Finished(10));
+        Ok((into, file))
     }
 }
 
@@ -2166,4 +2341,483 @@ fn a_default_by_channel_that_cannot_put_the_default_in_bin_says_what_to_run() {
         err.ends_with(&format!("run `meadowup default idyll {IDYLL_STABLE}`")),
         "{err}"
     );
+}
+
+const IDYLL_STABLE_NAME: &str = "stable 0.1.0-alpha 2026-12-03 e680379";
+const IDYLL_NIGHTLY_NAME: &str = "nightly 2026-12-04 924dad4";
+
+/// Releases of every tool: meadow 0.5.0 and a nightly, each with meadow-fmt
+/// and meadowup beside it; Idyll's stable and nightly, which need a nightly
+/// meadow, with no idyll-fmt -- as it is published now.
+pub(crate) fn every_tool() -> Fake {
+    let fake = Fake::new();
+    fake.meadow("v0.5.0", Some("v0.5.0"), true);
+    fake.meadow_fmt("v0.5.0", "0.5.0");
+    fake.meadowup("v0.5.0", "0.5.0");
+    fake.meadow(NIGHTLY_TAG, Some(NIGHTLY_A), false);
+    fake.meadow_fmt(NIGHTLY_TAG, NIGHTLY_A);
+    fake.meadowup(NIGHTLY_TAG, "0.5.0");
+    let req = Some("meadow nightly 2026-11-27\n");
+    fake.idyll("v0.1.0-alpha", IDYLL_STABLE_NAME, req);
+    fake.idyll(NIGHTLY_TAG, IDYLL_NIGHTLY_NAME, req);
+    fake
+}
+
+#[test]
+fn a_formatter_is_installed_made_the_default_and_removed_on_its_own() {
+    let fake = every_tool();
+    let mut h = Home::new("fmt-alone");
+    let out = h.install(&fake, Lang::MeadowFmt, None).unwrap();
+    assert_eq!(out.build.name, "stable-0.5.0");
+    assert!(out.also.is_empty(), "a formatter brought {:?}", out.also);
+    assert_eq!(read(&h.bin().join(exe("meadow-fmt"))), "meadow-fmt 0.5.0");
+    // Nothing of meadow's came with it: the tools are installed apart.
+    assert!(h.names(Lang::Meadow).is_empty());
+    assert!(!h.bin().join(exe("meadow")).exists());
+
+    // A second, pinned to a version of its own, beside it.
+    h.install(&fake, Lang::MeadowFmt, Some("nightly")).unwrap();
+    assert_eq!(
+        h.names(Lang::MeadowFmt),
+        ["nightly-2026-11-28-84c9bd8", "stable-0.5.0"]
+    );
+    assert_eq!(
+        h.default_name(Lang::MeadowFmt).unwrap(),
+        "nightly-2026-11-28-84c9bd8"
+    );
+    h.run(&fake, |m| m.set_default(Lang::MeadowFmt, "stable-0.5.0"))
+        .unwrap();
+    assert_eq!(read(&h.bin().join(exe("meadow-fmt"))), "meadow-fmt 0.5.0");
+    h.run(&fake, |m| {
+        m.remove(Lang::MeadowFmt, "nightly-2026-11-28-84c9bd8", false)
+    })
+    .unwrap();
+    assert_eq!(h.names(Lang::MeadowFmt), ["stable-0.5.0"]);
+}
+
+#[test]
+fn a_tool_no_release_holds_is_said_to_be_not_yet_available_and_nothing_is_fetched() {
+    let fake = every_tool();
+    let mut h = Home::new("fmt-not-yet");
+    let e = h.install(&fake, Lang::IdyllFmt, None).unwrap_err();
+    assert!(e.contains("idyll-fmt is not yet available"), "{e}");
+    assert!(e.contains("`idyll fmt`"), "{e}");
+    assert!(fake.fetched().is_empty(), "{:?}", fake.fetched());
+    assert!(h.names(Lang::IdyllFmt).is_empty());
+}
+
+#[test]
+fn meadowup_has_no_toolchains_to_choose_from_or_remove() {
+    let fake = every_tool();
+    let mut h = Home::new("meadowup-no-toolchains");
+    let e = h.install(&fake, Lang::Meadowup, None).unwrap_err();
+    assert!(e.contains("no toolchains"), "{e}");
+    let e = h
+        .run(&fake, |m| m.set_default(Lang::Meadowup, "stable"))
+        .unwrap_err();
+    assert!(e.contains("install meadowup <version>"), "{e}");
+    let e = h
+        .run(&fake, |m| m.remove(Lang::Meadowup, "stable-0.5.0", false))
+        .unwrap_err();
+    assert!(e.contains("meadowup uninstall"), "{e}");
+    assert!(installed(&h.home, Lang::Meadowup).is_empty());
+}
+
+/// What the meadowup in `h`'s bin says of its version, run.
+fn bin_meadowup(h: &Home) -> Option<String> {
+    crate::version_of(&h.bin().join(crate::up_name()))
+}
+
+#[test]
+fn meadowup_is_put_in_bin_from_a_release_of_its_own() {
+    let fake = every_tool();
+    let mut h = Home::new("meadowup-self");
+    let out = h
+        .run(&fake, |m| m.install_meadowup(Some("v0.5.0"), false))
+        .unwrap();
+    assert!(out.changed);
+    assert_eq!(out.tag, "v0.5.0");
+    assert_eq!(bin_meadowup(&h).as_deref(), Some("meadowup 0.5.0"));
+    assert_eq!(fake.fetched(), ["meadow-lang/meadow v0.5.0"]);
+    assert!(
+        out.said().starts_with("meadowup installed"),
+        "{}",
+        out.said()
+    );
+    // The same again is unchanged, for it is the same file.
+    let out = h
+        .run(&fake, |m| m.install_meadowup(Some("v0.5.0"), false))
+        .unwrap();
+    assert!(!out.changed);
+    assert!(
+        out.said().starts_with("meadowup unchanged"),
+        "{}",
+        out.said()
+    );
+    // And with `force`, put there again.
+    let out = h
+        .run(&fake, |m| m.install_meadowup(Some("v0.5.0"), true))
+        .unwrap();
+    assert!(out.changed);
+    // Nothing else was touched.
+    assert!(h.names(Lang::Meadow).is_empty());
+}
+
+#[test]
+fn a_newer_nightly_meadowup_of_the_same_version_is_put_in_place() {
+    // Every nightly of 0.5.0 says `meadowup 0.5.0`: it is the bytes that
+    // tell one from the next.
+    let fake = Fake::new();
+    fake.meadow(NIGHTLY_TAG, Some(NIGHTLY_A), true);
+    fake.meadowup_saying(NIGHTLY_TAG, "meadowup 0.5.0", "first");
+    let mut h = Home::new("meadowup-nightlies");
+    h.run(&fake, |m| m.install_meadowup(Some("nightly"), false))
+        .unwrap();
+    let first = read_bytes(&h.bin().join(crate::up_name()));
+
+    fake.meadow(NIGHTLY_TAG, Some(NIGHTLY_B), true);
+    fake.meadowup_saying(NIGHTLY_TAG, "meadowup 0.5.0", "second");
+    let out = h
+        .run(&fake, |m| m.install_meadowup(Some("nightly"), false))
+        .unwrap();
+    assert!(out.changed, "the next nightly was taken to be the same");
+    assert!(
+        out.said().starts_with("meadowup reinstalled"),
+        "{}",
+        out.said()
+    );
+    assert_ne!(read_bytes(&h.bin().join(crate::up_name())), first);
+}
+
+fn read_bytes(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_default()
+}
+
+#[test]
+fn a_download_that_is_not_a_meadowup_that_runs_is_not_put_in_place() {
+    let fake = Fake::new();
+    fake.meadow("v0.5.0", Some("v0.5.0"), true);
+    fake.meadowup("v0.5.0", "0.5.0");
+    let mut h = Home::new("meadowup-bad-download");
+    h.run(&fake, |m| m.install_meadowup(None, false)).unwrap();
+    let good = read_bytes(&h.bin().join(crate::up_name()));
+
+    // An error page, a download cut short: not a program at all.
+    fake.meadow("v0.6.0", Some("v0.6.0"), true);
+    fake.attach(Lang::Meadowup, "v0.6.0", |d| {
+        write(&d.join("meadowup"), "<html>rate limited</html>")
+    });
+    let e = h
+        .run(&fake, |m| m.install_meadowup(Some("v0.6.0"), true))
+        .unwrap_err();
+    assert!(e.contains("not a meadowup that runs here"), "{e}");
+    assert_eq!(read_bytes(&h.bin().join(crate::up_name())), good);
+
+    // A program that runs, but is not a meadowup.
+    fake.meadow("v0.7.0", Some("v0.7.0"), true);
+    fake.meadowup_saying("v0.7.0", "something 9.9", "x");
+    let e = h
+        .run(&fake, |m| m.install_meadowup(Some("v0.7.0"), true))
+        .unwrap_err();
+    assert!(e.contains("says `something 9.9`"), "{e}");
+    assert_eq!(read_bytes(&h.bin().join(crate::up_name())), good);
+}
+
+#[test]
+fn an_older_meadowup_is_kept_out_on_a_channel_and_refused_by_version_unless_forced() {
+    let fake = Fake::new();
+    fake.meadow("v0.4.0", Some("v0.4.0"), true);
+    fake.meadowup("v0.4.0", "0.4.0");
+    let mut h = Home::new("meadowup-older");
+
+    // The newest stable is older than this meadowup: kept out.
+    let out = h.run(&fake, |m| m.install_meadowup(None, false)).unwrap();
+    assert!(!out.changed);
+    assert!(!h.bin().join(crate::up_name()).exists());
+    let out = h
+        .run(&fake, |m| m.install_meadowup(Some("stable"), false))
+        .unwrap();
+    assert!(!out.changed);
+    assert!(h.said().contains("kept meadowup"), "{}", h.said());
+
+    // Asked for by its version, it is from before toolchains side by side,
+    // and refused...
+    let e = h
+        .run(&fake, |m| m.install_meadowup(Some("0.4.0"), false))
+        .unwrap_err();
+    assert!(e.contains("before toolchains side by side"), "{e}");
+    assert!(e.contains("--force"), "{e}");
+    assert!(!h.bin().join(crate::up_name()).exists());
+
+    // ...unless forced, which pins it, with a warning.
+    let out = h
+        .run(&fake, |m| m.install_meadowup(Some("0.4.0"), true))
+        .unwrap();
+    assert!(out.changed);
+    assert_eq!(bin_meadowup(&h).as_deref(), Some("meadowup 0.4.0"));
+    assert!(
+        h.notes
+            .iter()
+            .any(|n| matches!(n, Note::Warn(w) if w.contains("will not know"))),
+        "{:?}",
+        h.notes
+    );
+}
+
+#[test]
+fn the_meadowup_in_meadows_archive_is_unchanged_when_it_is_the_same_file() {
+    // As `install meadowup` tells them, by their bytes: the archive's
+    // meadowup is put in bin once.
+    let fake = Fake::new();
+    fake.meadow("v0.5.0", Some("v0.5.0"), true);
+    let mut h = Home::new("meadowup-archive-same");
+    h.install(&fake, Lang::Meadow, None).unwrap();
+    let installed = |h: &Home| {
+        h.notes
+            .iter()
+            .filter(|n| matches!(n, Note::Info(s) if s.contains("component '") && s.contains("meadowup")))
+            .count()
+    };
+    assert_eq!(installed(&h), 1);
+    let out = h
+        .run(&fake, |m| {
+            m.install(&Request {
+                force: true,
+                ..Request::new(Lang::Meadow)
+            })
+        })
+        .unwrap();
+    // Still the release's meadowup in bin, and not copied again.
+    assert!(out.meadowup);
+    assert_eq!(installed(&h), 1);
+}
+
+#[test]
+fn a_release_without_meadowup_on_its_own_says_so() {
+    let fake = Fake::new();
+    fake.meadow("v0.5.0", Some("v0.5.0"), true);
+    let mut h = Home::new("meadowup-missing");
+    let e = h
+        .run(&fake, |m| m.install_meadowup(None, false))
+        .unwrap_err();
+    assert!(e.contains("holds no meadowup-"), "{e}");
+    assert!(!h.bin().join(crate::up_name()).exists());
+}
+
+/// The names of `bundled`'s steps, each with what became of it.
+fn steps(bundled: &Bundled) -> Vec<(&'static str, String)> {
+    bundled
+        .steps
+        .iter()
+        .map(|(l, s)| {
+            let said = match s {
+                Step::Installed(out) => format!("installed {}", out.build.name),
+                Step::WithLanguage(came) => format!("with its language, {came:?}"),
+                Step::Skipped(why) => format!("skipped: {why}"),
+                Step::Failed(e) => format!("failed: {e}"),
+            };
+            (l.name(), said)
+        })
+        .collect()
+}
+
+#[test]
+fn the_bundle_takes_each_tool_from_its_languages_release_and_passes_over_what_is_missing() {
+    let fake = every_tool();
+    let mut h = Home::new("bundle");
+    let bundled = h.run(&fake, |m| m.install_bundle(None, false)).unwrap();
+    let said = steps(&bundled);
+    let names: Vec<&str> = said.iter().map(|(n, _)| *n).collect();
+    assert_eq!(
+        names,
+        ["meadow", "meadowup", "meadow-fmt", "idyll", "idyll-fmt"]
+    );
+    assert_eq!(said[0].1, "installed stable-0.5.0");
+    assert_eq!(said[1].1, "with its language, Placed");
+    // Of the same release as meadow: one build.
+    assert_eq!(said[2].1, "installed stable-0.5.0");
+    assert_eq!(said[3].1, "installed stable-0.1.0-alpha-2026-12-03-e680379");
+    assert!(
+        said[4]
+            .1
+            .starts_with("skipped: idyll-fmt is not yet available"),
+        "{}",
+        said[4].1
+    );
+    assert!(bundled.failed().is_empty());
+
+    // meadow-fmt came from meadow's release, not looked up again on its own.
+    let fetched = fake.fetched();
+    assert_eq!(
+        fetched
+            .iter()
+            .filter(|f| *f == "meadow-lang/meadow v0.5.0")
+            .count(),
+        2,
+        "{fetched:?}"
+    );
+    // Idyll's stable needs a nightly meadow, which is installed for it beside
+    // the stable one, which stays the default: the languages agree.
+    assert_eq!(h.default_name(Lang::Meadow).unwrap(), "stable-0.5.0");
+    assert!(
+        h.names(Lang::Meadow)
+            .contains(&"nightly-2026-11-28-84c9bd8".to_string())
+    );
+    let link = read(&h.bin().join("idyll.meadow"));
+    assert!(link.contains("nightly-2026-11-28-84c9bd8"), "{link}");
+    assert_eq!(read(&h.bin().join(exe("meadow-fmt"))), "meadow-fmt 0.5.0");
+}
+
+#[test]
+fn a_nightly_bundle_takes_every_languages_nightly_and_its_tools_with_it() {
+    let fake = every_tool();
+    let mut h = Home::new("bundle-nightly");
+    let bundled = h
+        .run(&fake, |m| m.install_bundle(Some("nightly"), false))
+        .unwrap();
+    let said = steps(&bundled);
+    assert_eq!(said[0].1, "installed nightly-2026-11-28-84c9bd8");
+    assert_eq!(said[2].1, "installed nightly-2026-11-28-84c9bd8");
+    assert_eq!(said[3].1, "installed nightly-2026-12-04-924dad4");
+    assert_eq!(channel(&h.home, Lang::Meadow), Channel::Nightly);
+    assert_eq!(channel(&h.home, Lang::Idyll), Channel::Nightly);
+    // One meadow: the nightly does for Idyll's nightly.
+    assert_eq!(h.names(Lang::Meadow), ["nightly-2026-11-28-84c9bd8"]);
+}
+
+#[test]
+fn a_bundle_at_a_version_is_meadows_and_the_other_languages_keep_their_channel() {
+    let fake = every_tool();
+    fake.meadow("v0.4.0", Some("v0.4.0"), false);
+    let mut h = Home::new("bundle-version");
+    let bundled = h
+        .run(&fake, |m| m.install_bundle(Some("0.4.0"), false))
+        .unwrap();
+    let said = steps(&bundled);
+    assert_eq!(said[0].1, "installed stable-0.4.0");
+    // 0.4.0 has no meadow-fmt: passed over, not taken from another release.
+    assert!(
+        said[2]
+            .1
+            .starts_with("skipped: meadow-fmt is not yet available"),
+        "{}",
+        said[2].1
+    );
+    assert_eq!(said[3].1, "installed stable-0.1.0-alpha-2026-12-03-e680379");
+}
+
+#[test]
+fn a_bundle_passes_over_a_language_not_built_here_with_its_tools() {
+    let fake = every_tool();
+    let home = scratch_dir("meadowup-bundle-arm").unwrap();
+    let mut notes = Vec::new();
+    let mut say = |n: Note| notes.push(n);
+    // ARM Windows has a meadow, and no Idyll.
+    const ARM: &str = "aarch64-pc-windows-msvc";
+    fake.attach_as(Lang::Meadow, "v0.5.0", &Lang::Meadow.asset(ARM), |d| {
+        meadow_archive(d, "v0.5.0")
+    });
+    let mut m = Manager::new(home.to_path_buf(), ARM, &fake, &mut say);
+    let bundled = m.install_bundle(None, false).unwrap();
+    drop(m);
+    let said = steps(&bundled);
+    assert_eq!(said[0].1, "installed stable-0.5.0");
+    // Its release has no meadow-fmt for this machine.
+    assert!(
+        said[2].1.starts_with("skipped: meadow-fmt"),
+        "{}",
+        said[2].1
+    );
+    for (name, step) in &said[3..] {
+        assert!(step.contains("ARM Windows"), "{name}: {step}");
+    }
+    assert!(bundled.failed().is_empty());
+    assert!(!fake.fetched().iter().any(|f| f.contains("idyll")));
+}
+
+/// Every tool's releases, but Idyll's stable is broken: its archive holds no
+/// `idyll`.
+pub(crate) fn broken_idyll() -> Fake {
+    let fake = every_tool();
+    fake.publish(
+        Lang::Idyll,
+        "v0.1.0-alpha",
+        Some(IDYLL_STABLE_NAME),
+        true,
+        |_| {},
+    );
+    fake
+}
+
+#[test]
+fn a_language_that_fails_in_a_bundle_takes_its_tools_and_the_rest_carries_on() {
+    let fake = broken_idyll();
+    let mut h = Home::new("bundle-idyll-fails");
+    let bundled = h.run(&fake, |m| m.install_bundle(None, false)).unwrap();
+    let said = steps(&bundled);
+    assert_eq!(said[0].1, "installed stable-0.5.0");
+    assert_eq!(said[2].1, "installed stable-0.5.0");
+    assert!(said[3].1.starts_with("failed: "), "{}", said[3].1);
+    assert_eq!(said[4].1, "skipped: idyll was not installed");
+    assert_eq!(bundled.failed(), [Lang::Idyll]);
+    // What was installed stays installed.
+    assert_eq!(h.default_name(Lang::Meadow).unwrap(), "stable-0.5.0");
+    assert_eq!(h.default_name(Lang::MeadowFmt).unwrap(), "stable-0.5.0");
+    assert!(h.names(Lang::Idyll).is_empty());
+}
+
+#[test]
+fn meadow_failing_stops_the_bundle_before_anything_else() {
+    let fake = Fake::new();
+    let req = Some("meadow nightly 2026-11-27\n");
+    fake.idyll("v0.1.0-alpha", IDYLL_STABLE_NAME, req);
+    let mut h = Home::new("bundle-meadow-fails");
+    let e = h.run(&fake, |m| m.install_bundle(None, false)).unwrap_err();
+    assert!(e.contains("meadow-lang/meadow"), "{e}");
+    assert!(fake.fetched().is_empty(), "{:?}", fake.fetched());
+    assert!(h.names(Lang::Idyll).is_empty());
+}
+
+#[test]
+fn a_tool_not_published_is_passed_over_where_github_would_not_say_what_a_release_holds() {
+    // GitHub refuses, as at its rate limit: the release is known by its tag
+    // alone, so whether it holds meadow-fmt is found out by asking for it.
+    let fake = Fake::new();
+    fake.meadow("v0.5.0", Some("v0.5.0"), true);
+    *fake.failing.borrow_mut() = Some(LookupError::Failed("rate limited".into()));
+    let mut h = Home::new("bundle-unknown-assets");
+    let bundled = h
+        .run(&fake, |m| m.install_bundle(Some("v0.5.0"), false))
+        .unwrap();
+    let said = steps(&bundled);
+    assert_eq!(said[0].1, "installed stable-0.5.0");
+    assert!(
+        said[2]
+            .1
+            .starts_with("skipped: meadow-fmt is not yet available"),
+        "{}",
+        said[2].1
+    );
+    // Only Idyll, which could not be looked up at all, failed.
+    assert_eq!(bundled.failed(), [Lang::Idyll]);
+}
+
+#[test]
+fn a_copy_that_fails_leaves_what_was_there() {
+    let dir = scratch_dir("meadowup-place-fails").unwrap();
+    let dest = dir.join("meadowup");
+    write(&dest, "the old one");
+    let e = toolchain::place(&dir.join("not-there"), &dest).unwrap_err();
+    assert!(e.contains("could not write"), "{e}");
+    assert_eq!(read(&dest), "the old one");
+    // Nothing is left beside it.
+    let left: Vec<String> = std::fs::read_dir(&*dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left, ["meadowup"]);
+    // And one that works replaces it whole.
+    write(&dir.join("new"), "the new one");
+    toolchain::place(&dir.join("new"), &dest).unwrap();
+    assert_eq!(read(&dest), "the new one");
 }
