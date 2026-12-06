@@ -22,7 +22,6 @@ pub mod dap;
 pub mod editor;
 pub mod expanded;
 pub mod finder;
-pub mod format;
 pub mod git;
 pub mod host;
 pub mod incremental;

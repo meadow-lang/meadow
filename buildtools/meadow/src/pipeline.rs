@@ -458,6 +458,26 @@ pub(crate) fn compile_graph(
 
     let idents = identities(graph);
 
+    // The packages being built, for what a handler of `Std.Random.Entropy`
+    // in one is: those asked for, and every member of their workspaces --
+    // code their author has in hand, as a dependency's is not.
+    let workspaces: Vec<std::path::PathBuf> = graph
+        .roots()
+        .iter()
+        .filter_map(|&r| Workspace::find(&graph.packages[r].root).ok().flatten())
+        .map(|w| w.root)
+        .collect();
+    let built: Vec<bool> = (0..n)
+        .map(|pid| {
+            graph.roots().contains(&pid)
+                || (!workspaces.is_empty()
+                    && Workspace::find(&graph.packages[pid].root)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|w| workspaces.contains(&w.root)))
+        })
+        .collect();
+
     // What each package is built with of its `[features]`, which its
     // `@cfg(feature = "…")`s ask after.
     let features = match graph.enabled_features() {
@@ -545,6 +565,30 @@ pub(crate) fn compile_graph(
                 cp
             }
         };
+        // A handler of `Std.Random.Entropy` outside a test decides what every
+        // secret beneath it is made of. The package being built is told, and
+        // goes on; a dependency is refused, since whoever builds it never sees
+        // its warnings and never chose to have their keys made predictable.
+        // Said here, of a package read back from the cache too, because the
+        // same package can be either from one build to the next. And a
+        // dependency that says `@handlesEntropy` may answer them itself, but
+        // the package being built is always told where.
+        for (file, span) in &cp.entropy_handlers {
+            if built[pid] {
+                let d = meadow_compiler::rename::entropy_diagnostic(file, *span, None);
+                status::warning_diagnostic(&d);
+            } else {
+                let d = meadow_compiler::rename::entropy_diagnostic(file, *span, Some(&pkg.name));
+                diagnostics.push(d);
+            }
+        }
+        if !built[pid] {
+            for (_, _, decl) in &cp.entropy_opt_outs {
+                status::notice(meadow_compiler::rename::entropy_opt_out_note(
+                    &pkg.name, decl,
+                ));
+            }
+        }
         fingerprints[pid] = fingerprint;
         floor = incremental::align(floor.max(cp.vars.end));
         packages[pid] = Some(cp);

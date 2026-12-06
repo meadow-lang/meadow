@@ -306,6 +306,19 @@ last release is under _Unreleased_.
 
 ### Added
 
+- `meadow-fmt`, the formatter as a binary of its own: `meadow fmt` and
+  nothing else, for a machine that formats Meadow and builds none of it.
+  `meadow-fmt FILES... [--check] [--stdout] [--width COLUMNS]` takes what
+  `meadow fmt` takes, a directory too, and does what it does, from the same
+  code (`meadow_fmt::cli`): it formats in place, or under `--check` writes
+  nothing, lists what would change and exits 1 if anything would.
+  `meadow-fmt --help` says so. It links the formatter and the lexer it checks
+  its work with, and none of the rest of the compiler: on x86-64 Windows it
+  is under a megabyte, where `meadow` is a hundred. Each release and each
+  nightly publishes it for every target beside `meadow`,
+  as `meadow-fmt-<target>.tar.gz` (`.zip` on Windows) with `meadow-fmt`
+  (`meadow-fmt.exe`) at its top, which is what `meadowup install meadow-fmt`
+  fetches.
 - `Std.Exn.abort (message : String) : a` stops the program where it is
   called: the message goes to standard error and it exits with status 1, as
   at a failed assertion or an index out of bounds, on Glade's VM, JIT and
@@ -340,6 +353,49 @@ last release is under _Unreleased_.
   different number of bytes than they asked for. A negative count, or one past
   a mebibyte, stops the program, as does an operating system that cannot
   answer: a program that asked for a secret does not carry on without one.
+- A handler of `Std.Random.Entropy` outside a test is said: a warning where
+  it is in the package being built or another member of its workspace (a
+  path dependency under the workspace's directory is a member, as in Cargo),
+  and
+  an error, naming the package, where it is in a dependency. Whatever such a
+  handler answers is what every `secureBytes`, `secureToken`, `secureInt` and
+  `secureBetween` beneath it gets, so a handler written by mistake can make
+  every key and token under it predictable. A dependency's could do that to
+  the code that calls it without anyone who builds the program seeing a
+  warning. Tests are exempt, since that is how a test gets repeatable bytes: a
+  `@test` function, a declaration under `@cfg(test)`, and everything in a
+  module declared `@cfg(test) mod`. Where handling it is meant, a
+  deterministic simulation say, `@handlesEntropy` on the declaration says so,
+  and covers every method when it is on an `impl`. The package that writes
+  it is told nothing more, but a package that depends on it gets a note
+  naming the dependency and the declaration on every build. The check
+  catches accidents and makes a dependency's handler visible; it does not
+  stop a dependency that says `@handlesEntropy`. The effect is recognised by
+  what it is, not by how it is spelled: a `use` that renames or re-exports it
+  is still caught, and another effect called `Entropy`, or with an operation
+  called `secureBytes`, is not. The standard library, which declares
+  `Entropy` and handles it only for its own tests, is not checked. No other
+  package may be called `Std`, in MeadowBoot as in the Rust compiler. The
+  runtimes answer it without any handler. The Rust compiler and MeadowBoot
+  say it in the same words. A dependency read back from the incremental cache
+  is refused again. In the Rust compiler a cached package also says its
+  warnings and notes again, but MeadowBoot says them only when it compiles
+  the package. The REPL and the language servers do not say it yet.
+- A `@test` may be named only by test code: another `@test`, a declaration
+  under `@cfg(test)`, or a module declared `@cfg(test) mod`. That holds
+  however it is named: bare, qualified, through a module's alias, in a `use`
+  or a `@pub use`, as an operator, or in what a macro wrote. A `@test` takes
+  no visibility (`@pub`, `@pub(pkg)`, `@pub(super)`), and it is never part of
+  what its package exports, even in a package that marks nothing and so
+  exports everything else. `@test` on anything but a function of one
+  argument is refused by MeadowBoot too, as the Rust compiler refused it. A
+  test is test code in every build, which is why it may handle
+  `Std.Random.Entropy`. Without this, ordinary code could call a test that
+  hands back a handler, and fake its secure bytes that way.
+- MeadowBoot leaves out a module whose `mod` a `@cfg` that does not hold
+  removed, and everything under it, as the Rust compiler does. A
+  `@cfg(test) mod Tests` is no longer compiled into a build that is not a
+  test's.
 - `meadowup vscode [meadow|idyll] [--theme]` sets up VS Code for a language:
   its toolchain, which has the language server in it, if it is not installed,
   then the extension from the release that toolchain came from (or the
@@ -689,6 +745,28 @@ last release is under _Unreleased_.
   now compares sizes ten times apart, where linear reading takes ten times
   as long and quadratic a hundred, and keeps the least time of each over
   five rounds.
+
+- `meadow` with no command shows its prompt at once. MeadowBoot's prompt
+  waited for two things before it wrote its banner. First, a run of
+  `meadow infer` on its scratch package, to keep that package's build of
+  `Std` up to date. That run also read the whole interface of `Std` and
+  inferred the package's module, and it took 0.4 to 0.6 seconds every time,
+  even with nothing to rebuild. Second, the prompt read the interface of
+  `Std` itself, which took another 0.2 seconds. Together that was about
+  0.65 seconds before the prompt on Linux and Windows, against 0.1 for the
+  Rust prompt, and several seconds after an update. The build is now
+  `meadow units`, which builds and does nothing more (40 ms when nothing
+  changed). The build and the read happen in a thread while the banner and
+  the prompt are written, so the prompt appears in a few milliseconds. The
+  first entry or command that needs `Std` (an entry, `:ir`) waits for
+  whatever is left of that work, and `:time` does not count the wait. An
+  entry with a syntax error is reported without waiting. Tab never waits:
+  until `Std` is loaded, it offers only the session's own names. If the
+  prompt ends before the build is done, it prints a line saying it is
+  finishing the build and waits for it, so the next start is not cold
+  again. A second Ctrl-C stops it. If the build cannot load `Std`, an
+  entry says why, rather than the reason being written once above the
+  banner.
 
 - A program built for Silo no longer crashes after a handler's clause drops
   its continuation when a reuse token was riding in the continuation of a

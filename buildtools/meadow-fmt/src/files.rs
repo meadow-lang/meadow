@@ -1,10 +1,11 @@
-//! `meadow fmt` — apply [`meadow_compiler::fmt`] to files on disk.
+//! The formatter applied to files on disk: what `meadow fmt` and the
+//! `meadow-fmt` binary both run (see [`crate::cli`]).
 //!
 //! The formatter itself is a pure `&str -> String`; everything here is the file
 //! handling around it: which paths to visit, whether to write or just report,
 //! and what to print.
 
-use meadow_fmt as fmt;
+use crate as fmt;
 use std::path::{Path, PathBuf};
 
 pub struct Options {
@@ -15,7 +16,7 @@ pub struct Options {
     /// Print the formatted source to stdout instead of writing it back.
     pub stdout: bool,
     /// Cut lines longer than this many characters, where there is a place to
-    /// cut them: see `meadow_fmt::format_within`. `None` leaves every token
+    /// cut them: see [`crate::format_within`]. `None` leaves every token
     /// on the line it is on.
     pub width: Option<usize>,
 }
@@ -33,9 +34,8 @@ fn formatted(src: &str, opts: &Options) -> Result<String, String> {
     };
     let out = fmt::format_within(src, width);
     let tokens = |text: &str| {
-        use meadow_compiler::source::{Source, SourceKind};
-        let lexed =
-            meadow_compiler::lexer::tokenize(Source::new(SourceKind::Interactive, text.into()));
+        use meadow_source::{Source, SourceKind};
+        let lexed = meadow_lexer::tokenize(Source::new(SourceKind::Interactive, text.into()));
         lexed
             .tokens
             .iter()
