@@ -1297,6 +1297,17 @@ fun fetched (s : Session) (wanted : [String]) say =
         match lookedUpAll s (V.filter (\x -> not (V.elem x present)) wanted) say with
         | Err failed -> Err failed
         | Ok found ->
+            -- Said once every name is found: an entry that names one
+            -- package that is not there fetches none.
+            let said =
+              V.foldl
+                (\u (d : Dep) ->
+                  say
+                    (Spoken.ToErr
+                       "fetching ${d.name} ${Org.pinShown d.pin} from ${Org.shownUrl d.url}"))
+                ()
+                found
+            in
             let added = newRef [] in
             let edit =
               \text ->
@@ -1353,21 +1364,17 @@ fun lookedUpAll (s : Session) (names : [String]) say =
             match Org.urlOf x with
             | Err why -> Err (why, False)
             | Ok url ->
-                match lookedUp x url with
+                match lookedUp s.home x url with
                 | Lookup.Absent why ->
                     (let u = setRef s.missing (V.pushBack (getRef s.missing) x) in Err (why, False))
                 | Lookup.Unreached why -> Err (why, True)
-                | Lookup.Pinned pin ->
-                    let w =
-                      say
-                        (Spoken.ToErr "fetching ${x} ${Org.pinShown pin} from ${Org.shownUrl url}")
-                    in Ok (V.pushBack found (Dep { name = x, url, pin })))
+                | Lookup.Pinned pin -> Ok (V.pushBack found (Dep { name = x, url, pin })))
     (Ok [])
     names
 
 -- What package `x`, whose repository would be at `url`, is to be pinned at.
-fun lookedUp (x : String) (url : String) =
-  match Org.remoteOf url with
+fun lookedUp (home : String) (x : String) (url : String) =
+  match Org.remoteOf home url with
   | Remote.Missing ->
       Lookup.Absent "no package `${x}` in meadow-lang: there is no repository ${Org.shownUrl url}"
   | Remote.Unreachable why ->
@@ -1514,7 +1521,7 @@ fun updated (s : Session) (rest : String) =
         if V.isEmpty targets then
           "(no packages yet: `use` one of meadow-lang's, as `use Semver`, and it is fetched)"
         else
-          let looked = V.map (\(d : Dep) -> (d, lookedUpAgain d)) targets in
+          let looked = V.map (\(d : Dep) -> (d, lookedUpAgain s.home d)) targets in
           let failures =
             V.concatMap (\x -> match x with | (_, Err why) -> ["(${why})"] | _ -> []) looked
           in
@@ -1563,7 +1570,7 @@ fun updated (s : Session) (rest : String) =
 
 -- What dependency `d` is to be pinned at now: looked up where it was
 -- fetched from, if that is where meadow-lang's package of its name is.
-fun lookedUpAgain (d : Dep) =
+fun lookedUpAgain (home : String) (d : Dep) =
   match Org.urlOf d.name with
   | Err why -> Err why
   | Ok url ->
@@ -1571,7 +1578,7 @@ fun lookedUpAgain (d : Dep) =
         Err
           "${d.name} is not from meadow-lang (it is from ${Org.shownUrl d.url}), and is left as it is"
       else
-        match lookedUp d.name url with
+        match lookedUp home d.name url with
         | Lookup.Pinned pin -> Ok pin
         | Lookup.Absent why -> Err why
         | Lookup.Unreached why -> Err why

@@ -119,39 +119,57 @@ fun forward (p : String) : String = S.join "/" (S.split "\\" p)
 
 -- For the lookup in meadow-lang, which is over https unless the user's git
 -- rewrites it to ssh (`insteadOf`): ssh told to ask nothing on the
--- terminal, as `-o BatchMode=yes` added to however the user runs it --
--- `GIT_SSH_COMMAND`, or else `core.sshCommand` -- or to plain `ssh`. Where
--- the user names a program by `GIT_SSH`, which takes no options, that is
--- left alone.
-fun batchSsh () =
+-- terminal, as `-o BatchMode=yes` added to however git would run it --
+-- `GIT_SSH_COMMAND`, else `core.sshCommand`, which git prefers to `GIT_SSH`
+-- -- or to plain `ssh`. A program named by `GIT_SSH` alone, which takes no
+-- options, is left alone.
+fun batchSsh (home : String) =
   let set =
     \name -> M.andThen (\v -> if S.isEmpty (S.trim v) then None else Just v) (getEnv name)
-  in match (set "GIT_SSH_COMMAND", set "GIT_SSH") with
-     | (Just own, _) -> [("GIT_SSH_COMMAND", "${own} -o BatchMode=yes")]
-     | (None, Just _) -> []
-     | (None, None) ->
+  in match set "GIT_SSH_COMMAND" with
+     | Just own -> [("GIT_SSH_COMMAND", "${own} -o BatchMode=yes")]
+     | None ->
          let configured =
-           match Proc.run "git" ["config", "--get", "core.sshCommand"] with
+           match Proc.spawn
+             (outsideRepos
+                home
+                (Proc.command "git" |> Proc.withArgs ["config", "--get", "core.sshCommand"])) with
            | Ok (code, out, _) ->
                if code == 0 and not (S.isEmpty (S.trim out)) then Just (S.trim out) else None
            | Err _ -> None
-         in [("GIT_SSH_COMMAND", "${M.unwrapOr "ssh" configured} -o BatchMode=yes")]
+         in match (configured, set "GIT_SSH") with
+            | (Just c, _) -> [("GIT_SSH_COMMAND", "${c} -o BatchMode=yes")]
+            | (None, Just _) -> []
+            | (None, None) -> [("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")]
+
+-- A git command run in the scratch package at `home`, and told that no
+-- repository starts above it: the configuration of whatever repository
+-- the prompt was started in never applies to what it asks of meadow-lang.
+fun outsideRepos (home : String) cmd =
+  let here = Proc.withCwd home cmd in
+  match Path.parent home with
+  | Just up -> Proc.withEnv ("GIT_CEILING_DIRECTORIES", up) here
+  | None -> here
 
 -- The refs of the repository at `url`, asked of git with no shell and no
--- prompt for a password (`quietGit`, `batchSsh`): a repository that is not there, or
--- is private, asks for one, and is then taken for missing. No credential
+-- prompt for a password (`quietGit`, `batchSsh`), from the scratch package
+-- at `home` (`outsideRepos`): a repository that is not there, or is
+-- private, asks for one, and is then taken for missing. No credential
 -- helper is asked either, so that none opens a window to sign in.
-@pub fun remoteOf (url : String) =
+@pub fun remoteOf (home : String) (url : String) =
   let asked =
     Proc.spawn
       (V.foldl
          (\cmd e -> Proc.withEnv e cmd)
-         (Proc.command "git"
-            |> Proc.withArgs [
-              "-c", "credential.helper=", "-c", "protocol.ext.allow=never", "-c", "core.askPass=",
-              "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=15", "ls-remote", "--", url
-            ])
-         (V.append quietGit (batchSsh ())))
+         (outsideRepos
+            home
+            (Proc.command "git"
+               |> Proc.withArgs [
+                 "-c", "credential.helper=", "-c", "protocol.ext.allow=never", "-c",
+                 "core.askPass=", "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=15",
+                 "ls-remote", "--", url
+               ]))
+         (V.append quietGit (batchSsh home)))
   in match asked with
      | Err why -> Remote.Unreachable "git could not be run: ${why}"
      | Ok (code, out, err) -> if code == 0 then Remote.Found (refsIn out) else remoteFailure err
@@ -352,7 +370,8 @@ fun depLine (d : Dep) : String =
        (\c ->
          if c == '"' then "\\\""
          else if c == '\\' then "\\\\"
-         else if C.code c < 32 then "\\u00${hex (C.code c / 16)}${hex (C.code c % 16)}"
+         else if C.code c < 32 or C.code c == 127 then
+           "\\u00${hex (C.code c / 16)}${hex (C.code c % 16)}"
          else S.fromChars [c])
        (S.chars s))}\""
 
@@ -449,10 +468,12 @@ fun lastFilled (lines : [String]) (n : Int) : Int =
 @pub fun inTurn (home : String) act =
   let made = createDirAll home in
   let lock = lockPath home in
-  if taken lock 300 then Ok (Thread.finally (\() -> released lock) act)
-  else
-    Err
-      "another prompt is changing its packages, and holds ${lock}: try again when it has finished, or remove that directory if no prompt is running"
+  match taken lock (now () + 30000) None with
+  | Err why -> Err why
+  | Ok True -> Ok (Thread.finally (\() -> released lock) act)
+  | Ok False ->
+      Err
+        "another prompt is changing its packages, and holds ${lock}: try again when it has finished, or remove that directory if no prompt is running"
 
 -- Where the lock of the scratch package at `home` is.
 @pub fun lockPath (home : String) : String = Path.join home ".packages.lock"
@@ -460,18 +481,43 @@ fun lastFilled (lines : [String]) (n : Int) : Int =
 -- Who holds a lock taken here: this process, on this machine.
 fun holder () = "${show (Proc.currentPid ())} ${hostName ()}"
 
+-- This machine's name, or nothing where it cannot be had: Windows says it
+-- in `COMPUTERNAME`; Linux in `/proc`; anything else answers `uname -n`.
 fun hostName () =
   match getEnv "COMPUTERNAME" with
-  | Just h -> h
-  | None -> M.unwrapOr "" (getEnv "HOSTNAME")
+  | Just h -> S.trim h
+  | None ->
+      match readToString "/proc/sys/kernel/hostname" with
+      | Ok h -> S.trim h
+      | Err _ ->
+          (match Proc.run "uname" ["-n"] with
+           | Ok (code, out, _) -> if code == 0 then S.trim out else ""
+           | Err _ -> "")
 
-fun taken (lock : String) (tries : Int) =
+-- The lock taken, before `deadline`: `Ok False` where it was not, and why
+-- where it was made and could not be written in, and so is not kept.
+-- Whether its holder is gone is looked at once for each holder it names,
+-- and again every five seconds -- telling which processes run can take a
+-- second (`running`). `seen` is the holder last looked at, and when.
+fun taken (lock : String) (deadline : Int) (seen : Maybe (String, Int)) =
   match createDir lock with
-  | Ok _ -> (let w = writeString (Path.join lock "owner", holder ()) in True)
+  | Ok _ ->
+      (match writeString (Path.join lock "owner", holder ()) with
+       | Ok _ -> Ok True
+       | Err why ->
+           (let r = removeDirAll lock in
+            Err "the lock ${lock} could not be written in, so it was not taken: ${why}"))
   | Err _ ->
-      if tries <= 0 then False
-      else if abandoned lock then (let b = brokenOpen lock in taken lock (tries - 1))
-      else (let w = sleep 100 in taken lock (tries - 1))
+      if now () > deadline then Ok False
+      else
+        let owner = Res.unwrapOr "" (readToString (Path.join lock "owner")) in
+        let due =
+          match seen with
+          | Just (o, at) -> o != owner or now () - at > 5000
+          | None -> True
+        in if due and abandoned lock then (let b = brokenOpen lock in taken lock deadline None)
+           else
+             (let w = sleep 100 in taken lock deadline (if due then Just (owner, now ()) else seen))
 
 -- The lock given back: only by whoever holds it.
 fun released (lock : String) =
@@ -481,34 +527,43 @@ fun released (lock : String) =
 
 -- Whether whoever holds `lock` is gone: a process of this machine that is
 -- no longer running. Anything that cannot be told -- a holder still
--- writing its name, one from another machine, a machine that cannot say
--- which processes run -- is gone only once the lock is ten minutes old.
+-- writing its name, one from another machine, a machine whose name or
+-- whose processes cannot be had -- is gone only once the lock is ten
+-- minutes old.
 @pub fun abandoned (lock : String) =
   let aged = \() -> older lock 600000 in
   match readToString (Path.join lock "owner") with
   | Err _ -> aged ()
   | Ok said ->
       let ws = S.split " " (S.trim said) in
+      let host = S.join " " (V.drop ws 1) in
       match M.andThen S.toInt (V.get ws 0) with
       | None -> aged ()
       | Just pid ->
-          if S.join " " (V.drop ws 1) != hostName () then aged ()
+          if S.isEmpty host or host != hostName () then aged ()
           else
             (match running pid with
              | Just alive -> not alive
              | None -> aged ())
 
--- Whether process `pid` of this machine is running, where that can be told.
--- This process is taken to be: it never waits for a lock it holds itself.
+-- Whether process `pid` of this machine is running, where that can be told:
+-- on Linux by whether `/proc` has it; on Windows by `tasklist`; elsewhere
+-- by `ps -p`, which says so by ending 0 or 1 and saying nothing on error --
+-- anything else, as from a `ps` that takes no `-p`, tells nothing. This
+-- process is taken to be running: it never waits for a lock it holds.
 fun running (pid : Int) =
   if pid == Proc.currentPid () then Just True
   else if hostOs == "windows" then
     (match Proc.run "tasklist" ["/FI", "PID eq ${show pid}", "/NH", "/FO", "CSV"] with
      | Ok (code, out, _) -> if code == 0 then Just (S.contains "\"${show pid}\"" out) else None
      | Err _ -> None)
+  else if isDir "/proc/self" then Just (isDir "/proc/${show pid}")
   else
     match Proc.run "ps" ["-p", show pid] with
-    | Ok (code, _, _) -> Just (code == 0)
+    | Ok (code, _, err) ->
+        if code == 0 then Just True
+        else if code == 1 and S.isEmpty (S.trim err) then Just False
+        else None
     | Err _ -> None
 
 -- An abandoned lock taken away -- by one prompt at a time, which holds a
@@ -672,6 +727,12 @@ fun older (path : String) (ms : Int) =
 @test fun aDependencyIsWrittenAsTomlReadsIt () =
   let a =
     assertEq (tomlString "C:/x \"y\" \\z") "\"C:/x \\\"y\\\" \\\\z\"" "a quote and a backslash"
+  in
+  let d =
+    assertEq
+      (tomlString (S.fromChars [C.fromCode 9, C.fromCode 127]))
+      "\"\\u0009\\u007F\""
+      "a tab and a delete"
   in
   let text =
     "[package]\nname = \"Repl\"\n\n[dependencies] # fetched\nHex = { git = \"h\", rev = \"r\" }\n"

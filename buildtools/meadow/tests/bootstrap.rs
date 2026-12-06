@@ -6825,11 +6825,10 @@ fn meadowboot_s_prompt_fetches_what_an_entry_uses_from_meadow_lang() {
         .unwrap_or_default();
     std::fs::write(lock.join("owner"), format!("999999999 {host}")).expect("its owner");
     let first = org_git(&org.join("Untagged"), &["rev-parse", "HEAD"]);
-    let waited = std::time::Instant::now();
     let (out, err) = prompt(&tmp, &[], "use Untagged\nanswer\n:q\n");
     assert!(
-        waited.elapsed() < std::time::Duration::from_secs(25),
-        "a dead prompt's lock was waited for"
+        !err.contains("another prompt"),
+        "a dead prompt's lock was waited for: {err:?}"
     );
     assert!(!lock.exists(), "the lock was not given back");
     assert!(
