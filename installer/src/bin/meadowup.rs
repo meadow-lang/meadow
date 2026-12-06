@@ -37,7 +37,7 @@
 
 use meadowup::lang::{self, Kind, Lang};
 use meadowup::release::{Download, GitHub};
-use meadowup::toolchains::{self, Build, Manager, Note, Outcome, Request, Step, number};
+use meadowup::toolchains::{self, Build, Came, Manager, Note, Outcome, Request, Step, number};
 use meadowup::ui::{self, bold};
 use meadowup::vscode::{Failure, Stop};
 use meadowup::{
@@ -252,8 +252,26 @@ fn parse(argv: &[String]) -> Result<(Command, Options), String> {
                     .to_string(),
             );
         }
+        if let (Some(word), Some(tag)) = (words.get(1), &opts.version) {
+            return Err(format!(
+                "`{word}` and `--version {tag}` both say which bundle: give one of them"
+            ));
+        }
         let wanted = opts.version.clone().or(words.get(1).cloned());
         return Ok((Command::Bundle { wanted }, opts));
+    }
+    // The bundle is a way to install, not a tool: what is installed of it is
+    // updated, made the default and removed tool by tool.
+    if command != "install" && words.first().is_some_and(|w| w == "bundle") {
+        return Err(match command.as_str() {
+            "update" => "the bundle is not kept as one: `meadowup update` updates every tool \
+                         installed, and `meadowup install bundle` installs what is missing"
+                .to_string(),
+            other => format!(
+                "the bundle is not a tool: it is installed with `meadowup install bundle`, \
+                 and `meadowup {other}` takes a tool, such as `meadow` or `idyll`"
+            ),
+        });
     }
     let after: &[String] = if lang.is_some() { &words[1..] } else { &words };
     let at_most = |n: usize| match after.get(n) {
@@ -708,11 +726,14 @@ fn bundle(wanted: Option<String>, opts: &Options) -> Result<(), String> {
                 hinted |= hint;
                 lines.extend(said.into_iter().filter(|l| !l.is_empty()));
             }
-            Step::WithLanguage(true) => {
+            Step::WithLanguage(Came::Placed) => {
                 lines.push(format!("  {name} installed with meadow, from its release"))
             }
-            Step::WithLanguage(false) => lines.push(format!(
-                "  {name} kept - this one is newer than the release's"
+            Step::WithLanguage(Came::Unchanged) => {
+                lines.push(format!("  {name} unchanged, as meadow is"))
+            }
+            Step::WithLanguage(Came::NotPlaced) => lines.push(format!(
+                "  {name} kept - the release's is older than this one, or it has none"
             )),
             Step::Skipped(why) => lines.push(format!("  {name} passed over - {why}")),
             Step::Failed(e) => lines.push(format!("  {name} failed - {e}")),
@@ -1213,8 +1234,9 @@ fn help_text() -> String {
     for line in [
         "  --version <TAG>      a particular release, not the newest",
         "  --from <DIR>         take the binaries from here, fetching nothing",
-        "  --force              install again even if it is already here, or",
-        "                       remove a meadow an installed Idyll needs",
+        "  --force              install again even if it is already here,",
+        "                       remove a meadow an installed Idyll needs, or",
+        "                       put a meadowup from before 0.5.0 in bin",
         "  --no-modify-path     leave shell profiles and the registry alone",
         "  --theme              with `vscode`: Meadow's colour theme too",
     ] {
@@ -1465,6 +1487,19 @@ mod tests {
         assert!(cmd(&["install", "bundle", "nightly", "extra"]).is_err());
         let e = cmd(&["install", "bundle", "--from", "x"]).unwrap_err();
         assert!(e.contains("not a bundle's"), "{e}");
+        // A channel and a version both: neither is quietly dropped.
+        let e = cmd(&["install", "bundle", "stable", "--version", "v0.5.0"]).unwrap_err();
+        assert!(e.contains("give one of them"), "{e}");
+    }
+
+    #[test]
+    fn the_bundle_is_only_installed_and_the_other_commands_say_so() {
+        let e = cmd(&["update", "bundle"]).unwrap_err();
+        assert!(e.contains("`meadowup update` updates every tool"), "{e}");
+        for command in ["remove", "default", "which", "vscode"] {
+            let e = cmd(&[command, "bundle"]).unwrap_err();
+            assert!(e.contains("`meadowup install bundle`"), "{command}: {e}");
+        }
     }
 
     #[test]

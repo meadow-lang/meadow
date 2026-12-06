@@ -674,18 +674,64 @@ pub struct Outcome {
     pub repaired: bool,
 }
 
+/// The first meadowup that keeps toolchains side by side. One older than
+/// this, put in `bin`, would not know of anything installed now.
+pub const FIRST_WITH_TOOLCHAINS: &str = "0.5.0";
+
+/// What the meadowup `file` says of its version, `meadowup <version>`, run
+/// as it would be from `bin` -- copied under that name, for on Windows a
+/// program runs by the name it has -- or why it would not say so.
+fn meadowup_said(file: &Path) -> Result<String, String> {
+    let dir = crate::scratch_dir("meadowup-check")?;
+    let copy = dir.join(crate::up_name());
+    std::fs::copy(file, &copy).map_err(|e| format!("could not copy it to run it: {e}"))?;
+    toolchain::make_runnable(&copy);
+    match crate::version_of(&copy) {
+        Some(said) if said.starts_with("meadowup ") && said.lines().count() == 1 => Ok(said),
+        Some(said) => Err(format!(
+            "it says `{}` of its version",
+            crate::ui::printable(&said)
+                .chars()
+                .take(60)
+                .collect::<String>()
+        )),
+        None => Err("it would not run, or say its version".to_string()),
+    }
+}
+
+/// Whether `a` and `b` are the same, byte for byte.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) if x.len() == y.len() => {
+            matches!((std::fs::read(a), std::fs::read(b)), (Ok(x), Ok(y)) if x == y)
+        }
+        _ => false,
+    }
+}
+
 /// What became of one tool of a bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     /// Installed, or found installed already.
     Installed(Outcome),
-    /// In its language's archive, and put in `bin` with it (`true`) or not,
-    /// as this meadowup was newer: meadowup.
-    WithLanguage(bool),
+    /// In its language's archive -- meadowup -- and what became of it.
+    WithLanguage(Came),
     /// Passed over, and why: not published yet, or not built here.
     Skipped(String),
     /// It failed, and why.
     Failed(String),
+}
+
+/// What became of a tool that comes in its language's archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Came {
+    /// Put in `bin` with the language.
+    Placed,
+    /// The language was installed already, and nothing was put in place.
+    Unchanged,
+    /// The language was put in place, but not the archive's copy of this:
+    /// it was older than the one running, or there was none.
+    NotPlaced,
 }
 
 /// What [`Manager::install_bundle`] did, tool by tool, in the bundle's order.
@@ -867,13 +913,17 @@ impl<'a> Manager<'a> {
                     continue;
                 }
             };
-            let came_with_meadowup = out.meadowup;
+            let came = match (out.changed, out.meadowup) {
+                (false, _) => Came::Unchanged,
+                (true, true) => Came::Placed,
+                (true, false) => Came::NotPlaced,
+            };
             steps.push((lang, Step::Installed(out)));
             for tool in tools {
                 if !tool.has_toolchains() {
                     // meadowup is in the language's archive, and was put in
                     // `bin` with it where it is not older than this one.
-                    steps.push((tool, Step::WithLanguage(came_with_meadowup)));
+                    steps.push((tool, Step::WithLanguage(came)));
                     continue;
                 }
                 let asset = tool.asset(&self.target);
@@ -892,6 +942,17 @@ impl<'a> Manager<'a> {
                     asked_channel,
                 ) {
                     Ok(out) => steps.push((tool, Step::Installed(out))),
+                    // GitHub would not say what the release holds, and a
+                    // tool no release publishes yet was not in it: not
+                    // published, rather than failed.
+                    Err(e)
+                        if resolved.release.assets.is_none()
+                            && let Some(not_yet) = tool.not_yet() =>
+                    {
+                        let why = format!("{not_yet} (asked for, it was not there: {e})");
+                        self.info(format!("passing over {}: {why}", tool.name()));
+                        steps.push((tool, Step::Skipped(why)));
+                    }
                     Err(e) => {
                         self.warn(format!("could not install {}: {e}", tool.name()));
                         steps.push((tool, Step::Failed(e)));
@@ -906,10 +967,18 @@ impl<'a> Manager<'a> {
     /// tag; with nothing, the newest of the channel Meadow follows -- in
     /// `bin`, in place of the one there.
     ///
+    /// What is downloaded is put in place only if it runs and says it is a
+    /// meadowup: a download cut short, built for another machine, or an
+    /// error page in its place would leave no meadowup to put it right with.
+    /// It is the one there already when it is the same, byte for byte --
+    /// every nightly of a version says the same version.
+    ///
     /// The newest of a channel that is older than this meadowup is kept
     /// out, as an install of Meadow keeps it out, for it would not know of
     /// what this one installed. One asked for by its version is put in place
-    /// all the same, with a warning: that is how meadowup is pinned.
+    /// with a warning -- that is how meadowup is pinned -- unless it is from
+    /// before toolchains side by side ([`FIRST_WITH_TOOLCHAINS`]), which
+    /// would not know of anything installed now: that only with `force`.
     pub fn install_meadowup(
         &mut self,
         wanted: Option<&str>,
@@ -940,8 +1009,14 @@ impl<'a> Manager<'a> {
                 .download(me.repo(), &release.tag, &asset, &mut |d| {
                     say(Note::Download(d))
                 })?;
-        toolchain::make_runnable(&file);
-        let theirs = crate::version_of(&file);
+        let said = meadowup_said(&file).map_err(|why| {
+            format!(
+                "{asset} of the {} release is not a meadowup that runs here ({why}), so it \
+                 was not put in place, and the meadowup in bin is as it was",
+                release.tag
+            )
+        })?;
+        let theirs = Some(said.clone());
         let ours = env!("CARGO_PKG_VERSION");
         let unchanged = |b: &Option<String>| SelfUpdate {
             before: b.clone(),
@@ -949,18 +1024,30 @@ impl<'a> Manager<'a> {
             tag: release.tag.clone(),
             changed: false,
         };
-        if !force && before.is_some() && theirs == before {
+        if !force && same_file(&file, &dest) {
             return Ok(unchanged(&before));
         }
-        if let Some(said) = &theirs {
-            let number = number(said);
-            if !requires::at_least(number, ours) {
-                if wanted.is_none() || asked_channel.is_some() {
-                    self.info(format!(
-                        "kept meadowup {ours}: the release's, {number}, is older"
+        let number = number(&said);
+        if !requires::at_least(number, ours) {
+            if wanted.is_none() || asked_channel.is_some() {
+                self.info(format!(
+                    "kept meadowup {ours}: the release's, {number}, is older"
+                ));
+                return Ok(unchanged(&before));
+            }
+            if !requires::at_least(number, FIRST_WITH_TOOLCHAINS) {
+                if !force {
+                    return Err(format!(
+                        "meadowup {number} is from before toolchains side by side \
+                         ({FIRST_WITH_TOOLCHAINS}), and would not know of what is installed \
+                         now; `--force` puts it in bin all the same"
                     ));
-                    return Ok(unchanged(&before));
                 }
+                self.warn(format!(
+                    "meadowup {number} is from before toolchains side by side, and will not \
+                     know of what is installed now"
+                ));
+            } else {
                 self.warn(format!(
                     "meadowup {number} is older than this one, {ours}, and may not know of \
                      everything this one installed"
@@ -1691,7 +1778,13 @@ impl<'a> Manager<'a> {
                 return Ok(false);
             }
         }
-        let len = toolchain::place(&found, &self.bin().join(crate::up_name()))?;
+        // The one in `bin` already, byte for byte, as `install meadowup`
+        // tells it: every nightly of a version says the same version.
+        let dest = self.bin().join(crate::up_name());
+        if same_file(&found, &dest) {
+            return Ok(true);
+        }
+        let len = toolchain::place(&found, &dest)?;
         self.info(format!(
             "installed component '{}' ({})",
             crate::ui::bold("meadowup"),

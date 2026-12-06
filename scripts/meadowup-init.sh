@@ -57,6 +57,18 @@ main() {
        scripts/install.sh from it."
     chmod 755 "$tmp/meadowup"
 
+    # A meadowup from before the bundle -- every release up to 0.4.0 -- would
+    # read `install bundle` as a release tagged `bundle`. Its help says
+    # whether it knows the bundle.
+    case "$WHAT" in
+        bundle*)
+            if ! "$tmp/meadowup" help 2>/dev/null | grep -q 'install bundle'; then
+                err "--bundle needs meadowup 0.5.0 or later, and the meadowup of this
+       release is older. Take the nightly's: --version nightly --bundle"
+            fi
+            ;;
+    esac
+
     # Not `exec`: the trap has to run afterwards to remove the download, which
     # meadowup has already copied into place by then.
     # shellcheck disable=SC2086
@@ -98,7 +110,9 @@ Downloads meadowup and runs `meadowup install`, which installs Meadow.
                        meadow-fmt, idyll and idyll-fmt, each tool from its
                        language's release, and those not yet published
                        passed over. CHANNEL is stable (the default) or
-                       nightly; with --version, that is Meadow's release
+                       nightly; with --version, that is Meadow's release.
+                       Needs meadowup 0.5.0 or later: until a stable
+                       release has it, --version nightly --bundle
     --no-modify-path   do not touch your shell profiles
     --force            install again even if it is already here
 

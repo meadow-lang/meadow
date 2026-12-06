@@ -651,28 +651,50 @@ fn a_dumb_terminal_and_no_color_get_no_escapes_and_clicolor_force_does() {
     assert!(!err.contains('\x1b'), "{err:?}");
 }
 
-/// What the init script runs meadowup with, given `args`: its `curl` and
-/// `uname` stand-ins say this is x86-64 Linux, and the meadowup it
-/// "downloads" writes down its arguments.
+/// What the init script does, given `args`: its `curl` and `uname`
+/// stand-ins say this is x86-64 Linux, and the meadowup it "downloads"
+/// writes down its arguments and, asked for `help`, says `help` -- one that
+/// knows the bundle, or not (`knows_bundle`). The arguments meadowup was
+/// run with, or what the script said as it failed.
 #[cfg(unix)]
-fn init_runs_meadowup_with(args: &[&str]) -> Vec<String> {
+fn init_with(args: &[&str], knows_bundle: bool) -> Result<Vec<String>, String> {
     use std::os::unix::fs::PermissionsExt;
     let dir = meadowup::scratch_dir("meadowup-init-args").unwrap();
     let fake = dir.join("bin");
     std::fs::create_dir_all(&fake).unwrap();
-    let scripts = [
-        (
-            "curl",
-            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = -o ]; then out=\"$2\"; fi\n  shift\n\
-             done\nprintf '#!/bin/sh\nprintf \"%%s\\n\" \"$@\" > \"$OUT/args\"\n' > \"$out\"\n",
-        ),
-        (
-            "uname",
-            "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; -m) echo x86_64 ;; *) echo GNU/Linux ;; esac\n",
-        ),
-    ];
-    for (name, text) in scripts {
-        let path = fake.join(name);
+    let help = if knows_bundle {
+        "  install bundle"
+    } else {
+        "  install      put the latest Meadow on this machine"
+    };
+    let meadowup = [
+        "#!/bin/sh".to_string(),
+        format!("if [ \"$1\" = help ]; then echo '{help}'; exit 0; fi"),
+        "for a in \"$@\"; do echo \"$a\"; done > \"$OUT/args\"".to_string(),
+        String::new(),
+    ]
+    .join("\n");
+    let curl = [
+        "#!/bin/sh",
+        "while [ $# -gt 0 ]; do",
+        "  if [ \"$1\" = -o ]; then out=\"$2\"; fi",
+        "  shift",
+        "done",
+        "cp \"$OUT/meadowup\" \"$out\"",
+        "",
+    ]
+    .join("\n");
+    let uname = [
+        "#!/bin/sh",
+        "case \"$1\" in -s) echo Linux ;; -m) echo x86_64 ;; *) echo GNU/Linux ;; esac",
+        "",
+    ]
+    .join("\n");
+    for (path, text) in [
+        (dir.join("meadowup"), meadowup),
+        (fake.join("curl"), curl),
+        (fake.join("uname"), uname),
+    ] {
         std::fs::write(&path, text).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -689,32 +711,41 @@ fn init_runs_meadowup_with(args: &[&str]) -> Vec<String> {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    std::fs::read_to_string(dir.join("args"))
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    Ok(std::fs::read_to_string(dir.join("args"))
         .unwrap()
         .lines()
         .map(str::to_string)
-        .collect()
+        .collect())
 }
 
 #[cfg(unix)]
 #[test]
 fn the_init_script_installs_the_bundle_when_asked() {
-    assert_eq!(init_runs_meadowup_with(&[]), ["install"]);
+    let run = |args: &[&str]| init_with(args, true).unwrap();
+    assert_eq!(run(&[]), ["install"]);
+    assert_eq!(run(&["--bundle"]), ["install", "bundle"]);
     assert_eq!(
-        init_runs_meadowup_with(&["--bundle"]),
-        ["install", "bundle"]
-    );
-    assert_eq!(
-        init_runs_meadowup_with(&["--bundle", "nightly", "--no-modify-path"]),
+        run(&["--bundle", "nightly", "--no-modify-path"]),
         ["install", "bundle", "nightly", "--no-modify-path"]
     );
     assert_eq!(
-        init_runs_meadowup_with(&["--version", "v0.5.0", "--bundle"]),
+        run(&["--version", "v0.5.0", "--bundle"]),
         ["install", "bundle", "--version", "v0.5.0"]
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_init_script_refuses_the_bundle_with_a_meadowup_from_before_it() {
+    let said = init_with(&["--bundle"], false).unwrap_err();
+    assert!(
+        said.contains("--bundle needs meadowup 0.5.0 or later"),
+        "{said}"
+    );
+    assert!(said.contains("--version nightly --bundle"), "{said}");
+    // Without --bundle, the older meadowup is run as it always was.
+    assert_eq!(init_with(&[], false).unwrap(), ["install"]);
 }

@@ -63,7 +63,7 @@
 
 use crate::lang::{self, Lang};
 use crate::release::{Download, GitHub, Release, Releases};
-use crate::toolchains::{self, Build, Manager, Note, Request, Step};
+use crate::toolchains::{self, Build, Came, Manager, Note, Request, Step};
 use crate::vscode::{self, Editors};
 use crate::{Channel, NIGHTLY_TAG, OnPath};
 use ratatui::Frame;
@@ -314,11 +314,17 @@ fn bundled(
                     note,
                 )?);
             }
-            Step::WithLanguage(true) => {
+            Step::WithLanguage(Came::Placed) => {
                 lines.push(format!("{} installed with meadow", lang.name()));
             }
-            Step::WithLanguage(false) => {
-                lines.push(format!("{} kept: this one is newer", lang.name()));
+            Step::WithLanguage(Came::Unchanged) => {
+                lines.push(format!("{} unchanged, as meadow is", lang.name()));
+            }
+            Step::WithLanguage(Came::NotPlaced) => {
+                lines.push(format!(
+                    "{} kept: the release's is older than this one, or it has none",
+                    lang.name()
+                ));
             }
             Step::Skipped(why) => lines.push(format!("{} passed over: {why}", lang.name())),
             Step::Failed(e) => lines.push(format!("{} failed: {e}", lang.name())),

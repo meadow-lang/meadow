@@ -322,7 +322,10 @@ last release is under _Unreleased_.
   the two are one build, and passes over a tool not published yet. A version
   is Meadow's; Idyll follows its channel, and its `requires` brings the
   meadow it needs. The VS Code extensions are not in it.
-  `meadowup-init.sh --bundle [stable|nightly]` installs it from the start.
+  `meadowup-init.sh --bundle [stable|nightly]` installs it from the start,
+  with a meadowup of this release or later: the script checks, and with an
+  older one, as the 0.4.0 release's is, says to take the nightly's
+  (`--version nightly --bundle`).
 - `meadowup tui` lists every tool and the bundle, marks the newest stable
   release recommended and the newest nightly latest, and is coloured as
   GHCup colours its list: a bar across the top, the selected line

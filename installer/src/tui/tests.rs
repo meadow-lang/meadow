@@ -1327,3 +1327,19 @@ fn where_it_cannot_draw_the_list_is_printed_as_plain_text() {
     // Every row, and the bar and the box around them.
     assert_eq!(text.lines().count(), app.rows.len() + 3);
 }
+
+#[test]
+fn a_bundle_from_the_window_with_a_language_failing_fails_and_says_the_rest() {
+    let fake = crate::toolchains::tests::broken_idyll();
+    let home = scratch_dir("meadowup-tui-bundle-fails").unwrap();
+    let e = run(&home, &fake, Op::Bundle { wanted: None })
+        .0
+        .unwrap_err();
+    assert!(e.contains("meadow installed - 0.5.0"), "{e}");
+    assert!(e.contains("idyll failed: "), "{e}");
+    assert!(
+        e.contains("idyll-fmt passed over: idyll was not installed"),
+        "{e}"
+    );
+    assert!(e.ends_with("could not install idyll"), "{e}");
+}

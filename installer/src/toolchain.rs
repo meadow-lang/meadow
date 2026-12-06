@@ -224,10 +224,32 @@ pub fn install(archive: &Archive, bin: &Path) -> Result<Vec<Placed>, String> {
 /// Copy `from` to `dest`, moving what was there aside first -- a running
 /// program's image, or a library one has loaded, cannot be deleted on
 /// Windows, but can be renamed -- and mark it runnable. Its size.
+///
+/// The copy is made beside `dest` first and renamed into place only once it
+/// is whole, so that a copy that fails part way -- a full disk, a process
+/// stopped -- leaves what was at `dest` where it was: replacing meadowup,
+/// a broken copy would leave no meadowup to put it right with. Where the
+/// rename itself fails, what was moved aside is put back.
 pub fn place(from: &Path, dest: &Path) -> Result<u64, String> {
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let staged = dest.with_file_name(format!(".{name}.new"));
+    let _ = std::fs::remove_file(&staged);
+    if let Err(e) = std::fs::copy(from, &staged) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("could not write {}: {e}", dest.display()));
+    }
+    make_runnable(&staged);
     let backup = crate::displace(dest);
-    std::fs::copy(from, dest).map_err(|e| format!("could not write {}: {e}", dest.display()))?;
-    make_runnable(dest);
+    if let Err(e) = std::fs::rename(&staged, dest) {
+        let _ = std::fs::remove_file(&staged);
+        if let Some(backup) = &backup {
+            let _ = std::fs::rename(backup, dest);
+        }
+        return Err(format!("could not write {}: {e}", dest.display()));
+    }
     // The displaced image may still be locked by a running process, in
     // which case leaving it is right and the next install clears it.
     if let Some(backup) = backup {

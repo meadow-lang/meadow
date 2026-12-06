@@ -107,6 +107,11 @@ publishes yet is skipped, and meadowup says so. The bundle leaves VS Code
 alone: `meadowup vscode` adds the extensions. `meadowup-init.sh --bundle`
 installs the bundle from the start.
 
+The tools on their own and the bundle are new in meadowup 0.5.0; until a
+stable release carries it, the nightly's meadowup has them
+(`meadowup-init.sh --version nightly --bundle`), and `--bundle` with an
+older meadowup says so rather than going on.
+
 <details>
 <summary>Options</summary>
 
