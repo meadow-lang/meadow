@@ -9,9 +9,12 @@
 #   scripts/check.sh --version v0.2.0    ...plus: the tag matches the manifests
 #   scripts/check.sh --part meadowboot   only the tests that build MeadowBoot
 #   scripts/check.sh --part rest         everything else
+#   scripts/check.sh --part meadowboot-1 the MeadowBoot part, cut in two by
+#   scripts/check.sh --part meadowboot-2   test name (MEADOWBOOT_HALF_1 below)
 #
 # The two parts are the whole script between them, for CI to run on two
-# machines at once: see `ci.yml`.
+# machines at once, and the two halves of the MeadowBoot part are that part
+# between them, for a machine on which it alone is too long: see `ci.yml`.
 #
 # `scripts/check-parallel.sh` runs the same checks side by side, and the
 # release workflow's smoke test with them: what to run before a push.
@@ -23,7 +26,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 usage() {
-  echo "usage: scripts/check.sh [--strict] [--version vX.Y.Z] [--part all|meadowboot|rest]" >&2
+  echo "usage: scripts/check.sh [--strict] [--version vX.Y.Z] [--part all|meadowboot|meadowboot-1|meadowboot-2|rest]" >&2
   exit 2
 }
 
@@ -46,15 +49,18 @@ while [ $# -gt 0 ]; do
   shift
 done
 case "$PART" in
-  all | meadowboot | rest) ;;
-  *) echo "--part is all, meadowboot or rest, not '$PART'" >&2; usage ;;
+  all | meadowboot | meadowboot-1 | meadowboot-2 | rest) ;;
+  *) echo "--part is all, meadowboot, meadowboot-1, meadowboot-2 or rest, not '$PART'" >&2; usage ;;
 esac
 # `--strict` is rustfmt and clippy over every workspace, which is the rest
 # part's to run, not the MeadowBoot tests'.
-if [ "$STRICT" = 1 ] && [ "$PART" = "meadowboot" ]; then
-  echo "--strict goes with --part all or rest, not meadowboot" >&2
-  usage
-fi
+case "$PART" in
+  meadowboot*)
+    if [ "$STRICT" = 1 ]; then
+      echo "--strict goes with --part all or rest, not $PART" >&2
+      usage
+    fi ;;
+esac
 
 # The tree is five independent Cargo workspaces, so there is no one
 # `cargo test --workspace` that covers it. Missing one is the whole reason this
@@ -84,6 +90,20 @@ fi
 #
 # `--part meadowboot` is those and nothing else; `--part rest` is the script
 # without them, so that CI can run both at once on two machines.
+#
+# `--part meadowboot-1` and `--part meadowboot-2` are the MeadowBoot part again,
+# cut in two by test name for two machines more: on a Linux runner it alone
+# was 50 to 95 minutes of the one-leg runs of December 2026, too near the
+# timeout in `ci.yml` for a leg of its own. The first
+# half is the tests of those binaries whose full names (`module::test`)
+# contain one of these words, the second every other test. libtest takes
+# several filters as "any of them" and `--skip` as "none of them", so the two
+# halves are the whole part between them, and no test is in both, whatever the
+# words are; the words only decide how long each half takes. Each half builds
+# MeadowBoot for itself. To even them out again, move a word, or add one: the
+# MeadowBoot tests print their names as they finish, so a CI log says what
+# each took.
+MEADOWBOOT_HALF_1="every_source_ syntax_json:: types_json::"
 
 # Every target of `buildtools` as cargo sees it -- `cargo metadata`, so a
 # `tests/foo/main.rs` or a `[[test]]` with a path of its own is there too --
@@ -128,6 +148,7 @@ if [ "$PART" != "all" ]; then
     exit 1
   fi
   MEADOWBOOT_TESTS=()
+  MEADOWBOOT_SRCS=()
   REST_TARGETS=(--lib --bins)
   EXAMPLES=0
   target_srcs=" "
@@ -141,6 +162,7 @@ if [ "$PART" != "all" ]; then
 "
         if mentions "$src" 'meadowboot_exe'; then
           MEADOWBOOT_TESTS+=(--test "$name")
+          MEADOWBOOT_SRCS+=("$src")
         else
           REST_TARGETS+=(--test "$name")
         fi ;;
@@ -190,7 +212,7 @@ EOF
   fi
 fi
 
-if [ "$PART" = "meadowboot" ]; then
+case "$PART" in meadowboot*)
   # None found would be a bare `cargo test`: everything, and a pass that
   # says nothing about MeadowBoot.
   if [ "${#MEADOWBOOT_TESTS[@]}" = 0 ]; then
@@ -198,6 +220,31 @@ if [ "$PART" = "meadowboot" ]; then
     exit 1
   fi
   targets=("${MEADOWBOOT_TESTS[@]}")
+  # The arguments for libtest. Names as each test finishes, not dots, so that
+  # a log says what each took: what MEADOWBOOT_HALF_1 is chosen by.
+  filters=(--format pretty)
+  half=""
+  if [ "$PART" != "meadowboot" ]; then
+    half=", half ${PART#meadowboot-} of 2"
+    for word in $MEADOWBOOT_HALF_1; do
+      # A word no test has any more would leave the halves correct but
+      # lopsided, with nobody told: a word is a test's name, a part of one, or
+      # a module of tests.
+      case "$word" in
+        *::*) pattern="mod ${word%%::*}([^A-Za-z0-9_]|$)" ;;
+        *) pattern="fn [A-Za-z0-9_]*$word" ;;
+      esac
+      named=0
+      for src in "${MEADOWBOOT_SRCS[@]}"; do
+        if mentions "$src" "$pattern"; then named=1; break; fi
+      done
+      if [ "$named" = 0 ]; then
+        echo "MEADOWBOOT_HALF_1 has '$word', which no MeadowBoot test is named by: what changed?" >&2
+        exit 1
+      fi
+      if [ "$PART" = "meadowboot-1" ]; then filters+=("$word"); else filters+=(--skip "$word"); fi
+    done
+  fi
   # What the steps before these leave behind in a whole run, and they link:
   # Silo's library, which `compiler`'s native tests build (release, in
   # `silo/target`), and Glade's, which `glade`'s own tests build (debug, in
@@ -206,11 +253,11 @@ if [ "$PART" = "meadowboot" ]; then
   step "the runtime libraries MeadowBoot links"
   cargo build --quiet --release --manifest-path silo/Cargo.toml
   cargo build --quiet --manifest-path glade/Cargo.toml
-  step "test: buildtools (what builds MeadowBoot: ${targets[*]})"
-  (cd buildtools && cargo test --quiet --workspace "${targets[@]}")
-  printf '\n\033[1;32mall checks passed\033[0m (the MeadowBoot part)\n'
-  exit 0
-fi
+  step "test: buildtools (what builds MeadowBoot$half: ${targets[*]} -- ${filters[*]})"
+  (cd buildtools && cargo test --quiet --workspace "${targets[@]}" -- "${filters[@]}")
+  printf '\n\033[1;32mall checks passed\033[0m (the MeadowBoot part%s)\n' "$half"
+  exit 0 ;;
+esac
 
 for ws in $WORKSPACES; do
   if [ "$ws" = "buildtools" ] && [ "$PART" = "rest" ]; then
