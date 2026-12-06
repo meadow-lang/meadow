@@ -175,7 +175,7 @@ fn removing_asks_first() {
     let home = home_with_two(&fake);
     let mut app = App::new(&home, Some(TARGET));
     // The first line selected is the first toolchain: the nightly.
-    assert!(matches!(&app.rows[app.at], Row::Build(b) if b.name.starts_with("nightly")));
+    assert!(matches!(&app.rows[app.at], Row::Build(b, _) if b.name.starts_with("nightly")));
 
     assert_eq!(press(&mut app, KeyCode::Char('x')), None);
     assert!(matches!(app.mode, Mode::Confirm(_)));
@@ -274,9 +274,10 @@ fn the_window_shows_each_toolchain_and_marks_the_default() {
     let home = home_with_two(&fake);
     let app = App::new(&home, Some(TARGET));
     let text = screen(&app);
-    assert!(text.contains("meadow  follows stable"), "{text}");
-    assert!(text.contains("* stable-0.5.0"), "{text}");
-    assert!(text.contains("  nightly-2026-11-28-84c9bd8"), "{text}");
+    assert!(text.contains("meadow  the language"), "{text}");
+    assert!(text.contains("follows stable"), "{text}");
+    assert!(text.contains("✔✔ stable-0.5.0"), "{text}");
+    assert!(text.contains(" ✔  nightly-2026-11-28-84c9bd8"), "{text}");
     assert!(text.contains(NIGHTLY), "{text}");
     assert!(text.contains("nothing installed: press i"), "{text}");
 }
@@ -318,7 +319,7 @@ fn a_selected_toolchain_stays_selected_when_the_list_is_read_again() {
     let home = home_with_two(&fake);
     let mut app = App::new(&home, Some(TARGET));
     press(&mut app, KeyCode::Down);
-    assert!(matches!(&app.rows[app.at], Row::Build(b) if b.name == "stable-0.5.0"));
+    assert!(matches!(&app.rows[app.at], Row::Build(b, _) if b.name == "stable-0.5.0"));
     // Another toolchain installed above it moves it down a line.
     fake.meadow("v0.4.0", None, false);
     let op = Op::Install {
@@ -327,17 +328,21 @@ fn a_selected_toolchain_stays_selected_when_the_list_is_read_again() {
     };
     run(&home, &fake, op).0.unwrap();
     app.refresh();
-    assert!(matches!(&app.rows[app.at], Row::Build(b) if b.name == "stable-0.5.0"));
+    assert!(matches!(&app.rows[app.at], Row::Build(b, _) if b.name == "stable-0.5.0"));
     // A toolchain removed leaves the selection on its language.
-    app.at = 1;
-    assert!(matches!(&app.rows[app.at], Row::Build(b) if b.name.starts_with("nightly")));
+    app.at = app
+        .rows
+        .iter()
+        .position(|r| matches!(r, Row::Build(b, _) if b.name.starts_with("nightly")))
+        .unwrap();
+    assert!(matches!(&app.rows[app.at], Row::Build(b, _) if b.name.starts_with("nightly")));
     let op = Op::Remove {
         lang: Lang::Meadow,
         name: "nightly-2026-11-28-84c9bd8".to_string(),
     };
     run(&home, &fake, op).0.unwrap();
     app.refresh();
-    assert!(matches!(&app.rows[app.at], Row::Build(b) if b.lang == Lang::Meadow));
+    assert!(matches!(&app.rows[app.at], Row::Build(b, _) if b.lang == Lang::Meadow));
 }
 
 #[test]
@@ -404,9 +409,11 @@ fn a_language_selected_stays_selected_when_its_channel_changes() {
     let fake = fake();
     let home = home_with_two(&fake);
     let mut app = App::new(&home, Some(TARGET));
-    app.at = 0;
+    // Below the bundle's line.
+    assert_eq!(app.rows[0], Row::Bundle);
+    app.at = 1;
     assert!(matches!(
-        app.rows[0],
+        app.rows[1],
         Row::Lang {
             follows: "stable",
             ..
@@ -414,9 +421,9 @@ fn a_language_selected_stays_selected_when_its_channel_changes() {
     ));
     crate::toolchains::set_channel(&home, Lang::Meadow, crate::Channel::Nightly).unwrap();
     app.refresh();
-    assert_eq!(app.at, 0);
+    assert_eq!(app.at, 1);
     assert!(matches!(
-        app.rows[0],
+        app.rows[1],
         Row::Lang {
             follows: "nightly",
             ..
@@ -1056,4 +1063,267 @@ fn an_update_that_only_put_the_default_in_bin_is_said_to_be_that() {
         said,
         "idyll stable 0.1.0-alpha 2026-11-30 1234abc put in bin, which held another build"
     );
+}
+
+/// The screen's cells, for what colour each is drawn in.
+fn cells(app: &App) -> Vec<ratatui::buffer::Cell> {
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+    terminal.backend().buffer().content().to_vec()
+}
+
+fn row_of(app: &App, wanted: impl Fn(&Row) -> bool) -> usize {
+    app.rows.iter().position(wanted).expect("no such row")
+}
+
+#[test]
+fn every_tool_is_listed_and_the_bundle_above_them() {
+    let home = scratch_dir("meadowup-tui-tools").unwrap();
+    let app = App::new(&home, Some(TARGET));
+    assert_eq!(app.rows[0], Row::Bundle);
+    let listed: Vec<Lang> = app
+        .rows
+        .iter()
+        .filter_map(|r| match r {
+            Row::Lang { lang, .. } => Some(*lang),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(listed, Lang::tools().collect::<Vec<_>>());
+    let text = screen(&app);
+    for lang in Lang::tools() {
+        assert!(
+            text.contains(lang.name()),
+            "{} is not drawn:\n{text}",
+            lang.name()
+        );
+    }
+    assert!(text.contains("everything at once"), "{text}");
+    assert!(text.contains(&lang::bundle_names()), "{text}");
+    // The formatters no release publishes yet are said to be that.
+    assert!(app.rows.contains(&Row::NotYet(Lang::MeadowFmt)));
+    assert!(app.rows.contains(&Row::NotYet(Lang::IdyllFmt)));
+    assert!(text.contains("not yet available: `meadow fmt`"), "{text}");
+    // Nothing installed: the selection starts on meadow's line.
+    assert!(matches!(
+        app.rows[app.at],
+        Row::Lang {
+            lang: Lang::Meadow,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn i_on_a_tool_installs_that_tool_and_one_not_published_yet_is_refused() {
+    let home = scratch_dir("meadowup-tui-pick").unwrap();
+    let mut app = App::new(&home, Some(TARGET));
+
+    app.at = row_of(&app, |r| *r == Row::NotYet(Lang::IdyllFmt));
+    assert_eq!(press(&mut app, KeyCode::Char('i')), None);
+    assert_eq!(app.mode, Mode::Browse);
+    assert!(
+        app.log
+            .iter()
+            .any(|(l, s)| *l == Level::Error && s.contains("idyll-fmt is not yet available")),
+        "{:?}",
+        app.log
+    );
+    assert_eq!(press(&mut app, KeyCode::Char('u')), None);
+
+    app.at = row_of(&app, |r| {
+        matches!(
+            r,
+            Row::Lang {
+                lang: Lang::Idyll,
+                ..
+            }
+        )
+    });
+    assert_eq!(press(&mut app, KeyCode::Char('i')), None);
+    assert_eq!(
+        app.mode,
+        Mode::Install {
+            pick: Pick::Tool(Lang::Idyll),
+            choice: 0,
+            typed: String::new()
+        }
+    );
+    assert!(screen(&app).contains("install idyll"));
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Some(Op::Install {
+            lang: Lang::Idyll,
+            wanted: Some("stable".to_string())
+        })
+    );
+    app.finished(Ok(String::new()));
+
+    // meadowup, pinned to a version typed in.
+    app.at = row_of(&app, |r| matches!(r, Row::Meadowup(..)));
+    press(&mut app, KeyCode::Char('i'));
+    typed(&mut app, "0.4.0");
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Some(Op::Install {
+            lang: Lang::Meadowup,
+            wanted: Some("0.4.0".to_string())
+        })
+    );
+    app.finished(Ok(String::new()));
+    // Which is not removed on its own.
+    assert_eq!(press(&mut app, KeyCode::Char('x')), None);
+    assert_eq!(app.mode, Mode::Browse);
+    // Nor has a VS Code extension.
+    assert_eq!(press(&mut app, KeyCode::Char('e')), None);
+    assert!(app.log.last().unwrap().1.contains("no VS Code extension"));
+}
+
+#[test]
+fn b_offers_the_bundle_by_channel_or_version() {
+    let home = scratch_dir("meadowup-tui-bundle-key").unwrap();
+    let mut app = App::new(&home, Some(TARGET));
+    assert_eq!(press(&mut app, KeyCode::Char('b')), None);
+    assert!(matches!(
+        app.mode,
+        Mode::Install {
+            pick: Pick::Bundle,
+            ..
+        }
+    ));
+    let text = screen(&app);
+    assert!(text.contains("install the bundle"), "{text}");
+    assert!(text.contains(&lang::bundle_names()), "{text}");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        Some(Op::Bundle {
+            wanted: Some("nightly".to_string())
+        })
+    );
+    app.finished(Ok(String::new()));
+    // And Enter on the bundle's own line.
+    app.at = 0;
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(
+        app.mode,
+        Mode::Install {
+            pick: Pick::Bundle,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn the_bundle_from_the_window_says_what_became_of_each_tool() {
+    let fake = crate::toolchains::tests::every_tool();
+    let home = scratch_dir("meadowup-tui-bundle").unwrap();
+    let (done, _) = run(&home, &fake, Op::Bundle { wanted: None });
+    let done = done.unwrap();
+    assert!(done.contains("meadow installed - 0.5.0"), "{done}");
+    assert!(done.contains("meadowup installed with meadow"), "{done}");
+    assert!(done.contains("meadow-fmt installed - 0.5.0"), "{done}");
+    assert!(
+        done.contains("idyll installed - stable 0.1.0-alpha 2026-12-03 e680379"),
+        "{done}"
+    );
+    assert!(
+        done.contains("idyll-fmt passed over: idyll-fmt is not yet available"),
+        "{done}"
+    );
+    // How to start is said once, though three tools are new here.
+    assert_eq!(done.matches("Add this to your PATH").count(), 1, "{done}");
+}
+
+#[test]
+fn newest_releases_are_marked_recommended_and_latest_and_offered_when_not_installed() {
+    let fake = crate::toolchains::tests::every_tool();
+    let home = scratch_dir("meadowup-tui-newest").unwrap();
+    let op = Op::Install {
+        lang: Lang::Meadow,
+        wanted: Some("stable".to_string()),
+    };
+    run(&home, &fake, op).0.unwrap();
+    let mut app = App::new(&home, Some(TARGET));
+    app.looked(newest(&fake));
+    let stable = row_of(
+        &app,
+        |r| matches!(r, Row::Build(b, _) if b.lang == Lang::Meadow),
+    );
+    assert!(matches!(
+        &app.rows[stable],
+        Row::Build(
+            _,
+            Tags {
+                recommended: true,
+                latest: false
+            }
+        )
+    ));
+    let nightly = row_of(&app, |r| {
+        matches!(
+            r,
+            Row::Release {
+                lang: Lang::Meadow,
+                channel: Channel::Nightly,
+                ..
+            }
+        )
+    });
+    let text = screen(&app);
+    assert!(text.contains("recommended"), "{text}");
+    assert!(text.contains("latest"), "{text}");
+    assert!(text.contains(" ✗  nightly-2026-11-28-84c9bd8"), "{text}");
+    // meadow-fmt is in these releases, so it is offered after all.
+    assert!(!app.rows.contains(&Row::NotYet(Lang::MeadowFmt)));
+    assert!(app.rows.contains(&Row::NotYet(Lang::IdyllFmt)));
+    // A release not installed is installed by its channel.
+    app.at = nightly;
+    assert_eq!(
+        press(&mut app, KeyCode::Char('i')),
+        Some(Op::Install {
+            lang: Lang::Meadow,
+            wanted: Some("nightly".to_string())
+        })
+    );
+}
+
+#[test]
+fn colours_mark_what_is_installed_and_without_colour_no_cell_has_any() {
+    let fake = fake();
+    let home = home_with_two(&fake);
+    let coloured = App::new(&home, Some(TARGET)).coloured(true);
+    let cells = cells(&coloured);
+    // The default is drawn in green, the bar in blue, a key in yellow.
+    assert!(cells.iter().any(|c| c.fg == Color::Green));
+    assert!(cells.iter().any(|c| c.bg == Color::Blue));
+    assert!(cells.iter().any(|c| c.fg == Color::Yellow));
+
+    // NO_COLOR: marks, bold and reversed say it all, and no colour is set.
+    let plain = App::new(&home, Some(TARGET)).coloured(false);
+    for c in super::tests::cells(&plain) {
+        assert_eq!((c.fg, c.bg), (Color::Reset, Color::Reset), "{c:?}");
+    }
+    let text = screen(&plain);
+    assert!(text.contains("✔✔ stable-0.5.0"), "{text}");
+    assert!(text.contains("✔✔ default, on the PATH"), "{text}");
+}
+
+#[test]
+fn where_it_cannot_draw_the_list_is_printed_as_plain_text() {
+    let fake = fake();
+    let home = home_with_two(&fake);
+    let app = App::new(&home, Some(TARGET)).coloured(true);
+    let text = app.snapshot(100);
+    assert!(!text.contains('\x1b'), "{text:?}");
+    for lang in Lang::tools() {
+        assert!(text.contains(lang.name()), "{text}");
+    }
+    assert!(text.contains("✔✔ stable-0.5.0"), "{text}");
+    assert!(text.contains("everything at once"), "{text}");
+    // Nothing is selected, and no line has spaces left at its end.
+    assert!(!text.lines().any(|l| l.starts_with("│>")), "{text}");
+    assert!(!text.lines().any(|l| l.ends_with(' ')), "{text}");
+    // Every row, and the bar and the box around them.
+    assert_eq!(text.lines().count(), app.rows.len() + 3);
 }

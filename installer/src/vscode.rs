@@ -64,12 +64,27 @@ pub const IDYLL: Extension = Extension {
     what: "the Idyll extension",
 };
 
-/// The extension that runs `lang`'s server.
-pub fn of(lang: Lang) -> Extension {
+/// The extension that runs `lang`'s server: a language's; a tool beside
+/// one has none.
+pub fn of(lang: Lang) -> Option<Extension> {
     match lang {
-        Lang::Meadow => MEADOW,
-        Lang::Idyll => IDYLL,
+        Lang::Meadow => Some(MEADOW),
+        Lang::Idyll => Some(IDYLL),
+        Lang::MeadowFmt | Lang::IdyllFmt | Lang::Meadowup => None,
     }
+}
+
+/// The error for a tool with no extension of its own.
+pub fn none_for(lang: Lang) -> String {
+    let languages: Vec<&str> = Lang::all()
+        .filter(|l| of(*l).is_some())
+        .map(|l| l.name())
+        .collect();
+    format!(
+        "{} has no VS Code extension of its own; the languages do: {}",
+        lang.name(),
+        languages.join(", ")
+    )
 }
 
 /// Where an extension downloaded is kept when there is no editor command
@@ -345,7 +360,7 @@ pub fn install(
     stop: Stop,
     say: &mut dyn FnMut(Note),
 ) -> Result<String, Failure> {
-    let mut wanted = vec![of(lang)];
+    let mut wanted = vec![of(lang).ok_or_else(|| none_for(lang))?];
     if theme {
         wanted.push(THEME);
     }

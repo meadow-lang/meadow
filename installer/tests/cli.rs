@@ -591,3 +591,130 @@ fn idyll_installed_alone_is_on_a_new_login_shells_path_until_uninstalled() {
         "the .profile meadowup made was left"
     );
 }
+
+/// `meadowup tui` with its output a pipe, and `vars` set: what it printed,
+/// and what it said on stderr.
+fn tui_piped(vars: &[(&str, &str)]) -> (std::process::ExitStatus, String, String) {
+    let base = meadowup::scratch_dir("meadowup-cli-tui").unwrap();
+    let home = base.join("home");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_meadowup"));
+    command
+        .arg("tui")
+        .current_dir(&*base)
+        .env("MEADOW_HOME", &home)
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("CLICOLOR")
+        .stdin(Stdio::null());
+    for (k, v) in vars {
+        command.env(k, v);
+    }
+    let out = command.output().unwrap();
+    // Looking, and printing, makes no home.
+    assert!(!home.exists(), "`meadowup tui` made {}", home.display());
+    (
+        out.status,
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn tui_into_a_pipe_prints_every_tool_plainly_instead_of_drawing() {
+    let (status, out, err) = tui_piped(&[]);
+    assert!(status.success(), "{err}");
+    for tool in ["meadow", "meadowup", "meadow-fmt", "idyll", "idyll-fmt"] {
+        assert!(out.contains(tool), "{tool} is not listed:\n{out}");
+    }
+    assert!(out.contains("everything at once"), "{out}");
+    assert!(out.contains("not yet available"), "{out}");
+    // Not a terminal: no escape of any kind, on either stream.
+    assert!(!out.contains('\x1b'), "{out:?}");
+    assert!(!err.contains('\x1b'), "{err:?}");
+    assert!(err.contains("only on a terminal"), "{err}");
+}
+
+#[test]
+fn a_dumb_terminal_and_no_color_get_no_escapes_and_clicolor_force_does() {
+    let (_, out, err) = tui_piped(&[("TERM", "dumb")]);
+    assert!(
+        !out.contains('\x1b') && !err.contains('\x1b'),
+        "{out:?}{err:?}"
+    );
+    // Forced, the line on stderr is coloured though it is a pipe...
+    let (_, out, err) = tui_piped(&[("CLICOLOR_FORCE", "1")]);
+    assert!(err.contains("\x1b["), "{err:?}");
+    // ...but the list printed never is.
+    assert!(!out.contains('\x1b'), "{out:?}");
+    // And NO_COLOR wins over it.
+    let (_, _, err) = tui_piped(&[("CLICOLOR_FORCE", "1"), ("NO_COLOR", "1")]);
+    assert!(!err.contains('\x1b'), "{err:?}");
+}
+
+/// What the init script runs meadowup with, given `args`: its `curl` and
+/// `uname` stand-ins say this is x86-64 Linux, and the meadowup it
+/// "downloads" writes down its arguments.
+#[cfg(unix)]
+fn init_runs_meadowup_with(args: &[&str]) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = meadowup::scratch_dir("meadowup-init-args").unwrap();
+    let fake = dir.join("bin");
+    std::fs::create_dir_all(&fake).unwrap();
+    let scripts = [
+        (
+            "curl",
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = -o ]; then out=\"$2\"; fi\n  shift\n\
+             done\nprintf '#!/bin/sh\nprintf \"%%s\\n\" \"$@\" > \"$OUT/args\"\n' > \"$out\"\n",
+        ),
+        (
+            "uname",
+            "#!/bin/sh\ncase \"$1\" in -s) echo Linux ;; -m) echo x86_64 ;; *) echo GNU/Linux ;; esac\n",
+        ),
+    ];
+    for (name, text) in scripts {
+        let path = fake.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("scripts")
+        .join("meadowup-init.sh");
+    let out = Command::new("sh")
+        .arg(&script)
+        .args(args)
+        .env("PATH", format!("{}:/usr/bin:/bin", fake.display()))
+        .env_remove("GITHUB_TOKEN")
+        .env("OUT", &*dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::read_to_string(dir.join("args"))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn the_init_script_installs_the_bundle_when_asked() {
+    assert_eq!(init_runs_meadowup_with(&[]), ["install"]);
+    assert_eq!(
+        init_runs_meadowup_with(&["--bundle"]),
+        ["install", "bundle"]
+    );
+    assert_eq!(
+        init_runs_meadowup_with(&["--bundle", "nightly", "--no-modify-path"]),
+        ["install", "bundle", "nightly", "--no-modify-path"]
+    );
+    assert_eq!(
+        init_runs_meadowup_with(&["--version", "v0.5.0", "--bundle"]),
+        ["install", "bundle", "--version", "v0.5.0"]
+    );
+}

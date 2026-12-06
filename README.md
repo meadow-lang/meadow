@@ -86,6 +86,27 @@ built for x86-64 Linux, x86-64 Windows and ARM macOS, with builds for Intel
 macOS and ARM Linux that are experimental; there are none for ARM Windows or
 Android.
 
+Every tool is installed, updated, made the default and removed on its own,
+and pinned to a version of its own with `meadowup install <tool> <version>`:
+
+| tool         | from                 | what it is                                                    |
+| ------------ | -------------------- | ------------------------------------------------------------- |
+| `meadow`     | `meadow-lang/meadow` | the language: compiler, build tool, REPL, language server     |
+| `meadowup`   | `meadow-lang/meadow` | the installer; comes with `meadow`, or on its own             |
+| `meadow-fmt` | `meadow-lang/meadow` | the formatter on its own (not published yet: `meadow fmt`)    |
+| `idyll`      | `meadow-lang/idyll`  | Idyll, built on Meadow                                        |
+| `idyll-fmt`  | `meadow-lang/idyll`  | Idyll's formatter on its own (not published yet: `idyll fmt`) |
+
+`meadowup install bundle` installs them all in one step: Meadow, then the
+tools published in Meadow's release, taken from that same release so that
+they are one build, and then Idyll and its tools the same way. Idyll's
+`requires` keeps the two languages agreed, as above. `install bundle
+nightly` takes every language's nightly; a version (`install bundle 0.5.0`)
+is Meadow's, and Idyll follows its channel. A tool that no release
+publishes yet is skipped, and meadowup says so. The bundle leaves VS Code
+alone: `meadowup vscode` adds the extensions. `meadowup-init.sh --bundle`
+installs the bundle from the start.
+
 <details>
 <summary>Options</summary>
 
@@ -111,6 +132,10 @@ meadowup update --force                   # install again even if current
 meadowup install --no-modify-path         # leave profiles and PATH alone
 meadowup install idyll                    # Idyll, and a meadow it can run
 meadowup install idyll nightly            # Idyll's nightly build
+meadowup install meadow-fmt 0.5.0         # any tool, at a version of its own
+meadowup install meadowup 0.5.0           # meadowup itself, pinned
+meadowup install bundle                   # every language and tool at once
+meadowup install bundle nightly           # ...their nightly builds
 meadowup list                             # every toolchain installed
 meadowup default meadow stable-0.4.0      # the meadow on the PATH
 meadowup remove meadow nightly-2026-11-28-84c9bd8
@@ -118,18 +143,27 @@ meadowup update idyll                     # just Idyll
 meadowup show                             # what is installed, and where
 meadowup vscode                           # the VS Code extension, and its server
 meadowup vscode idyll                     # Idyll's; --theme adds Meadow's theme
-meadowup tui                              # the toolchains, in a window
+meadowup tui                              # every tool, in a window
 meadowup uninstall
 ```
 
-`meadowup tui` shows every language and toolchain installed, the default
-of each marked, and changes them with a key: `i` installs a toolchain of the
-language selected (stable, nightly, or a version typed in), `u` updates it,
+`meadowup tui` lists every tool, the toolchains of each installed, and the
+newest stable release (_recommended_) and nightly (_latest_) of each, as
+GitHub says once the window is open. Colour marks what each is: green for
+installed, bold green with `✔✔` for the default, yellow for recommended,
+cyan for latest, and dim with `✗` for what is not installed. The marks say
+the same without colour, which is what `NO_COLOR` gives; `CLICOLOR_FORCE`
+and a dumb `TERM` are read as `meadow`'s REPL reads them. Keys change what is
+listed: `i` installs the tool selected (stable, nightly, or a version typed
+in) or the release selected, `b` installs the bundle, `u` updates the tool,
 `d` makes the toolchain selected the default and `x` removes it, after
-asking. Each language's last line says whether its language server is
-installed and which version of its VS Code extension the editor has, and `e`
-installs the extension, with Meadow's theme if you choose it. It does what
-the commands above do, and draws a download's progress in its window.
+asking. A tool no release publishes yet is shown as not yet available. Each
+language's last line says whether its language server is installed and which
+version of its VS Code extension the editor has, and `e` installs the
+extension, with Meadow's theme if you choose it. It does what the commands
+above do, and draws a download's progress in its window. Where it cannot
+draw, because its output is not a terminal or `TERM` is `dumb`, it prints
+the list once as plain text.
 
 `meadowup vscode [language]` sets up VS Code for a language. The language
 server is part of the toolchain (`meadow lsp`, `idyll lsp`), so if the
