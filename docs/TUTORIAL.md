@@ -3885,7 +3885,9 @@ Warning: this handles `Std.Random.Entropy` outside a test, so every secure byte 
 ```
 
 In the package being built, and in the other members of its workspace, that is
-a warning, and the build goes on. In a package it depends on it is an error
+a warning, and the build goes on. As in Cargo, a path dependency that lies
+under the workspace's directory, and that the workspace does not `exclude`, is
+a member too. In a package it depends on it is an error
 that names the package, since only that package's author can change it. It is
 the effect that is checked, whatever a `use` calls it or re-exports it as; an
 effect of your own called `Entropy`, or with an operation named `secureBytes`,
@@ -3895,8 +3897,10 @@ A test is how repeatable bytes are meant to be had, and handling `Entropy` there
 is fine: in a `@test` function, in a declaration under `@cfg(test)`, and in
 anything in a module declared `@cfg(test) mod`. A `@test` is test code in every
 build, so nothing but test code may name one — another `@test`, or code under
-`@cfg(test)` — and a `@test` cannot be `@pub`. Otherwise a test that hands back
-a handler would be a way for ordinary code to fake secure bytes.
+`@cfg(test)` — however it is written: bare, qualified, through an alias, in a
+`use`, or by a macro. A `@test` takes no visibility and is never exported, and
+`@test` goes only on a function of one argument. Otherwise a test that hands
+back a handler would be a way for ordinary code to fake secure bytes.
 
 Where handling it outside a test is meant — a deterministic simulation, say —
 write `@handlesEntropy` on the declaration that does it. On an `impl` it covers

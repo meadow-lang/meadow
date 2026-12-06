@@ -46,7 +46,8 @@ use Std.Process as Proc
 use MeadowBoot.Ast (
   AstProgram, AstArena, AstAttr, AstDecl, AstDeclKind, AstBindKind, kindAstDecl, kindAstBind,
   astDeclBindBind, astBindFunName, astAttrName, astAttrArgs, astAttrMetas, astNameText, metaAstDecl,
-  metaAstName, astBindPatPat, kindAstPat, AstPatKind, astPatVarName, astDeclImplTr, astDeclModName,
+  metaAstName, astBindPatPat, kindAstPat, AstPatKind, astPatVarName, astDeclImplTr, astDeclImplTys,
+  kindAstType, AstTypeKind, astTypeConName, astDeclMacroName, astBindFunParams, astDeclModName,
   astModuleDecls, astDeclAttributedDecl
 )
 use MeadowBoot.Rename (mentionsOf, Binder)
@@ -525,7 +526,8 @@ fun studying db (imported : [Interface]) (homes : [String]) (clk : Clock) =
 -- function's body (`Inline`). A handler of `Std.Random.Entropy` outside a
 -- test is wrong where the unit is a `dependency`, and otherwise said to
 -- `warn`; a dependency's `@handlesEntropy` is said to `note`. A build that
--- is `testing` gives its test-only modules, by path.
+-- is `testing` gives its test-only modules, by path, and how long each
+-- source was before what runs its tests was written at its end.
 fun checkedOf
     (cfg : Cfg)
     (dir : String)
@@ -543,7 +545,7 @@ fun checkedOf
     (strict : Bool)
     (positions : Bool)
     (dependency : Bool)
-    (testing : Maybe [[String]])
+    (testing : Maybe ([[String]], HashMap String Int))
     (warn : String -> () ! e)
     (note : String -> () ! e)
     (mark : String -> () ! e)
@@ -798,7 +800,7 @@ fun checkedOf
       -- the effect, and handles it only for its tests -- and no other
       -- package may be called `Std` (`Unit.dependenciesOf`). A clause whose
       -- place cannot be found is said all the same, of the unit.
-      let testMods = M.unwrapOr [] testing in
+      let testMods = M.unwrapOr [] (M.map fst testing) in
       let said = if dependency then entropyDependencyMessage pkg else entropyMessage in
       let entropy =
         if not checked or pkg == "Std" then []
@@ -834,9 +836,7 @@ fun checkedOf
       in
       -- A `@test` named outside test code, and one that is `@pub`: a test
       -- is run by the runner and called by tests, and by nothing else.
-      let tests =
-        if not checked then [] else testsMisused (M.isSome testing) testMods sources r texts
-      in
+      let tests = if not checked then [] else testsMisused testing sources r texts in
       let problems =
         if checked then
           V.concat [
@@ -876,8 +876,11 @@ fun checkedOf
       in
       let problems = V.append problems refused in
       let m3c = mark "checked" in
+      -- A test is never part of what the unit exports, whatever it says of
+      -- itself: nothing but test code may call one.
+      let tested = testBinders sources r in
       (
-        exports,
+        V.filter (\(e : Export) -> not (V.elem e.binder tested)) exports,
         anyVis,
         types,
         M.map
@@ -1391,7 +1394,9 @@ fun testMentionMessage (name : String) : String =
   "`${name}` is a `@test`, which only test code may name: another `@test`, a declaration under `@cfg(test)`, or a module declared `@cfg(test) mod`"
 
 def pubTestMessage : String =
-  "a `@test` cannot be `@pub`: nothing outside its package may call a test"
+  "a `@test` takes no visibility: nothing but test code may call a test, and it is never part of what its package exports"
+
+def testShapeMessage : String = "`@test` must be a function of one argument"
 
 -- Whether a clause of operation `op` that answers the effect `answers` may
 -- answer `Entropy`: it does, or its effect was not found and its operation
@@ -1422,18 +1427,23 @@ fun withinDecl (testMods : [[String]]) (src : Source) (at : Int) ok : Bool =
 -- test code, or in a declaration that says `@handlesEntropy`.
 fun entropyAllowed (testMods : [[String]]) (src : Source) (at : Int) : Bool =
   withinDecl testMods src at (\a attrs d ->
-    testCode a attrs or V.any (\t -> attrNamed a t == "handlesEntropy") attrs)
+    testCode a attrs d or V.any (\t -> attrNamed a t == "handlesEntropy") attrs)
 
--- Whether `attrs` make a declaration test code: `@test`, or `@cfg(test)`,
--- what only a test build has. A `@test` is that in any build, since nothing
--- but test code may name one (`testsMisused`).
-fun testCode (a : AstArena) (attrs : [AstAttr]) : Bool =
-  V.any (\t -> attrNamed a t == "test" or cfgTest a t) attrs
+-- Whether `attrs` make the declaration `d` test code: `@test` on a function
+-- -- `@test` on anything else is refused -- or `@cfg(test)`, what only a
+-- test build has. A `@test` is that in any build, since nothing but test
+-- code may name one (`testsMisused`).
+fun testCode (a : AstArena) (attrs : [AstAttr]) (d : AstDecl) : Bool =
+  V.any (\t -> (attrNamed a t == "test" and isFun a d) or cfgTest a t) attrs
+
+fun isFun (a : AstArena) (d : AstDecl) : Bool =
+  kindAstDecl a d == AstDeclKind.Bind and kindAstBind a (astDeclBindBind a d) == AstBindKind.Fun
 
 fun attrNamed (a : AstArena) (t : AstAttr) : String = astNameText a (astAttrName a t)
 
 -- What a declaration is called where a note names it, as the Rust compiler
--- calls it: a function's or a value's name, `impl Trait`, or what it is.
+-- calls it: a function's, a value's or a macro's name, `impl Trait Type`, or
+-- what it is.
 fun declName (a : AstArena) (d : AstDecl) : String =
   let k = kindAstDecl a d in
   if k == AstDeclKind.Bind then
@@ -1443,7 +1453,15 @@ fun declName (a : AstArena) (d : AstDecl) : String =
        (let p = astBindPatPat a b in
         if kindAstPat a p == AstPatKind.Var then astNameText a (astPatVarName a p)
         else "a pattern binding"))
-  else if k == AstDeclKind.Impl then "impl ${astNameText a (astDeclImplTr a d)}"
+  else if k == AstDeclKind.Impl then
+    (let tr = astNameText a (astDeclImplTr a d) in
+     match V.get (astDeclImplTys a d) 0 with
+     | Just t ->
+         if kindAstType a t == AstTypeKind.Con then
+           "impl ${tr} ${astNameText a (astTypeConName a t)}"
+         else "impl ${tr}"
+     | None -> "impl ${tr}")
+  else if k == AstDeclKind.Macro then astNameText a (astDeclMacroName a d)
   else "a declaration"
 
 -- The declarations of `src` that say `@handlesEntropy`, by name.
@@ -1457,77 +1475,111 @@ fun optOutsOf (src : Source) : [String] =
               if V.any (\t -> attrNamed a t == "handlesEntropy") attrs then [declName a d] else [])
         (declsOf src)
 
--- Each `@test` of the unit named where nothing but test code may name one,
--- and each that is `@pub`, as the Rust renamer refuses them. In a build that
--- is `testing`, what runs the tests (`Tests.withTests`) names them too.
+-- The binders of the unit's `@test`s.
+fun testBinders (sources : [(String, Source)]) (r : Renamed) : [Int] =
+  V.concatMap
+    (\s ->
+      match s with
+      | (_, (src : Source)) ->
+          (match src.ast with
+           | AstProgram a _ ->
+               V.concatMap
+                 (\x ->
+                   match x with
+                   | (attrs, d) ->
+                       if not (V.any (\t -> attrNamed a t == "test") attrs) or not (isFun a d) then
+                         []
+                       else
+                         (let name = astNameText a (astBindFunName a (astDeclBindBind a d)) in
+                          match V.find
+                            (\(e : Export) ->
+                              e.module == src.path
+                                and e.name == name
+                                and e.kind == "v"
+                                and S.isEmpty e.owner)
+                            r.exports with
+                          | Just (e : Export) -> [e.binder]
+                          | None -> []))
+                 (declsOf src)))
+    sources
+
+-- What is wrong with the unit's `@test`s, as the Rust renamer refuses it:
+-- one that is no function of one argument, one given a visibility, and each
+-- place one is named where nothing but test code may name one -- however it
+-- was named, since every name the renamer resolves is a use of its binder.
+-- In a build that is `testing`, what runs the tests (`Tests.withTests`),
+-- written past where each source ended, names them too.
 fun testsMisused
-    (testing : Bool)
-    (testMods : [[String]])
+    (testing : Maybe ([[String]], HashMap String Int))
     (sources : [(String, Source)])
     (r : Renamed)
     (texts : HashMap String String)
     : [String] =
+  let testMods = M.unwrapOr [] (M.map fst testing) in
   let placed = \file -> \at -> "${file}:${placeIn (M.unwrapOr "" (H.lookup file texts)) at}" in
-  let inTest =
-    \src ->
+  let generated =
+    \path ->
       \at ->
-        withinDecl testMods src at (\a attrs d ->
-          testCode a attrs or (testing and S.startsWith "meadowTests" (declName a d)))
-  in V.concatMap
-       (\s ->
-         match s with
-         | (_, (src : Source)) ->
-             (match src.ast with
-              | AstProgram a _ ->
-                  V.concatMap
-                    (\x ->
-                      match x with
-                      | (attrs, d) ->
-                          if not (V.any (\t -> attrNamed a t == "test") attrs)
-                            or kindAstDecl a d != AstDeclKind.Bind
-                            or kindAstBind a (astDeclBindBind a d) != AstBindKind.Fun then []
-                          else
-                            (let name = astNameText a (astBindFunName a (astDeclBindBind a d)) in
-                             let public =
-                               V.concatMap
-                                 (\t ->
-                                   if attrNamed a t == "pub" and V.isEmpty (astAttrArgs a t) then
-                                     ["${placed src.file (metaStart (metaAstName a (astAttrName a t)))}: ${pubTestMessage}"]
-                                   else [])
-                                 attrs
-                             in
-                             let binder =
-                               V.find
-                                 (\(e : Export) ->
-                                   e.module == src.path
-                                     and e.name == name
-                                     and e.kind == "v"
-                                     and S.isEmpty e.owner)
-                                 r.exports
-                             in
-                             let uses =
-                               (match M.andThen
-                                  (\(e : Export) -> V.get r.binders e.binder)
-                                  binder with
-                                | Just (b : Binder) -> b.uses
-                                | None -> [])
-                             in
-                             let named =
-                               V.concatMap
-                                 (\u ->
-                                   match u with
-                                   | (file, at, _) ->
-                                       (match V.find (\o -> fileOf (snd o) == file) sources with
-                                        | Just (_, (at2 : Source)) ->
-                                            if inTest at2 at then []
-                                            else ["${placed file at}: ${testMentionMessage name}"]
-                                        | None ->
-                                            ["${placed file at}: ${testMentionMessage name}"]))
-                                 uses
-                             in V.append public named))
-                    (declsOf src))
-         | _ -> [])
-       sources
+        (match testing with
+         | Just (_, ends) ->
+             (match H.lookup path ends with
+              | Just n -> at >= n
+              | None -> False)
+         | None -> False)
+  in
+  let inTest =
+    \path ->
+      \src ->
+        \at -> generated path at or withinDecl testMods src at (\a attrs d -> testCode a attrs d)
+  in
+  let shapes =
+    V.concatMap
+      (\s ->
+        match s with
+        | (_, (src : Source)) ->
+            (match src.ast with
+             | AstProgram a _ ->
+                 V.concatMap
+                   (\x ->
+                     match x with
+                     | (attrs, d) ->
+                         if not (V.any (\t -> attrNamed a t == "test") attrs) then []
+                         else
+                           (let shape =
+                              if isFun a d
+                                and V.len (astBindFunParams a (astDeclBindBind a d)) == 1 then []
+                              else
+                                ["${placed src.file (metaStart (metaAstDecl a d))}: ${testShapeMessage}"]
+                            in
+                            let public =
+                              V.concatMap
+                                (\t ->
+                                  if attrNamed a t == "pub" then
+                                    ["${placed src.file (metaStart (metaAstName a (astAttrName a t)))}: ${pubTestMessage}"]
+                                  else [])
+                                attrs
+                            in V.append shape public))
+                   (declsOf src)))
+      sources
+  in
+  let named =
+    V.concatMap
+      (\binder ->
+        match V.get r.binders binder with
+        | Just (b : Binder) ->
+            V.concatMap
+              (\u ->
+                match u with
+                | (file, at, _) ->
+                    (match V.find (\o -> fileOf (snd o) == file) sources with
+                     | Just (path, (at2 : Source)) ->
+                         if inTest path at2 at then []
+                         else ["${placed file at}: ${testMentionMessage b.name}"]
+                     | None -> ["${placed file at}: ${testMentionMessage b.name}"]))
+              b.uses
+        | None -> [])
+      (testBinders sources r)
+  in V.append shapes named
 
 -- The modules of unit `u` a parent declares `@cfg(test) mod`, by path, read
 -- from the grouped trees in `groups`; and those a parent declares under a
@@ -2801,7 +2853,12 @@ fun compiling (o : UnitsOptions) (u : Given Interface) (clk : Clock) =
               (o.checked and o.strict)
               o.positions
               o.dependency
-              (if o.test then Just testMods else None)
+              (if o.test then
+                 Just (
+                   testMods,
+                   H.fromVec (V.map (\x -> (fst x, stringByteLength (snd x))) (unitSources u))
+                 )
+               else None)
               (\w -> writeError (warningLine w))
               (\n -> writeError (noteLine n))
               mark with

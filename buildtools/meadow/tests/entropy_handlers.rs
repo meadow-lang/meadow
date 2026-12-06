@@ -260,10 +260,7 @@ fn a_test_is_named_only_by_test_code() {
     );
     let (ok, err) = meadow("build", &package_dir(&root, "App"));
     assert!(!ok, "the build went on: {err}");
-    assert!(
-        err.contains("a `@test` cannot be `@pub`: nothing outside its package may call a test"),
-        "{err}"
-    );
+    assert!(err.contains("a `@test` takes no visibility"), "{err}");
     // A test, or code only a test build has, may name one.
     let root = packages(
         "fine",
@@ -285,6 +282,120 @@ fn a_test_is_named_only_by_test_code() {
     let (ok, err) = meadow("test", &package_dir(&root, "App"));
     assert!(ok, "{err}");
     assert!(!err.contains("Entropy") && !err.contains("@test"), "{err}");
+}
+
+/// Each way a dependency might name a `@test` from ordinary code, and what is
+/// said of it: `(name, the dependency's files, what is said)`.
+const TEST_PATHS: &[(&str, &[(&str, &str)], &str)] = &[
+    // A package with no visibility anywhere exports everything -- but never a
+    // test, which the package using it names here.
+    (
+        "novis",
+        &[(
+            "Lib.mw",
+            "use Std.Random (Entropy, secureToken)\n\n\
+             @test fun answering u = \\bytes act -> handle act () with { secureBytes n k -> k bytes, return x -> x }\n\n\
+             fun two (u : ()) : Int = 2\n",
+        )],
+        "answering",
+    ),
+    // Qualified by its module.
+    (
+        "tqual",
+        &[
+            (
+                "Lib.mw",
+                "use Std.Random (Entropy, secureToken)\n\nmod T\n\n\
+                 @pub fun weak (u : ()) : String = T.answering () #[1, 2] (\\v -> secureToken 2)\n",
+            ),
+            ("T.mw", TEST_T),
+        ],
+        "a `@test` takes no visibility",
+    ),
+    // Qualified through an alias of its module.
+    (
+        "talias",
+        &[
+            (
+                "Lib.mw",
+                "use Std.Random (Entropy, secureToken)\nuse T as Q\n\nmod T\n\n\
+                 @pub fun weak (u : ()) : String = Q.answering () #[1, 2] (\\v -> secureToken 2)\n",
+            ),
+            ("T.mw", TEST_T),
+        ],
+        "`answering` is a `@test`",
+    ),
+    // Re-exported.
+    (
+        "reexp",
+        &[
+            (
+                "Lib.mw",
+                "mod T\n\n@pub use T (answering)\n\n@pub fun two (u : ()) : Int = 2\n",
+            ),
+            ("T.mw", TEST_T),
+        ],
+        "`answering` is a `@test`",
+    ),
+    // `@test` on what is not a function.
+    (
+        "tdef",
+        &[(
+            "Lib.mw",
+            "use Std.Random (Entropy, secureToken)\n\n\
+             @test def answering = \\bytes act -> handle act () with { secureBytes n k -> k bytes, return x -> x }\n\n\
+             @pub fun weak (u : ()) : String = answering #[1, 2] (\\v -> secureToken 2)\n",
+        )],
+        "`@test` must be a function of one argument",
+    ),
+    (
+        "timpl",
+        &[(
+            "Lib.mw",
+            "use Std.Random (Entropy, secureToken)\nuse Std.Display (Display, display)\n\n\
+             data Box = Box\n\n\
+             @test\nimpl Display Box {\n  \
+             fun display b = handle secureToken 2 with { secureBytes n k -> k #[1, 2], return x -> x }\n}\n\n\
+             @pub fun weak (u : ()) : String = display Box\n",
+        )],
+        "`@test` must be a function of one argument",
+    ),
+    (
+        "ttrait",
+        &[(
+            "Lib.mw",
+            "use Std.Random (Entropy, secureToken)\n\n\
+             @test\ntrait Weak a {\n  fun weakly : a -> String\n    \
+             | weakly x = handle secureToken 2 with { secureBytes n k -> k #[1, 2], return x -> x }\n}\n\n\
+             data Box = Box\n\nimpl Weak Box {}\n\n\
+             @pub fun weak (u : ()) : String = weakly Box\n",
+        )],
+        "`@test` must be a function of one argument",
+    ),
+];
+
+/// A module of one `@test`, given a visibility it may not have.
+const TEST_T: &str = "use Std.Random (Entropy, secureToken)\n\n\
+                      @pub(pkg) @test fun answering u = \\bytes act -> handle act () with { secureBytes n k -> k bytes, return x -> x }\n";
+
+/// However a dependency names a `@test` -- through the package's exports,
+/// qualified, through an alias, re-exported, or one that is no function --
+/// its build is refused, and the handler never reaches the package using it.
+#[test]
+fn every_way_of_naming_a_test_is_refused() {
+    let app = "use Dep (weak)\n\nfun main () = println (weak ())\n";
+    let novis = "use Dep (answering)\nuse Std.Random (Entropy, secureToken)\n\n\
+                 fun main () = println (answering () #[1, 2] (\\v -> secureToken 2))\n";
+    for (name, files, said) in TEST_PATHS {
+        let main = if *name == "novis" { novis } else { app };
+        let root = packages(
+            name,
+            &[("Dep", &[], files), ("App", &["Dep"], &[("Main.mw", main)])],
+        );
+        let (ok, err) = meadow("build", &package_dir(&root, "App"));
+        assert!(!ok, "{name}: the build went on: {err}");
+        assert!(err.contains(said), "{name}: {err}");
+    }
 }
 
 /// A member of the workspace of the package being built is code its author

@@ -239,7 +239,9 @@ last release is under _Unreleased_.
   a mebibyte, stops the program, as does an operating system that cannot
   answer: a program that asked for a secret does not carry on without one.
 - A handler of `Std.Random.Entropy` outside a test is said: a warning where
-  it is in the package being built or another member of its workspace, and
+  it is in the package being built or another member of its workspace (a
+  path dependency under the workspace's directory is a member, as in Cargo),
+  and
   an error, naming the package, where it is in a dependency. Whatever such a
   handler answers is what every `secureBytes`, `secureToken`, `secureInt` and
   `secureBetween` beneath it gets, so a handler written by mistake can make
@@ -265,8 +267,14 @@ last release is under _Unreleased_.
   warnings and notes again, but MeadowBoot says them only when it compiles
   the package. The REPL and the language servers do not say it yet.
 - A `@test` may be named only by test code: another `@test`, a declaration
-  under `@cfg(test)`, or a module declared `@cfg(test) mod`. A `@test` cannot
-  be `@pub`. A test is test code in every build, which is why it may handle
+  under `@cfg(test)`, or a module declared `@cfg(test) mod`. That holds
+  however it is named: bare, qualified, through a module's alias, in a `use`
+  or a `@pub use`, as an operator, or in what a macro wrote. A `@test` takes
+  no visibility (`@pub`, `@pub(pkg)`, `@pub(super)`), and it is never part of
+  what its package exports, even in a package that marks nothing and so
+  exports everything else. `@test` on anything but a function of one
+  argument is refused by MeadowBoot too, as the Rust compiler refused it. A
+  test is test code in every build, which is why it may handle
   `Std.Random.Entropy`. Without this, ordinary code could call a test that
   hands back a handler, and fake its secure bytes that way.
 - MeadowBoot leaves out a module whose `mod` a `@cfg` that does not hold

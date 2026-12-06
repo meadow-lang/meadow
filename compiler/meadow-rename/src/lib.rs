@@ -237,9 +237,10 @@ pub struct Resolver {
     /// declaration under `@cfg(test)`, or one in a test-only module. Only
     /// test code may name a `@test`.
     in_test_code: bool,
-    /// The unit's `@test` functions, found before any body is resolved so that
-    /// a mention of one before its declaration is caught too.
-    test_ids: std::collections::HashSet<VarId>,
+    /// The `@test` functions this unit can see, by what they are called: its
+    /// own, found before any body is resolved so that a mention of one before
+    /// its declaration is caught too, and its dependencies'.
+    test_ids: HashMap<VarId, InternedString>,
     /// The names of the declarations that say `@handlesEntropy`, each with
     /// its file and where the attribute is: what a build that has this
     /// package as a dependency tells the package it builds.
@@ -296,9 +297,8 @@ pub fn test_mention_message(name: &str) -> String {
     )
 }
 
-/// What is said of `@pub` on a `@test`, in both front ends.
-pub const PUB_TEST_MESSAGE: &str =
-    "a `@test` cannot be `@pub`: nothing outside its package may call a test";
+/// What is said of a visibility on a `@test`, in both front ends.
+pub const PUB_TEST_MESSAGE: &str = "a `@test` takes no visibility: nothing but test code may call a test, and it is never part of what its package exports";
 
 /// What is said of a handler of [`ENTROPY`] at `span` of `file`: as the
 /// package being built's own, or, given its name, a dependency's.
@@ -314,13 +314,15 @@ pub fn entropy_diagnostic(file: &str, span: Span, dependency: Option<&str>) -> D
     )
 }
 
-/// Whether `attrs` make a declaration test code: `@test`, or `@cfg(test)`,
-/// what only a test build has. A `@test` is that in any build, since nothing
-/// but test code may name one.
-fn is_test_code(attrs: &[ast::Attr]) -> bool {
-    attrs
-        .iter()
-        .any(|a| &**a.name.value() == "test" || is_cfg_test(a))
+/// Whether `attrs` make the declaration `d` test code: `@test` on a function
+/// -- `@test` on anything else is refused -- or `@cfg(test)`, what only a
+/// test build has. A `@test` is that in any build, since nothing but test
+/// code may name one.
+fn is_test_code(attrs: &[ast::Attr], d: &ast::Decl) -> bool {
+    attrs.iter().any(|a| {
+        (&**a.name.value() == "test" && matches!(d, ast::Decl::Bind(ast::Bind::Fun(..))))
+            || is_cfg_test(a)
+    })
 }
 
 /// The `@handlesEntropy` among `attrs`, if there is one.
@@ -337,7 +339,11 @@ fn decl_name(d: &ast::Decl) -> String {
             ast::Pat::Var(n) => n.value().to_string(),
             _ => "a pattern binding".to_string(),
         },
-        ast::Decl::Impl(i) => format!("impl {}", i.tr.value()),
+        ast::Decl::Impl(i) => match i.tys.first().map(|t| t.value()) {
+            Some(ast::TypeExpr::Con(ty, _)) => format!("impl {} {}", i.tr.value(), ty.value()),
+            _ => format!("impl {}", i.tr.value()),
+        },
+        ast::Decl::Macro(m) => m.name.value().to_string(),
         _ => "a declaration".to_string(),
     }
 }
@@ -795,7 +801,7 @@ impl Resolver {
             entropy_allowed: false,
             entropy_handlers: Vec::new(),
             in_test_code: false,
-            test_ids: std::collections::HashSet::new(),
+            test_ids: HashMap::new(),
             entropy_opt_outs: Vec::new(),
             errors: Vec::new(),
         }
@@ -1268,6 +1274,17 @@ impl Resolver {
             let mut sites: Vec<RefSite> = Vec::new();
             for (n, id, v) in &frame.values {
                 if *n == name && note(*v, &mut found, &mut hidden) {
+                    if !self.in_test_code
+                        && let Some(test) = self.test_ids.get(id).copied()
+                    {
+                        self.errors.push(Diagnostic {
+                            msg: test_mention_message(&test),
+                            filename: self.filename.clone(),
+                            label: ("named here".to_string(), want.span),
+                            extra_labels: vec![],
+                        });
+                        continue;
+                    }
                     self.scope.push((*n, *id));
                     sites.push(RefSite {
                         span: want.span,
@@ -1600,7 +1617,6 @@ impl Resolver {
         span: Span,
     ) -> Option<hir::LExpr> {
         let id = self.qualifiers.get(&q)?.get(&name).copied()?;
-        self.test_mention(id, span);
         let v = self.node(id, span);
         Some(self.node(hir::Expr::Var(v), span))
     }
@@ -1663,10 +1679,56 @@ impl Resolver {
     /// A mention of `id` at `span`: an error where it is a `@test` and what
     /// mentions it is not test code.
     fn test_mention(&mut self, id: VarId, span: Span) {
-        if self.test_ids.contains(&id) && !self.in_test_code {
-            let name = self.names.get(&id).copied().unwrap_or_default();
+        if !self.in_test_code
+            && let Some(name) = self.test_ids.get(&id).copied()
+        {
             self.error(test_mention_message(&name), "named here".to_string(), span);
         }
+    }
+
+    /// Every mention `decl` makes of a `@test`, refused where it is not test
+    /// code: each variable of its bodies, and each candidate of a name that
+    /// has several, which inference may choose. Every way of naming a
+    /// declaration ends as one of these, so this is the one place the rule is
+    /// kept.
+    fn test_mentions(&mut self, decl: &hir::LDecl) {
+        if self.in_test_code || self.test_ids.is_empty() {
+            return;
+        }
+        let mut seen: Vec<(VarId, Span)> = Vec::new();
+        hir::for_each_mention(decl, &mut |v| {
+            seen.push((*v.value(), v.span));
+            if let Some(cands) = self.overloads.get(&v.id) {
+                for c in cands {
+                    if let hir::Alt::Value(id) = c.alt {
+                        seen.push((id, v.span));
+                    }
+                }
+            }
+        });
+        for (id, span) in seen {
+            self.test_mention(id, span);
+        }
+    }
+
+    /// The `@test` functions of a dependency, by what they are called: never
+    /// part of what it exports, and never to be named here but by test code.
+    pub fn import_tests(&mut self, tests: &[(InternedString, VarId)]) {
+        for (name, id) in tests {
+            self.test_ids.insert(*id, *name);
+        }
+    }
+
+    /// Whether `id` is a `@test`, this unit's or a dependency's.
+    pub fn is_test(&self, id: VarId) -> bool {
+        self.test_ids.contains_key(&id)
+    }
+
+    /// Whether what is resolved from here on is test code -- for a `use`,
+    /// which is resolved before the module's bodies: one in a test-only
+    /// module, or under `@cfg(test)`.
+    pub fn set_in_test_code(&mut self, test: bool) {
+        self.in_test_code = test;
     }
 
     // --- declaration pre-pass ------------------------------------------------
@@ -1719,7 +1781,7 @@ impl Resolver {
                     ast::Bind::Fun(name, ..) => {
                         let id = self.predeclare_unique(name);
                         if has_test(attrs) {
-                            self.test_ids.insert(id);
+                            self.test_ids.insert(id, *name.value());
                         }
                     }
                     ast::Bind::Pat(pat, _) => self.predeclare_pat(pat),
@@ -2630,6 +2692,14 @@ impl Resolver {
                 for n in &u.names {
                     let name = *n.value();
                     if let Some(id) = self.lookup(name) {
+                        if let Some(test) = self.test_ids.get(&id).copied() {
+                            self.error(
+                                test_mention_message(&test),
+                                "named here".to_string(),
+                                n.span,
+                            );
+                            continue;
+                        }
                         self.pub_vars.insert(id);
                     } else if let Some(Named::One(canonical, _)) = self.tycons.get(&name) {
                         let canonical = *canonical;
@@ -2651,7 +2721,7 @@ impl Resolver {
         // ever the other half of one (see `meadow_parser`). So `@pub` written
         // in front of `fun f : T` reaches the clauses under it, which is where
         // it means something.
-        let test = self.test_module || is_test_code(attrs);
+        let test = self.test_module || is_test_code(attrs, base.value());
         let opt_out = handles_entropy(attrs);
         if let Some(a) = opt_out {
             self.entropy_opt_outs.push((
@@ -2663,15 +2733,14 @@ impl Resolver {
         let allowed = std::mem::replace(&mut self.entropy_allowed, test || opt_out.is_some());
         let in_test = std::mem::replace(&mut self.in_test_code, test);
         let hir = self.resolve_bare_decl(base);
+        self.test_mentions(&hir);
         self.entropy_allowed = allowed;
         self.in_test_code = in_test;
         if vis == Vis::Exported {
             self.mark_pub(&hir);
         }
         if has_test(attrs) {
-            if vis == Vis::Exported
-                && let Some(a) = attrs.iter().find(|a| &**a.name.value() == "pub")
-            {
+            if let Some(a) = attrs.iter().find(|a| &**a.name.value() == "pub") {
                 self.error(
                     PUB_TEST_MESSAGE.to_string(),
                     "a test".to_string(),
@@ -3999,9 +4068,6 @@ impl Resolver {
             ast::Expr::Var(name) => {
                 let ids = self.lookup_all(*name.value());
                 if let Some(&first) = ids.first() {
-                    for &id in &ids {
-                        self.test_mention(id, name.span);
-                    }
                     let v = self.node(first, name.span);
                     if ids.len() > 1 {
                         self.overload(v.id, ids.into_iter().map(hir::Alt::Value).collect());

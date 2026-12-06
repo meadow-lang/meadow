@@ -534,6 +534,11 @@ fn compile_unit_inner(
         .max(floor);
     let mut resolver = Resolver::with_prelude(filename.clone(), var_base);
     resolver.set_package(ident);
+    // A dependency's tests are never its exports; but should one be named
+    // anyhow, it is known for what it is.
+    for dep in deps {
+        resolver.import_tests(&dep.tests);
+    }
     resolver.set_standalone(deps.is_empty());
     resolver.set_expression_entry(opts.entry_is_expression);
     // Every dependency's types are *known* here: what a `use` can bring, and
@@ -662,8 +667,14 @@ fn compile_unit_inner(
                     other => other,
                 };
                 if let ast::Decl::Use(u) = base {
+                    // A `use` in test code may name a test.
+                    let test = test_only.iter().any(|t| m.path.starts_with(t))
+                        || matches!(d.value(), ast::Decl::Attributed(attrs, _)
+                            if attrs.iter().any(rename::is_cfg_test));
+                    resolver.set_in_test_code(test);
                     let (brought, types) =
                         apply_use(&mut resolver, pkg, u, deps, &here, &mut diags);
+                    resolver.set_in_test_code(false);
                     // `@pub use M.Ty.*`: the package's *unqualified* surface,
                     // which is a claim about what a dependent may write bare.
                     // Plain `@pub` only -- an argument only ever narrows it.
@@ -1005,6 +1016,11 @@ fn compile_unit_inner(
         if gated && !resolver.is_pub_var(*var) && !hidden.contains(var) {
             continue;
         }
+        // A test is never part of what a package exports, whatever it says
+        // of itself: nothing but test code may call one.
+        if resolver.is_test(*var) {
+            continue;
+        }
         exported.insert(*var);
         exports.push(Export {
             name: names.get(var).copied().unwrap_or_default(),
@@ -1020,7 +1036,7 @@ fn compile_unit_inner(
     if gated {
         let dep_scheme_map: HashMap<VarId, Scheme> = dep_schemes.iter().cloned().collect();
         for var in resolver.pub_var_ids() {
-            if exported.contains(&var) {
+            if exported.contains(&var) || resolver.is_test(var) {
                 continue;
             }
             if let Some(scheme) = dep_scheme_map.get(&var) {
