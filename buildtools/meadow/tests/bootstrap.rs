@@ -6335,6 +6335,91 @@ fn meadowboot_s_prompt_is_coloured_where_meadow_s_was() {
     }
 }
 
+/// MeadowBoot's prompt writes its banner without waiting for the standard
+/// library: building it for the prompt's scratch package and reading its
+/// interface back happen in a thread, which the first entry waits for. With
+/// a scratch directory of its own the library is built from its sources,
+/// which takes seconds, so the banner comes while the library's interface
+/// is not there yet -- and the entry after it is still compiled against the
+/// whole library. A prompt that waited for the library first, as it once
+/// did on every start, would have written that interface before the banner.
+#[test]
+fn meadowboot_s_prompt_starts_before_its_library_is_built() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let dir = meadow_scratch::scratch!("meadowboot-prompt-start-{}", std::process::id());
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a directory");
+    let mut child = plain_command(meadowboot_exe())
+        .current_dir(&dir)
+        .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
+        .env("MEADOW", meadow())
+        .env_remove("MEADOWBOOT_EXPANSIONS")
+        .env("TEMP", &dir)
+        .env("TMP", &dir)
+        .env("TMPDIR", &dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the prompt starts");
+    let mut stdout = child.stdout.take().expect("its output");
+    let (tx, said) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                return;
+            }
+        }
+    });
+    let mut out = Vec::new();
+    let patience = Instant::now() + Duration::from_secs(600);
+    // The banner's last line names `:help`.
+    while !String::from_utf8_lossy(&out).contains(":help") {
+        match said.recv_timeout(patience.saturating_duration_since(Instant::now())) {
+            Ok(bytes) => out.extend(bytes),
+            Err(_) => {
+                let _ = child.kill();
+                panic!("no banner: {:?}", String::from_utf8_lossy(&out));
+            }
+        }
+    }
+    let interfaces = dir.join("meadowboot-repl/target/debug/interfaces");
+    let std_read = std::fs::read_dir(&interfaces)
+        .map(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("Std"))
+        })
+        .unwrap_or(false);
+    assert!(
+        !std_read,
+        "the banner waited for the standard library to be built"
+    );
+    let mut stdin = child.stdin.take().expect("its input");
+    stdin
+        .write_all(b"def answer = 41 + 1\n:q\n")
+        .expect("the entry is typed");
+    drop(stdin);
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .expect("its errors")
+        .read_to_string(&mut err)
+        .expect("what it said");
+    let ended = child.wait().expect("the prompt ends");
+    while let Ok(bytes) = said.recv_timeout(Duration::from_secs(10)) {
+        out.extend(bytes);
+    }
+    let out = String::from_utf8_lossy(&out).replace("\r\n", "\n");
+    assert!(ended.success(), "{ended:?}\n{out}\n{err}");
+    assert!(out.contains("answer : Int"), "{out:?}\n{err:?}");
+    assert!(!err.contains("could not be loaded"), "{err:?}");
+}
+
 /// What `meadowboot dap`, told `CLICOLOR_FORCE`, writes for a session that
 /// launches the package at `root` -- initialized, launched and, unless the
 /// launch is refused, run to its end -- before it is told to disconnect.

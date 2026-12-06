@@ -84,6 +84,8 @@ use Std.Fs (writeString, createDirAll, exists)
 use Std.Console (writeError)
 use Std.Process (getEnv)
 use Std.Process as Proc
+use Std.Thread as Thread
+use Std.Compact as Compact
 use Std.Time (monotonic)
 use Std.Result as Res
 use Std.Test (assertEq)
@@ -139,8 +141,9 @@ record Library = {
 }
 
 -- What the prompt keeps between lines: the entry being typed; where it
--- builds, and the standard library's interface and, once something has
--- been run, its core or its object; the back end, once loaded, or that
+-- builds; the standard library's interface, being read while the prompt
+-- waits for its first line, and then read or not; once something has been
+-- run, the library's core or its object; the back end, once loaded, or that
 -- there is none; the entries run so far, oldest first; the `use`s typed;
 -- how to evaluate; whether to time every entry; where the tour is and how
 -- many of a step's lines `:try` has handed over; the last entry with code
@@ -148,7 +151,8 @@ record Library = {
 @pub record Session = {
   typed : Ref String,
   home : String,
-  std : Maybe Interface,
+  loading : Task (Result String (Compact Interface)),
+  std : Ref (Maybe (Result String Interface)),
   stdCore : Ref (Maybe CoreProgram),
   library : Ref (Maybe (Maybe Library)),
   host : Ref (Maybe (Maybe Host)),
@@ -166,32 +170,31 @@ record Library = {
 }
 
 -- A session: the standard library built where the prompt's entries are
--- made, and its interface read back. The banner is the prompt's start
--- (`started`).
+-- made, and its interface read back -- in a thread of its own, so that the
+-- banner (`started`) and the prompt come at once. That takes a few hundred
+-- milliseconds when nothing has changed, and seconds after this program
+-- does; the prompt waits for it only when something first needs the
+-- library (`stdLoaded`), which is after a line has been typed.
 @pub fun newSession () =
   let home = homeDir () in
-  let std = loadStd home in
-  let said =
-    (match std with
-     | Err why -> writeError "meadowboot: the standard library could not be loaded: ${why}\n"
-     | Ok _ -> ())
-  in Session {
-       typed = newRef "",
-       home,
-       std = Res.toMaybe std,
-       stdCore = newRef None,
-       library = newRef None,
-       host = newRef None,
-       kept = newRef [],
-       uses = newRef [],
-       engine = newRef "jit",
-       timing = newRef False,
-       tour = newRef None,
-       tried = newRef 0,
-       last = newRef None,
-       line = newRef 1,
-       colour = promptColour ()
-     }
+  Session {
+    typed = newRef "",
+    home,
+    loading = Thread.spawn (\() -> Res.map Compact.make (loadStd home)),
+    std = newRef None,
+    stdCore = newRef None,
+    library = newRef None,
+    host = newRef None,
+    kept = newRef [],
+    uses = newRef [],
+    engine = newRef "jit",
+    timing = newRef False,
+    tour = newRef None,
+    tried = newRef 0,
+    last = newRef None,
+    line = newRef 1,
+    colour = promptColour ()
+  }
 
 -- Where the prompt's units are made: a package of its own in the scratch
 -- directory, which the standard library is built for once and then kept.
@@ -199,7 +202,9 @@ fun homeDir () = Path.join (scratchDir ()) "meadowboot-repl"
 
 -- The standard library, built for the package at `home` by another run of
 -- this program -- so that what a build says does not reach the prompt --
--- and its interface read back.
+-- and its interface read back. That run is `units`, which builds and does
+-- no more; `infer` would also read the library's interface and infer the
+-- package's one module, which is most of a second, on every start.
 fun loadStd (home : String) =
   let main = Path.joinAll [home, "src", "Main.mw"] in
   let made =
@@ -215,13 +220,31 @@ fun loadStd (home : String) =
        let c = writeString (main, "def result = ()\n") in
        ())
   in
-  let built = Proc.run (Proc.currentExe ()) ["infer", main] in
+  let built = Proc.run (Proc.currentExe ()) ["units", home] in
   match givenUnits "debug" home home with
   | Err why -> Err why
   | Ok g ->
       (match stdOf (unitImports g) with
        | Just (_, i) -> Ok i
        | None -> Err "the build has no standard library")
+
+-- The standard library's interface, or why it could not be had: waited
+-- for the first time it is asked for (`newSession`), and kept. What reads
+-- the package at `home` asks for it first, so nothing reads that build
+-- while the thread is still making it. The thread hands the interface
+-- over compacted, which the thread pays for: a value that crosses from one
+-- thread to another is otherwise copied as it arrives, here a tenth of a
+-- second of the first entry's.
+fun stdLoaded (s : Session) : Result String Interface ! { Thread | e } =
+  match getRef s.std with
+  | Just known -> known
+  | None ->
+      let known = Res.map Compact.get (Thread.await s.loading) in
+      let u = setRef s.std (Just known) in
+      known
+
+-- The interface alone, where there is one.
+fun stdNow (s : Session) : Maybe Interface ! { Thread | e } = Res.toMaybe (stdLoaded s)
 
 -- The standard library among what a unit imports: where it is, and its
 -- interface.
@@ -233,6 +256,7 @@ fun stdCoreOf (s : Session) =
   match getRef s.stdCore with
   | Just c -> Just c
   | None ->
+      let ready = stdLoaded s in
       let made =
         (match givenUnits "debug" s.home s.home with
          | Ok g ->
@@ -267,7 +291,7 @@ fun completionAt (s : Session) (file : Int) (at : Int) =
   let start = back (V.len cs) in
   let qualified = start > 0 and V.getOr ' ' cs (start - 1) == '.' in
   let stdExports =
-    (match s.std with
+    (match stdNow s with
      | Just (i : Interface) -> i.exports
      | None -> [])
   in if qualified then
@@ -536,6 +560,8 @@ fun sayAll say (parts : [Spoken]) = V.foldl (\u part -> say part) () parts
 -- and the prompt writes it then: what is said of the entry before it runs
 -- comes before what its run writes, as it does for the Rust prompt.
 fun handled (s : Session) (input : String) (mode : Mode) (timed : Bool) say =
+  -- Waited for before the clock starts, so that `:time` does not count it.
+  let std = stdLoaded s in
   let started = monotonic () in
   match entryOf input with
   -- The first thing wrong, as the Rust parser stops at it.
@@ -548,9 +574,12 @@ fun handled (s : Session) (input : String) (mode : Mode) (timed : Bool) say =
               input
               (V.map (\e -> errorAt (Meta (fst e) (fst e + 1)) (snd e)) (V.take errs 1))))
   | parsed ->
-      match s.std with
-      | None -> say (Spoken.ToErr "meadowboot: there is no standard library to compile against")
-      | Just std ->
+      match std with
+      | Err why ->
+          say
+            (Spoken.ToErr
+               "meadowboot: there is no standard library to compile against: it could not be loaded: ${why}")
+      | Ok std ->
           let isExpr = (match parsed with | Parsed.Expr -> True | _ -> False) in
           let n = getRef s.line in
           let pkg = "repl:${show n}" in
@@ -874,6 +903,7 @@ fun libraryOf (s : Session) =
   match getRef s.library with
   | Just l -> l
   | None ->
+      let ready = stdLoaded s in
       let made =
         (match givenUnits "debug" s.home s.home with
          | Ok g ->
@@ -1429,7 +1459,7 @@ fun definitionNamed (s : Session) (name : String) =
           })
         (V.find named (V.reverse k.exports))
   | None ->
-      match s.std with
+      match stdNow s with
       | None -> None
       | Just (std : Interface) ->
           let candidates = V.filter named std.exports in
@@ -1556,7 +1586,7 @@ fun isDefined (s : Session) (name : String) =
   V.any
     (\(k : Kept) -> V.any (\(e : Export) -> e.kind == "v" and e.name == name) k.exports)
     (getRef s.kept)
-    or (match s.std with
+    or (match stdNow s with
      | Just (i : Interface) -> V.any (\(e : Export) -> e.kind == "v" and e.name == name) i.exports
      | None -> False)
 

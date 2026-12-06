@@ -676,6 +676,23 @@ last release is under _Unreleased_.
 
 ### Fixed
 
+- `meadow` with no command shows its prompt at once. MeadowBoot's prompt
+  waited for two things before it wrote its banner. First, a run of
+  `meadow infer` on its scratch package, to keep that package's build of
+  `Std` up to date. That run also read the whole interface of `Std` and
+  inferred the package's module, and it took 0.4 to 0.6 seconds every time,
+  even with nothing to rebuild. Second, the prompt read the interface of
+  `Std` itself, which took another 0.2 seconds. Together that was about
+  0.65 seconds before the prompt on Linux and Windows, against 0.1 for the
+  Rust prompt, and several seconds after an update. The build is now
+  `meadow units`, which builds and does nothing more (40 ms when nothing
+  changed). The build and the read happen in a thread while the banner and
+  the prompt are written, so the prompt appears in a few milliseconds. The
+  first line that needs `Std` (an entry, Tab, `:ir`) waits for whatever is
+  left of that work, and `:time` does not count the wait. If `Std` cannot
+  be loaded, an entry says why, rather than the reason being written once
+  above the banner.
+
 - A program built for Silo no longer crashes after a handler's clause drops
   its continuation when a reuse token was riding in the continuation of a
   `handle`. A Trellis server stacking `recover` and `logRequests` (or
