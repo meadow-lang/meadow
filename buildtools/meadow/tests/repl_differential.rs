@@ -850,7 +850,11 @@ fn progress(line: &str) {
 /// Lingua's prompt enters the example (four). One more entry agrees only as
 /// the threads it starts allow: `gather [30, 20, 10]` answers in the order
 /// three threads finish, which is the tour's point, and the scheduler may
-/// finish `fib 20` before `fib 10` on either prompt.
+/// finish `fib 20` before `fib 10` on either prompt. Since MeadowBoot's
+/// prompt learned to fetch the packages an entry `use`s from meadow-lang,
+/// its `:help` (and `:h` and `:?`) lists `:deps`, `:update` and `:drop`, and
+/// says how packages are fetched, which the Rust prompt cannot do: those
+/// three differ by that, and no session here fetches anything.
 #[test]
 #[ignore = "MeadowBoot's prompt does not agree with meadow repl yet: see the doc comment"]
 fn meadowboot_s_prompt_answers_as_meadow_repl_answers() {

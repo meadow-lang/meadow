@@ -64,7 +64,7 @@ use MeadowBoot.Core (
   CoreProgram, linkedUnits, prettyDefs, coreArena, coreRoot, coreFileDefs, coreDefId
 )
 use MeadowBoot.Cek as Cek
-use MeadowBoot.Unit (stdDir, scratchDir)
+use MeadowBoot.Unit (stdDir, scratchDir, absolute)
 use MeadowBoot.Channel (hostLibrary)
 use MeadowBoot.Tour (Step, steps)
 use MeadowBoot.Org as Org
@@ -220,7 +220,11 @@ record Library = {
 
 -- Where the prompt's units are made: a package of its own in the scratch
 -- directory, which the standard library is built for once and then kept.
-fun homeDir () = Path.join (scratchDir ()) "meadowboot-repl"
+-- It is handed to other runs of this program, and to git, as an argument,
+-- so it never starts with `-`, which would be read as an option.
+fun homeDir () =
+  let home = absolute (Path.join (scratchDir ()) "meadowboot-repl") in
+  if S.startsWith "-" home then "./${home}" else home
 
 -- What the prompt's package is built with: the standard library's
 -- interface, and those of the packages it depends on -- the ones fetched
@@ -240,7 +244,8 @@ record Base = {
 -- else's, is not built in (`Org.ownedHere`).
 fun loadBase (home : String) =
   if not (Org.ownedHere home) then
-    Err "the prompt's scratch package, ${home}, is a link or belongs to someone else, so nothing is built in it"
+    Err
+      "the prompt's scratch package, ${home}, is a link or belongs to someone else, so nothing is built in it"
   else
     let main = Path.joinAll [home, "src", "Main.mw"] in
     let made =
@@ -250,7 +255,7 @@ fun loadBase (home : String) =
          let b =
            Org.writeWhole
              (Path.join home "Meadow.toml")
-             "[package]\nname = \"repl\"\nversion = \"0.1.0\"\n"
+             "[package]\nname = \"Repl\"\nversion = \"0.1.0\"\n"
          in
          let c = writeString (main, "def result = ()\n") in
          ())
@@ -274,7 +279,8 @@ fun baseAt (home : String) =
   | Ok g ->
       let imports = V.map snd (unitImports g) in
       match V.find (\(i : Interface) -> i.package == "Std") imports with
-      | Just std -> Ok (Base { std, deps = V.filter (\(i : Interface) -> i.package != "Std") imports })
+      | Just std ->
+          Ok (Base { std, deps = V.filter (\(i : Interface) -> i.package != "Std") imports })
       | None -> Err "the build has no standard library"
 
 -- The manifest of the package at `home`, or nothing.
@@ -382,12 +388,11 @@ fun withUnit (home : String) (x : (String, Interface)) (done : [BaseUnit]) =
               | Ok d -> withUnit home y d)
             (Ok done)
             (unitImports u)
-        in
-        match before with
-        | Err why -> Err why
-        | Ok d ->
-            if V.any (\(b : BaseUnit) -> b.dir == dir) d then Ok d
-            else Ok (V.pushBack d (BaseUnit { dir, pkg = (snd x).package, given = u }))
+        in match before with
+           | Err why -> Err why
+           | Ok d ->
+               if V.any (\(b : BaseUnit) -> b.dir == dir) d then Ok d
+               else Ok (V.pushBack d (BaseUnit { dir, pkg = (snd x).package, given = u }))
 
 -- The core of every unit the package is built with, each with its package,
 -- made the first time something is run.
@@ -751,7 +756,8 @@ fun handled (s : Session) (input : String) (mode : Mode) (timed : Bool) say =
             if V.isEmpty wanted then (first, False)
             else
               (match fetched s wanted say with
-               | Ok _ -> (enteredUnit (cfgFor s) dir (V.concat [[std], depsNow s, before]) files, False)
+               | Ok _ ->
+                   (enteredUnit (cfgFor s) dir (V.concat [[std], depsNow s, before]) files, False)
                | Err why -> (let w = say (Spoken.ToErr why) in (first, True)))
           in
           let shift = if isExpr then stringByteLength itPrefix else 0 in
@@ -764,7 +770,8 @@ fun handled (s : Session) (input : String) (mode : Mode) (timed : Bool) say =
             if V.isEmpty wrong then [] else [wrongPart (drawn s.colour "repl" input wrong)]
           in
           let values =
-            if refused then [] else V.filter (\e -> isBinding e and seen done.interface e) done.exports
+            if refused then []
+            else V.filter (\e -> isBinding e and seen done.interface e) done.exports
           in
           let label = if isExpr then Just (labelOf input) else None in
           -- A name the entry says nothing binds names no binding: its type
@@ -1233,21 +1240,20 @@ fun missingPackages (s : Session) (input : String) (wrong : [String]) =
       (\(k : Kept) ->
         V.concatMap (\(e : Export) -> if e.kind == "t" then [e.name] else []) k.exports)
       (getRef s.kept)
-  in
-  V.foldl
-    (\acc x ->
-      if V.elem x acc
-        or V.elem x known
-        or V.elem x types
-        or not (V.any (\w -> namesNoModule x w) wrong) then acc
-      else V.pushBack acc x)
-    []
-    (usedPackages input)
+  in V.foldl
+       (\acc x ->
+         if V.elem x acc
+           or V.elem x known
+           or V.elem x types
+           or not (V.any (\w -> namesNoModule x w) wrong) then acc
+         else V.pushBack acc x)
+       []
+       (usedPackages input)
 
 -- Whether a problem the compiler found is that `x`, or a module under it,
--- is no module.
+-- is no module: "no module `Trellis`", or "no module `Trellis.Node`".
 fun namesNoModule (x : String) (w : String) : Bool =
-  S.endsWith ": no module ${x}" w or S.contains ": no module ${x}." w
+  S.contains "no module `${x}`" w or S.contains "no module `${x}." w
 
 -- The first segment of each path `input` `use`s that starts with a capital.
 fun usedPackages (input : String) : [String] =
@@ -1317,9 +1323,9 @@ fun fetchedInto (text : String) (wanted : [String]) say =
 -- What package `x`, whose repository would be at `url`, is to be pinned at.
 fun lookedUp (x : String) (url : String) =
   match Org.remoteOf url with
-  | Remote.Missing -> Err "no package `${x}` in meadow-lang: there is no repository ${Org.shownUrl url}"
-  | Remote.Unreachable why ->
-      Err "could not reach ${siteOf url} to look for `${x}`: ${why}"
+  | Remote.Missing ->
+      Err "no package `${x}` in meadow-lang: there is no repository ${Org.shownUrl url}"
+  | Remote.Unreachable why -> Err "could not reach ${siteOf url} to look for `${x}`: ${why}"
   | Remote.Found refs ->
       (match Org.pinFor refs with
        | Just pin -> Ok pin
@@ -1333,8 +1339,11 @@ fun siteOf (url : String) : String =
 -- Why fetching `wanted` failed, as the prompt says it: a repository with
 -- no manifest at its root is no package.
 fun explained (wanted : [String]) (why : String) : String =
-  match V.find (\x -> S.contains "`${x}` from" why and S.contains "has no `Meadow.toml`" why) wanted with
-  | Just x -> "no package `${x}` in meadow-lang: its repository has no `Meadow.toml`, so it is not a Meadow package"
+  match V.find
+    (\x -> S.contains "`${x}` from" why and S.contains "has no `Meadow.toml`" why)
+    wanted with
+  | Just x ->
+      "no package `${x}` in meadow-lang: its repository has no `Meadow.toml`, so it is not a Meadow package"
   | None -> why
 
 -- The prompt's package with its manifest changed by `edit`, its
@@ -1348,7 +1357,7 @@ fun changed (s : Session) edit =
       match readToString manifest with
       | Err why -> Err "the prompt's manifest could not be read: ${why}"
       | Ok old ->
-          match edit old with
+          match edit (Org.namedRepl old) with
           | Err why -> Err why
           | Ok new ->
               if new == old then Ok ()
@@ -1362,9 +1371,7 @@ fun changed (s : Session) edit =
                         (let back = Org.writeWhole manifest old in
                          let again = settled s in
                          Err why))
-  in match turn with
-     | Ok r -> r
-     | Err why -> Err why
+  in match turn with | Ok r -> r | Err why -> Err why
 
 -- The prompt's package resolved -- what it depends on fetched, and
 -- `Meadow.lock` written, by the dependency machinery every build uses --
@@ -1376,7 +1383,8 @@ fun settled (s : Session) =
       match rebuilt s with
       | Err why -> Err "the build could not be run: ${why}"
       | Ok (code, out, err) ->
-          if code == 0 then Ok () else Err "the packages did not build:\n${lastLines (out ++ err) 12}"
+          if code == 0 then Ok ()
+          else Err "the packages did not build:\n${lastLines (out ++ err) 12}"
 
 -- The package at `home` resolved by the back end's `__resolve`, in a run of
 -- this program of its own, so that what it says while fetching does not
@@ -1398,7 +1406,8 @@ fun fetchedDeps (s : Session) = Org.depsOf (manifestAt s.home)
 fun depsListed (s : Session) =
   let ready = baseLoaded s in
   let ds = fetchedDeps s in
-  if V.isEmpty ds then "(no packages yet: `use` one of meadow-lang's, as `use Semver`, and it is fetched)"
+  if V.isEmpty ds then
+    "(no packages yet: `use` one of meadow-lang's, as `use Semver`, and it is fetched)"
   else
     let width = V.foldl (\w (d : Dep) -> max w (S.charLength d.name)) 0 ds in
     S.join
@@ -1428,7 +1437,8 @@ fun updated (s : Session) (rest : String) =
       if not (Org.fetchOn ()) then "(fetching from meadow-lang is off: `MEADOW_REPL_FETCH=0`)"
       else
         let targets = V.filter (\(d : Dep) -> S.isEmpty name or d.name == name) (fetchedDeps s) in
-        if V.isEmpty targets then "(no packages yet: `use` one of meadow-lang's, as `use Semver`, and it is fetched)"
+        if V.isEmpty targets then
+          "(no packages yet: `use` one of meadow-lang's, as `use Semver`, and it is fetched)"
         else
           let looked = V.map (\(d : Dep) -> (d, lookedUpAgain d)) targets in
           let failures =
@@ -1441,41 +1451,41 @@ fun updated (s : Session) (rest : String) =
                 | ((d : Dep), Ok pin) -> if samePin pin d.pin then [] else [(d, pin)]
                 | _ -> [])
               looked
-          in
-          if V.isEmpty moves then
-            S.join
-              "\n"
-              (V.pushBack
-                 failures
-                 (if V.isEmpty failures then
-                    (if S.isEmpty name then "(every package is at its newest release)"
-                     else
-                       "(${name} is at its newest: ${M.unwrapOr "" (M.map (\(d : Dep) -> Org.pinShown d.pin) (V.get targets 0))})")
-                  else ""))
-          else
-            let moved =
-              \text ->
-                Ok
-                  (V.foldl
-                     (\t m -> match m with | ((d : Dep), pin) -> Org.withDep t { d | pin = pin })
-                     text
-                     moves)
-            in
-            match changed s moved with
-            | Err why -> S.join "\n" (V.pushBack failures "(could not update: ${why})")
-            | Ok _ ->
-                S.join
-                  "\n"
-                  (V.concat [
-                     failures,
-                     V.map
-                       (\m ->
-                         match m with
-                         | ((d : Dep), pin) ->
-                             "updated ${d.name} ${Org.pinShown d.pin} -> ${Org.pinShown pin}")
-                       moves,
-                     forgotten s
-                   ])
+          in if V.isEmpty moves then
+               S.join
+                 "\n"
+                 (V.pushBack
+                    failures
+                    (if V.isEmpty failures then
+                       (if S.isEmpty name then "(every package is at its newest release)"
+                        else
+                          "(${name} is at its newest: ${M.unwrapOr "" (M.map (\(d : Dep) -> Org.pinShown d.pin) (V.get targets 0))})")
+                     else ""))
+             else
+               let moved =
+                 \text ->
+                   Ok
+                     (V.foldl
+                        (\t m ->
+                          match m with
+                          | ((d : Dep), pin) -> Org.withDep t { d | pin = pin })
+                        text
+                        moves)
+               in match changed s moved with
+                  | Err why -> S.join "\n" (V.pushBack failures "(could not update: ${why})")
+                  | Ok _ ->
+                      S.join
+                        "\n"
+                        (V.concat [
+                           failures,
+                           V.map
+                             (\m ->
+                               match m with
+                               | ((d : Dep), pin) ->
+                                   "updated ${d.name} ${Org.pinShown d.pin} -> ${Org.pinShown pin}")
+                             moves,
+                           forgotten s
+                         ])
 
 -- What dependency `d` is to be pinned at now: looked up where it was
 -- fetched from, if that is where meadow-lang's package of its name is.
@@ -1484,7 +1494,8 @@ fun lookedUpAgain (d : Dep) =
   | Err why -> Err why
   | Ok url ->
       if url != d.url then
-        Err "${d.name} is not from meadow-lang (it is from ${Org.shownUrl d.url}), and is left as it is"
+        Err
+          "${d.name} is not from meadow-lang (it is from ${Org.shownUrl d.url}), and is left as it is"
       else lookedUp d.name url
 
 fun samePin (a : Pin) (b : Pin) : Bool =
@@ -1639,12 +1650,7 @@ def sessionCommands =
     ("b", "", "the tour's step before", \s rest -> Reply.Said (backStep s)),
     ("try", "", "put the step's next example on the prompt", \s rest -> tryStep s),
     ("ir", "[<which>] [<name>]", "an entry in the compiler's IRs", \s rest -> shownIr s rest),
-    (
-      "deps",
-      "",
-      "the packages fetched from meadow-lang",
-      \s rest -> Reply.Said (depsListed s)
-    ),
+    ("deps", "", "the packages fetched from meadow-lang", \s rest -> Reply.Said (depsListed s)),
     (
       "update",
       "[<package>]",

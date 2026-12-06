@@ -31,7 +31,10 @@ use Std.Maybe.Maybe.*
 use Std.Result.Result.*
 use Std.Result as Res
 use Std.Path as Path
-use Std.Fs (FileMeta, readToString, writeString, rename, removeFile, createDir, createDirAll, removeDir, metadata, isDir, isFile)
+use Std.Fs (
+  FileMeta, readToString, writeString, rename, removeFile, createDir, createDirAll, removeDir,
+  metadata, isDir, isFile
+)
 use Std.Process as Proc
 use Std.Process (getEnv)
 use Std.Time (now, sleep)
@@ -48,9 +51,7 @@ use Std.Test (assertEq, assert)
   match V.get cs 0 with
   | None -> False
   | Just first ->
-      V.len cs <= 64
-        and C.isUpper first
-        and V.all (\c -> C.code c < 128 and C.isAlphaNum c) cs
+      V.len cs <= 64 and C.isUpper first and V.all (\c -> C.code c < 128 and C.isAlphaNum c) cs
 
 -- Whether the prompt may fetch: unless `MEADOW_REPL_FETCH` says not to.
 @pub fun fetchOn () =
@@ -73,7 +74,8 @@ use Std.Test (assertEq, assert)
         and isDir dir
         and isFile (Path.join dir ".meadowboot-test-org") then Ok dir
       else
-        Err "`MEADOWBOOT_TEST_ORG_DIR` is set, but names no directory of test repositories, so nothing is looked up"
+        Err
+          "`MEADOWBOOT_TEST_ORG_DIR` is set, but names no directory of test repositories, so nothing is looked up"
   | None -> Ok orgUrl
 
 fun forward (p : String) : String = S.join "/" (S.split "\\" p)
@@ -90,7 +92,10 @@ fun forward (p : String) : String = S.join "/" (S.split "\\" p)
 -- What `git ls-remote` found at a URL: its refs, each with its commit; that
 -- there is no such repository, or none that may be read; or that the host
 -- could not be reached, and why.
-@pub data Remote = Found [(String, String)] | Missing | Unreachable String
+@pub data Remote
+  = Found [(String, String)]
+  | Missing
+  | Unreachable String
 
 -- The refs of the repository at `url`, asked of git with no shell and no
 -- prompt for a password: a repository that is not there, or is private,
@@ -100,16 +105,15 @@ fun forward (p : String) : String = S.join "/" (S.split "\\" p)
   let asked =
     Proc.spawn
       (Proc.command "git"
-        |> Proc.withArgs [
-          "-c", "credential.helper=", "-c", "protocol.ext.allow=never", "-c", "core.askPass=",
-          "ls-remote", "--", url
-        ]
-        |> Proc.withEnv ("GIT_TERMINAL_PROMPT", "0")
-        |> Proc.withEnv ("GCM_INTERACTIVE", "never"))
+         |> Proc.withArgs [
+           "-c", "credential.helper=", "-c", "protocol.ext.allow=never", "-c", "core.askPass=",
+           "ls-remote", "--", url
+         ]
+         |> Proc.withEnv ("GIT_TERMINAL_PROMPT", "0")
+         |> Proc.withEnv ("GCM_INTERACTIVE", "never"))
   in match asked with
      | Err why -> Remote.Unreachable "git could not be run: ${why}"
-     | Ok (code, out, err) ->
-         if code == 0 then Remote.Found (refsIn out) else remoteFailure err
+     | Ok (code, out, err) -> if code == 0 then Remote.Found (refsIn out) else remoteFailure err
 
 -- Why `git ls-remote` failed, as one of the two things it can mean.
 @pub fun remoteFailure (err : String) : Remote =
@@ -137,7 +141,11 @@ fun firstLine (text : String) : String = V.getOr "" (S.lines (S.trim text)) 0
 -- A release a tag names, `v1.2.3` or `1.2.3`: its numbers, what follows a
 -- `-` (nothing for a release that is no pre-release), and how it is
 -- written without its `v`.
-record Release = { numbers : [Int], pre : String, written : String }
+record Release = {
+  numbers : [Int],
+  pre : String,
+  written : String
+}
 
 fun releaseOf (tag : String) : Maybe Release =
   let bare = if S.startsWith "v" tag then S.drop tag 1 else tag in
@@ -214,7 +222,11 @@ fun newestRelease (refs : [(String, String)]) : Maybe Release =
 
 -- A dependency of the scratch package: its name, its repository, and what
 -- it is pinned at.
-@pub record Dep = { name : String, url : String, pin : Pin }
+@pub record Dep = {
+  name : String,
+  url : String,
+  pin : Pin
+}
 
 -- The git dependencies a manifest's `text` names, in its order.
 @pub fun depsOf (text : String) : [Dep] =
@@ -240,7 +252,9 @@ fun depLine (d : Dep) : String =
 
 -- Where `[dependencies]` is among `lines`, and where the section ends.
 fun section (lines : [String]) : Maybe (Int, Int) =
-  match V.find (\i -> S.trim (V.getOr "" lines i) == "[dependencies]") (V.range 0 (V.len lines)) with
+  match V.find
+    (\i -> S.trim (V.getOr "" lines i) == "[dependencies]")
+    (V.range 0 (V.len lines)) with
   | None -> None
   | Just start ->
       let after = V.range (start + 1) (V.len lines) in
@@ -266,13 +280,24 @@ fun lastFilled (lines : [String]) (n : Int) : Int =
   let lines = S.lines text in
   let line = depLine d in
   match section lines with
-  | None -> joined (V.concat [V.take lines (lastFilled lines (V.len lines)), ["", "[dependencies]", line]])
+  | None ->
+      joined
+        (V.concat [V.take lines (lastFilled lines (V.len lines)), ["", "[dependencies]", line]])
   | Just (start, stop) ->
       (match V.find (\i -> names d.name (V.getOr "" lines i)) (V.range (start + 1) stop) with
        | Just i -> joined (V.concat [V.take lines i, [line], V.drop lines (i + 1)])
        | None ->
            (let at = lastFilled (V.take lines stop) stop in
             joined (V.concat [V.take lines at, [line], V.drop lines at])))
+
+-- The manifest `text` with its package named `Repl`: a scratch package
+-- made before the prompt fetched anything was named `repl`, which the
+-- dependency machinery refuses, a package being named as a module is.
+@pub fun namedRepl (text : String) : String =
+  if not (V.any (\l -> S.trim l == "name = \"repl\"") (S.lines text)) then text
+  else
+    joined
+      (V.map (\l -> if S.trim l == "name = \"repl\"" then "name = \"Repl\"" else l) (S.lines text))
 
 -- The manifest `text` without dependency `name`.
 @pub fun withoutDep (text : String) (name : String) : String =
@@ -313,8 +338,7 @@ fun lastFilled (lines : [String]) (n : Int) : Int =
     (let r = act () in
      let u = removeDir lock in
      Ok r)
-  else
-    Err "another prompt is changing its packages: try again when it has finished"
+  else Err "another prompt is changing its packages: try again when it has finished"
 
 fun taken (lock : String) (tries : Int) =
   match createDir lock with
@@ -360,28 +384,40 @@ fun stale (lock : String) =
 @test fun theNewestReleaseIsChosen () =
   let refs =
     [
-      ("HEAD", "aaa"), ("refs/heads/master", "aaa"), ("refs/tags/v0.1.0", "b1"),
-      ("refs/tags/v0.2.0", "b2"), ("refs/tags/v0.2.0^{}", "b2c"), ("refs/tags/v0.10.0", "b3"),
-      ("refs/tags/v1.0.0-rc1", "b4"), ("refs/tags/nightly", "b5")
+      ("HEAD", "aaa"),
+      ("refs/heads/master", "aaa"),
+      ("refs/tags/v0.1.0", "b1"),
+      ("refs/tags/v0.2.0", "b2"),
+      ("refs/tags/v0.2.0^{}", "b2c"),
+      ("refs/tags/v0.10.0", "b3"),
+      ("refs/tags/v1.0.0-rc1", "b4"),
+      ("refs/tags/nightly", "b5")
     ]
-  in assertEq (M.map pinShown (pinFor refs)) (Just "0.10.0") "by number, not by text, and no pre-release"
+  in assertEq
+       (M.map pinShown (pinFor refs))
+       (Just "0.10.0")
+       "by number, not by text, and no pre-release"
 
 @test fun aRepositoryWithNoReleasesIsPinnedAtItsCommit () =
   assertEq
-    (M.map pinShown (pinFor [("HEAD", "0123456789abcdef"), ("refs/heads/master", "0123456789abcdef")]))
+    (M.map
+       pinShown
+       (pinFor [("HEAD", "0123456789abcdef"), ("refs/heads/master", "0123456789abcdef")]))
     (Just "012345678")
     "the default branch's commit"
 
 @test fun lsRemoteSaysWhetherItWasThere () =
   let a =
     assertEq
-      (match remoteFailure "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n" with
+      (match remoteFailure
+         "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n" with
        | Remote.Missing -> True
        | _ -> False)
       True
       "a password asked for: no such repository"
   in assertEq
-       (match remoteFailure "fatal: unable to access 'https://github.com/meadow-lang/X/': Could not resolve host: github.com\n" with
+       (match remoteFailure
+          "fatal: unable to access 'https://github.com/meadow-lang/X/': Could not resolve host: github.com\n" with
         | Remote.Unreachable _ -> True
         | _ -> False)
        True
@@ -389,19 +425,44 @@ fun stale (lock : String) =
 
 @test fun aDependencyIsWrittenAndTakenOut () =
   let base = "[package]\nname = \"repl\"\nversion = \"0.1.0\"\n" in
-  let one = withDep base (Dep { name = "Semver", url = "https://github.com/meadow-lang/Semver", pin = Pin.AtVersion "0.2.1" }) in
+  let one =
+    withDep
+      base
+      (Dep {
+         name = "Semver",
+         url = "https://github.com/meadow-lang/Semver",
+         pin = Pin.AtVersion "0.2.1"
+       })
+  in
   let a =
     assertEq
       one
       "[package]\nname = \"repl\"\nversion = \"0.1.0\"\n\n[dependencies]\nSemver = { git = \"https://github.com/meadow-lang/Semver\", version = \"0.2.1\" }\n"
       "a section made"
   in
-  let two = withDep one (Dep { name = "Hex", url = "https://github.com/meadow-lang/Hex", pin = Pin.AtRev "abc" }) in
-  let b = assertEq (V.map (\(d : Dep) -> d.name) (depsOf two)) ["Semver", "Hex"] "joined at its end" in
-  let moved = withDep two (Dep { name = "Semver", url = "https://github.com/meadow-lang/Semver", pin = Pin.AtVersion "0.3.0" }) in
+  let two =
+    withDep
+      one
+      (Dep { name = "Hex", url = "https://github.com/meadow-lang/Hex", pin = Pin.AtRev "abc" })
+  in
+  let b =
+    assertEq (V.map (\(d : Dep) -> d.name) (depsOf two)) ["Semver", "Hex"] "joined at its end"
+  in
+  let moved =
+    withDep
+      two
+      (Dep {
+         name = "Semver",
+         url = "https://github.com/meadow-lang/Semver",
+         pin = Pin.AtVersion "0.3.0"
+       })
+  in
   let c =
     assertEq
       (V.map (\(d : Dep) -> pinShown d.pin) (depsOf moved))
       ["0.3.0", "abc"]
       "replaced where it was"
-  in assertEq (withoutDep (withoutDep moved "Semver") "Hex") (S.join "" [base, "\n[dependencies]\n"]) "taken out"
+  in assertEq
+       (withoutDep (withoutDep moved "Semver") "Hex")
+       (S.join "" [base, "\n[dependencies]\n"])
+       "taken out"
