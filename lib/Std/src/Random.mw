@@ -155,7 +155,10 @@ fun swapAt v i j =
 -- a test of code that makes keys repeatable, say. Whoever installs such a
 -- handler takes over its security: what the handler answers is what every
 -- `secureBytes` under it gets, whatever it calls itself. Never handle it
--- outside a test.
+-- outside a test: the compiler warns of a handler outside one in the package
+-- being built, and refuses one in a dependency. `@handlesEntropy` on the
+-- declaration says such a handler is meant. This module is not checked: it
+-- declares the effect, and its own handlers answer only its tests.
 --
 -- `secureToken`, `secureInt` and `secureBetween` hold what comes back to the
 -- count they asked for, and stop the program with `Std.Exn.abort` if a

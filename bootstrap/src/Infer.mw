@@ -650,12 +650,14 @@ type Evs = [Evidence]
 data Mode = Local | Top | Member [(Int, Type)]
 
 -- A handler clause's: what its operation takes and answers, what the whole
--- `handle` answers, and what escapes it.
+-- `handle` answers, and what escapes it; and the effect it answers, by its
+-- canonical name ("" where none is known).
 record ClauseTys = {
   arg : Type,
   ret : Type,
   result : Type,
-  outside : Type
+  outside : Type,
+  answers : String
 }
 
 -- What `infer` carries down the tree. `i` is inference's state and `here`
@@ -823,9 +825,18 @@ pass! {
                   arg = fresh cx.i.ar,
                   ret = fresh cx.i.ar,
                   result = fresh cx.i.ar,
-                  outside = freshEffect cx.i.ar
+                  outside = freshEffect cx.i.ar,
+                  answers = ""
                 })
                cx.clause
+           in
+           -- The clause starts at its operation's name, where it is said to be.
+           let h =
+             (if S.isEmpty tys.answers then ()
+              else
+                stSetRef
+                  cx.i.handled
+                  (V.pushBack (stGetRef cx.i.handled) (cx.here.m, metaStart here, tys.answers)))
            in
            let p = param (binding cx) in
            let u = unifyAt cx.i (typInferringPat p) tys.arg in
@@ -1491,11 +1502,10 @@ fun handleParts (cx : Cx s) (src : HirArena) out body (arms : [HirHArm]) (ret : 
           (match found with
            | Just (o, ps) -> (substBound o.arg ps, substBound o.ret ps)
            | None -> (fresh i.ar, fresh i.ar))
-        in inferHArm
-             src
-             out
-             { pl | clause = Just (ClauseTys { arg = fst tys, ret = snd tys, result, outside }) }
-             h)
+        in
+        let answers = M.unwrapOr "" (V.getOr None armEffects k) in
+        let clause = ClauseTys { arg = fst tys, ret = snd tys, result, outside, answers } in
+        inferHArm src out { pl | clause = Just clause } h)
       (V.range 0 (V.len arms))
   in
   let r = M.map (\rt -> inferRet src out { pl | back = Just (bodyTy, result) } rt) ret in
@@ -2604,6 +2614,9 @@ fun inferImpl
   -- Where each of those is: the module, and the byte it starts at (-1 for
   -- what is of no one place).
   saidAt : [(Int, Int)],
+  -- Every handler clause: its module, the byte its operation's name starts
+  -- at, and the effect it answers, by its canonical name.
+  handled : [(Int, Int, String)],
   -- What each binding of the unit that was generalized came to -- every one
   -- at the top, and each `let` that was -- as `meadow build --types` writes
   -- it: what the language server shows of one.
@@ -2817,6 +2830,7 @@ fun everything (asked : Wants) : Bool =
       problems = ofMain,
       said = stGetRef i.errors,
       saidAt = stGetRef i.errorsAt,
+      handled = stGetRef i.handled,
       general,
       monos =
         if not all then H.empty
@@ -3121,6 +3135,7 @@ fun newInf (r : Renamed) : Inf s ! { St s | e } =
     errors = stNewRef [],
     at = stNewRef (0 - 1, 0 - 1),
     errorsAt = stNewRef [],
+    handled = stNewRef [],
     runSt = M.unwrapOr (0 - 1) (M.map snd (V.find (\p -> fst p == "runSt") r.prims)),
     stLevels = stNewRef [],
     entries = entriesOf r,

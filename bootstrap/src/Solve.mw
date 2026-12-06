@@ -355,6 +355,11 @@ use Sol.*
   -- for none), as `Infer.placed` marks it; and where each of `errors` was.
   at : StRef s (Int, Int),
   errorsAt : StRef s [(Int, Int)],
+  -- Every handler clause, where it is -- the module, and the byte its
+  -- operation's name starts at -- with the effect it answers, by its
+  -- canonical name: what says a handler of `Std.Random.Entropy`, however a
+  -- `use` named it.
+  handled : StRef s [(Int, Int, String)],
   runSt : Int,
   stLevels : StRef s [Int],
   entries : [Int],

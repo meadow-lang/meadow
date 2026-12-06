@@ -238,6 +238,24 @@ last release is under _Unreleased_.
   different number of bytes than they asked for. A negative count, or one past
   a mebibyte, stops the program, as does an operating system that cannot
   answer: a program that asked for a secret does not carry on without one.
+- A handler of `Std.Random.Entropy` outside a test is said: a warning where
+  it is in the package being built, and an error where it is in a package
+  that package depends on. Whatever such a handler answers is what every
+  `secureBytes`, `secureToken`, `secureInt` and `secureBetween` beneath it
+  gets, so one handler can make every key and token under it predictable,
+  and a dependency could do that to the code that calls it without anyone
+  who builds it ever seeing a warning. Tests are exempt, since that is how a
+  test gets repeatable bytes: a `@test` function, a declaration under
+  `@cfg(test)`, and everything in a module declared `@cfg(test) mod`. Where
+  handling it is meant, a deterministic simulation say, `@handlesEntropy` on
+  the declaration that handles it says so, and nothing is said of it. The
+  effect is recognised by what it is, not by how it is spelled: a `use`
+  that renames or re-exports it is still caught, and another effect with an
+  operation called `secureBytes` is not. The standard library, which
+  declares `Entropy` and handles it only for its own tests, is not checked,
+  and the runtimes answer it without any handler. The Rust compiler and
+  MeadowBoot say it in the same words, and a dependency read back from the
+  incremental cache is refused again.
 - `meadowup vscode [meadow|idyll] [--theme]` sets up VS Code for a language:
   its toolchain, which has the language server in it, if it is not installed,
   then the extension from the release that toolchain came from (or the

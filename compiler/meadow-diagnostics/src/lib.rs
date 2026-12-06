@@ -65,26 +65,38 @@ pub fn build_report_with<'src>(
     diag: Diagnostic,
     colour: bool,
 ) -> Report<'src, (String, Range<usize>)> {
+    build_report_as(diag, colour, false)
+}
+
+/// [`build_report_with`], as a warning where `warning`: `Warning:` for
+/// `Error:`, and the place it is about in yellow rather than red.
+fn build_report_as<'src>(
+    diag: Diagnostic,
+    colour: bool,
+    warning: bool,
+) -> Report<'src, (String, Range<usize>)> {
     let config = ariadne::Config::default()
         .with_color(colour)
         .with_index_type(ariadne::IndexType::Byte);
-    Report::build(
-        ReportKind::Error,
-        (diag.filename.clone(), Range::from(diag.label.1)),
-    )
-    .with_config(config)
-    .with_message(diag.msg)
-    .with_label(
-        Label::new((diag.filename.clone(), Range::from(diag.label.1)))
-            .with_message(diag.label.0)
-            .with_color(Color::Red),
-    )
-    .with_labels(diag.extra_labels.into_iter().map(|label2| {
-        Label::new((diag.filename.clone(), Range::from(label2.1)))
-            .with_message(label2.0)
-            .with_color(Color::Yellow)
-    }))
-    .finish()
+    let (kind, main) = if warning {
+        (ReportKind::Warning, Color::Yellow)
+    } else {
+        (ReportKind::Error, Color::Red)
+    };
+    Report::build(kind, (diag.filename.clone(), Range::from(diag.label.1)))
+        .with_config(config)
+        .with_message(diag.msg)
+        .with_label(
+            Label::new((diag.filename.clone(), Range::from(diag.label.1)))
+                .with_message(diag.label.0)
+                .with_color(main),
+        )
+        .with_labels(diag.extra_labels.into_iter().map(|label2| {
+            Label::new((diag.filename.clone(), Range::from(label2.1)))
+                .with_message(label2.0)
+                .with_color(Color::Yellow)
+        }))
+        .finish()
 }
 
 /// Convert a `chumsky` parse error into a [`Diagnostic`].
@@ -126,5 +138,15 @@ pub fn render(diag: &Diagnostic, text: &str, colour: bool) -> String {
     let mut out = Vec::new();
     let _ =
         build_report_with(diag.clone(), colour).write((diag.filename.clone(), source), &mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// [`render`], as a warning: what a build prints for something it goes on
+/// past.
+pub fn render_warning(diag: &Diagnostic, text: &str, colour: bool) -> String {
+    let source = ariadne::Source::from(text.to_string());
+    let mut out = Vec::new();
+    let _ = build_report_as(diag.clone(), colour, true)
+        .write((diag.filename.clone(), source), &mut out);
     String::from_utf8_lossy(&out).into_owned()
 }

@@ -4499,6 +4499,131 @@ fn meadowboot_compiles_secure_bytes_for_each_runtime() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A handler of `Std.Random.Entropy` outside a test, said by MeadowBoot as
+/// the Rust compiler says it, in the same words: a warning in the package
+/// built, an error in a dependency, nothing where `@handlesEntropy` says it
+/// is meant, in test-only code, or of an effect of another name whose
+/// operation is also called `secureBytes`. Each package is built by both
+/// compilers, which have to agree on whether it builds and on how many
+/// handlers they name. (`tests/entropy_handlers.rs` has more of the Rust
+/// compiler's.)
+#[test]
+fn a_handler_of_entropy_is_said_by_meadowboot_as_by_meadow() {
+    const SAID: &str = "this handles `Std.Random.Entropy` outside a test, so every secure \
+                        byte asked for under it is what the handler answers: say \
+                        `@handlesEntropy` on the declaration if that is meant";
+    let weak = |attr: &str| {
+        format!(
+            "use Std.Random (Entropy, secureToken)\n\n\
+             {attr}@pub fun weak (u : ()) : String =\n  \
+             handle secureToken 2 with {{ secureBytes n k -> k #[1, 2], return x -> x }}\n"
+        )
+    };
+    let app = "use Dep (weak)\n\nfun main () = println (weak ())\n";
+    let own = "use Std.Random (Entropy, secureToken)\n\n\
+               fun token () : String =\n  \
+               handle secureToken 2 with { secureBytes n k -> k #[3, 4], return x -> x }\n\n\
+               fun main () = println (token ())\n";
+    let fake = "effect Fake {\n  secureBytes : Int -> #[UInt8],\n}\n\n\
+                @pub fun weak (u : ()) : String =\n  \
+                show (arrayLen (handle secureBytes 3 with { secureBytes n k -> k #[1], return x -> x }))\n";
+    let tested = "use Std.Random (Entropy, secureToken)\nuse Std.Test (assertEq)\n\n\
+                  @cfg(test)\nmod Tests\n\n\
+                  @cfg(test)\n\
+                  fun answering (b : #[UInt8]) (u : ()) : String =\n  \
+                  handle secureToken 1 with { secureBytes n k -> k b, return x -> x }\n\n\
+                  @test fun aTest () = assertEq (answering #[9] ()) \"09\" \"nine\"\n\n\
+                  fun main () = println \"main\"\n";
+    let tests = "use Std.Random (Entropy, secureToken)\nuse Std.Test (assertEq)\n\n\
+                 fun eight (u : ()) : String =\n  \
+                 handle secureToken 1 with { secureBytes n k -> k #[8], return x -> x }\n\n\
+                 @test fun fromTests () = assertEq (eight ()) \"08\" \"eight\"\n";
+    let meant = weak("@handlesEntropy\n");
+    let plain = weak("");
+    // What is built, how, whether it builds, and how many handlers are named.
+    let cases: [(&str, Vec<(&str, &str, &str)>, &str, bool, usize); 5] = [
+        ("root", vec![("App", "Main.mw", own)], "build", true, 1),
+        (
+            "dependency",
+            vec![("Dep", "Lib.mw", &plain), ("App", "Main.mw", app)],
+            "build",
+            false,
+            1,
+        ),
+        (
+            "meant",
+            vec![("Dep", "Lib.mw", &meant), ("App", "Main.mw", app)],
+            "build",
+            true,
+            0,
+        ),
+        (
+            "fake",
+            vec![("Dep", "Lib.mw", fake), ("App", "Main.mw", app)],
+            "build",
+            true,
+            0,
+        ),
+        (
+            "tested",
+            vec![("App", "Main.mw", tested), ("App", "Tests.mw", tests)],
+            "test",
+            true,
+            0,
+        ),
+    ];
+    for (name, files, command, builds, named) in cases {
+        let root = meadow_scratch::scratch!("meadowboot-entropy-{name}-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&root);
+        for (pkg, file, text) in &files {
+            let dir = root.join(pkg);
+            std::fs::create_dir_all(dir.join("src")).expect("a package directory");
+            let deps = if *pkg == "App" && files.iter().any(|f| f.0 == "Dep") {
+                "\n[dependencies]\nDep = { path = \"../Dep\" }\n"
+            } else {
+                ""
+            };
+            std::fs::write(
+                dir.join("Meadow.toml"),
+                format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\n{deps}"),
+            )
+            .expect("a manifest");
+            std::fs::write(dir.join("src").join(file), text).expect("a source file");
+        }
+        let app = root.join("App");
+        let rust = plain_command(meadow())
+            .env("NO_COLOR", "1")
+            .args([command, "--offline"])
+            .arg(&app)
+            .output()
+            .expect("meadow runs");
+        let ours = plain_command(meadowboot_exe())
+            .env("NO_COLOR", "1")
+            .args([command, "--offline"])
+            .arg(&app)
+            .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
+            .env("MEADOW", meadow())
+            .env_remove("MEADOWBOOT_EXPANSIONS")
+            .output()
+            .expect("MeadowBoot runs");
+        let _ = std::fs::remove_dir_all(&root);
+        for (who, out) in [("meadow", &rust), ("MeadowBoot", &ours)] {
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.status.success(), builds, "{name}, {who}: {said}");
+            assert_eq!(said.matches(SAID).count(), named, "{name}, {who}: {said}");
+            // A build that goes on past one said a warning; one that stopped
+            // is the error, said as each compiler says why it stopped.
+            if named > 0 && builds {
+                assert!(said.contains("arning"), "{name}, {who}: {said}");
+            }
+        }
+    }
+}
+
 /// `Std.Exn.abort` compiled by MeadowBoot: the program stops where it is
 /// called, with the message alone on standard error and status 1, on Glade's
 /// JIT, its executable, Silo and MeadowBoot's own CEK machine; in a thread

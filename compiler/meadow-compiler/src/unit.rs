@@ -175,6 +175,14 @@ pub struct CompiledPackage {
     /// `compact` is. See `meadow_exhaust::compacting_wrappers`.
     #[serde(default)]
     pub compacting: Vec<(VarId, usize)>,
+    /// Each handler clause of `Std.Random.Entropy` outside a test that
+    /// `@handlesEntropy` does not allow: its file, and where it names the
+    /// operation (`meadow_rename::ENTROPY`). Kept rather than said, because
+    /// whether it is a warning or an error is not this package's to know: a
+    /// warning where the package is the one being built, an error where it is
+    /// a dependency. A build read back from the cache says them again.
+    #[serde(default)]
+    pub entropy_handlers: Vec<(String, crate::span::Span)>,
 }
 
 /// A `@test` function, and the module it is declared in.
@@ -501,6 +509,9 @@ fn compile_unit_inner(
         }
     }
     modules.retain(|m| !dropped.iter().any(|d| m.path.starts_with(d)));
+    // And a child its parent declares `@cfg(test) mod` is test-only, and so is
+    // everything below it: there, as in a `@test`, `Entropy` may be handled.
+    let test_only = test_modules(&modules);
     let snapshot = focus.as_ref().map(|_| crate::focus::snapshot(&modules));
     // Macros: read from every module of the unit, then expanded in each.
     let (macros, bindings, expansions) =
@@ -629,6 +640,7 @@ fn compile_unit_inner(
             let here = module_filename(&filename, m.source);
             resolver.set_filename(here.clone());
             resolver.enter_module(&m.path);
+            resolver.set_test_module(test_only.iter().any(|t| m.path.starts_with(t)));
             // The modules under this one qualify by the path from here, as
             // Rust's do: after `mod Core`, `Core.name`, and `Core.Expr.name`
             // for a module `Expr` inside it. A `use … as Core` written here
@@ -682,6 +694,7 @@ fn compile_unit_inner(
     let order = scc::module_order(typed.iter().map(|m| m.hir.value()), &overloads);
     typed = permute(typed, &order);
     diags.extend(resolver.take_errors());
+    let entropy_handlers = resolver.take_entropy_handlers();
 
     // The entry point, from the root module alone: a `main` in a submodule is
     // an ordinary function that happens to be called `main`. Found before
@@ -1077,6 +1090,7 @@ fn compile_unit_inner(
             prelude_exports: None,
             package: false,
             compacting: own_compacting,
+            entropy_handlers,
         },
         diags,
     )
@@ -1177,6 +1191,25 @@ fn declared_mods(module: &ast::Module) -> std::collections::BTreeSet<InternedStr
             }
         })
         .collect()
+}
+
+/// The paths of the modules a parent declares `@cfg(test) mod`: each, and
+/// everything under it, is compiled only by `meadow test`.
+fn test_modules(modules: &[AstModule]) -> Vec<Vec<InternedString>> {
+    let mut out = Vec::new();
+    for m in modules {
+        for d in &m.ast.value().decls {
+            if let ast::Decl::Attributed(attrs, inner) = d.value()
+                && let ast::Decl::Mod(name) = inner.value()
+                && attrs.iter().any(rename::is_cfg_test)
+            {
+                let mut child = m.path.clone();
+                child.push(*name.value());
+                out.push(child);
+            }
+        }
+    }
+    out
 }
 
 /// Record which module each top-level binding lives in.

@@ -224,7 +224,61 @@ pub struct Resolver {
     /// by name. What a name a built-in derive wrote means (see
     /// [`ast::hygiene::PRELUDE`]).
     prelude: HashMap<InternedString, VarId>,
+    /// Whether the module being resolved is test-only: under a `@cfg(test)
+    /// mod`, which only `meadow test` compiles.
+    test_module: bool,
+    /// Whether the declaration being resolved may handle `Entropy`: a test, a
+    /// declaration only a test build has, or one marked `@handlesEntropy`.
+    entropy_allowed: bool,
+    /// Every clause that answers `Std.Random.Entropy` where nothing allows
+    /// it: the file, and the operation's name -- see [`ENTROPY`].
+    entropy_handlers: Vec<(String, Span)>,
     errors: Vec<Diagnostic>,
+}
+
+/// The standard library's secure random bytes, by its canonical name: what a
+/// handler is checked against, so that the effect is caught whatever a `use`
+/// called it, and an effect of another name with an operation called
+/// `secureBytes` is not.
+///
+/// A handler of it decides what every `secureBytes` beneath it answers, and
+/// whatever it answers is what keys, tokens and nonces are made of. So one
+/// outside a test is said: a warning in the package being built, and an
+/// error in a package it depends on, where the person building would never
+/// see a warning, and never chose to have their secrets made predictable.
+/// `@handlesEntropy` on the declaration says it is meant.
+pub const ENTROPY: &str = "Std.Random.Entropy";
+
+/// What is said of a handler of [`ENTROPY`] outside a test, in both front
+/// ends.
+pub const ENTROPY_MESSAGE: &str = "this handles `Std.Random.Entropy` outside a test, so every \
+     secure byte asked for under it is what the handler answers: say `@handlesEntropy` on the \
+     declaration if that is meant";
+
+/// What is said of a handler of [`ENTROPY`] at `span` of `file`.
+pub fn entropy_diagnostic(file: &str, span: Span) -> Diagnostic {
+    Diagnostic::new(
+        ENTROPY_MESSAGE.to_string(),
+        file.to_string(),
+        ("handled here".to_string(), span),
+        vec![],
+    )
+}
+
+/// Whether `attrs` let a declaration handle [`ENTROPY`]: `@test`,
+/// `@cfg(test)` -- what only a test build has -- or `@handlesEntropy`.
+fn allows_entropy(attrs: &[ast::Attr]) -> bool {
+    attrs.iter().any(|a| match &**a.name.value() {
+        "test" | "handlesEntropy" => true,
+        "cfg" => is_cfg_test(a),
+        _ => false,
+    })
+}
+
+/// Whether `a` is `@cfg(test)`: what is compiled only by `meadow test`.
+pub fn is_cfg_test(a: &ast::Attr) -> bool {
+    &**a.name.value() == "cfg"
+        && matches!(a.meta.as_slice(), [ast::Meta::Word(w)] if &**w.value() == "test")
 }
 
 /// Constructors that are always available (see `infer::ctor_type` / `core`). The
@@ -670,6 +724,9 @@ impl Resolver {
             use_aliases: HashMap::new(),
             fixities: HashMap::new(),
             prelude: HashMap::new(),
+            test_module: false,
+            entropy_allowed: false,
+            entropy_handlers: Vec::new(),
             errors: Vec::new(),
         }
     }
@@ -1510,6 +1567,20 @@ impl Resolver {
 
     pub fn take_errors(&mut self) -> Vec<Diagnostic> {
         std::mem::take(&mut self.errors)
+    }
+
+    /// Whether the modules resolved from here on are test-only: under a
+    /// `@cfg(test) mod`, where every declaration may handle `Entropy`.
+    pub fn set_test_module(&mut self, test: bool) {
+        self.test_module = test;
+    }
+
+    /// Every handler clause of [`ENTROPY`] resolved so far that nothing
+    /// allowed: its file, and its operation's name. The build says each with
+    /// [`entropy_diagnostic`], as a warning or an error as the package is the
+    /// one being built or a dependency of it.
+    pub fn take_entropy_handlers(&mut self) -> Vec<(String, Span)> {
+        std::mem::take(&mut self.entropy_handlers)
     }
 
     // --- declaration pre-pass ------------------------------------------------
@@ -2491,7 +2562,12 @@ impl Resolver {
         // ever the other half of one (see `meadow_parser`). So `@pub` written
         // in front of `fun f : T` reaches the clauses under it, which is where
         // it means something.
+        let allowed = std::mem::replace(
+            &mut self.entropy_allowed,
+            self.test_module || allows_entropy(attrs),
+        );
         let hir = self.resolve_bare_decl(base);
+        self.entropy_allowed = allowed;
         if vis == Vis::Exported {
             self.mark_pub(&hir);
         }
@@ -4067,6 +4143,13 @@ impl Resolver {
                             );
                             InternedString::default()
                         });
+                        // The standard library declares `Entropy`, and its
+                        // own handlers are what its tests answer with.
+                        let in_std = self.package.is_some_and(|p| &*p == "Std");
+                        if &*effect == ENTROPY && !self.entropy_allowed && !in_std {
+                            self.entropy_handlers
+                                .push((self.filename.clone(), arm.op.span));
+                        }
                         let mark = self.mark();
                         let rparam = self.resolve_pat(&arm.param);
                         let rid = self.bind(*arm.resume.value());

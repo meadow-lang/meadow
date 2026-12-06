@@ -191,6 +191,17 @@ pub fn diagnostic(d: &meadow_compiler::diagnostics::Diagnostic) {
     }
 }
 
+/// [`diagnostic`], for something the build goes on past: a warning.
+pub fn warning_diagnostic(d: &meadow_compiler::diagnostics::Diagnostic) {
+    match std::fs::read_to_string(&d.filename) {
+        Ok(text) if (d.label.1.end as usize) <= text.len() => {
+            let rendered = meadow_compiler::diagnostics::render_warning(d, &text, colour());
+            above_bar(rendered.trim_end());
+        }
+        _ => warning(format!("{}: {}", d.filename, d.msg)),
+    }
+}
+
 /// `text` in the colour `code`, for something written to **stdout** -- a test's
 /// `ok` or `FAILED` -- and so coloured only when stdout is a terminal.
 pub fn paint(text: &str, code: &str) -> String {

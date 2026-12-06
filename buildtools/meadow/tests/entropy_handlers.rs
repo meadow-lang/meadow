@@ -1,0 +1,258 @@
+//! A handler of `Std.Random.Entropy` outside a test: a warning in the
+//! package being built, an error in a package it depends on, nothing where
+//! `@handlesEntropy` says it is meant or where it is test-only code, and
+//! nothing for an effect of another name whose operation is also called
+//! `secureBytes`.
+//!
+//! MeadowBoot says the same of the same packages: `bootstrap.rs` holds the
+//! two compilers to each other.
+
+use std::path::{Path, PathBuf};
+
+/// What both compilers say of a handler that nothing allows.
+const SAID: &str = "this handles `Std.Random.Entropy` outside a test, so every secure byte \
+                    asked for under it is what the handler answers: say `@handlesEntropy` \
+                    on the declaration if that is meant";
+
+/// Packages in a scratch directory of their own, gone when it is dropped:
+/// each `(name, dependencies, files)`, the files under `src`.
+fn packages(test: &str, packages: &[(&str, &[&str], &[(&str, &str)])]) -> meadow_scratch::Scratch {
+    let root = meadow_scratch::scratch!("meadow-entropy-{test}-{}", std::process::id());
+    let _ = std::fs::remove_dir_all(&root);
+    for (name, deps, files) in packages {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let mut manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        if !deps.is_empty() {
+            manifest.push_str("\n[dependencies]\n");
+            for d in *deps {
+                manifest.push_str(&format!("{d} = {{ path = \"../{d}\" }}\n"));
+            }
+        }
+        std::fs::write(dir.join("Meadow.toml"), manifest).unwrap();
+        for (file, text) in *files {
+            std::fs::write(dir.join("src").join(file), text).unwrap();
+        }
+    }
+    root
+}
+
+/// `meadow <command> <dir>`: whether it succeeded, and what it wrote to
+/// standard error.
+fn meadow(command: &str, dir: &Path) -> (bool, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_meadow"))
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1")
+        .arg(command)
+        .arg(dir)
+        .output()
+        .expect("the meadow binary runs");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn package_dir(root: &Path, name: &str) -> PathBuf {
+    root.join(name)
+}
+
+/// A library whose `weak` answers every secure byte with `#[1, 2]`, marked
+/// with `attr` (one line, or nothing).
+fn weak_lib(attr: &str) -> String {
+    format!(
+        "use Std.Random (secureToken)\n\n\
+         {attr}@pub fun weak (u : ()) : String =\n  \
+         handle secureToken 2 with {{ secureBytes n k -> k #[1, 2], return x -> x }}\n"
+    )
+}
+
+const APP: &str = "use Dep (weak)\n\nfun main () = println (weak ())\n";
+
+#[test]
+fn a_handler_of_entropy_in_the_package_built_is_a_warning() {
+    let root = packages(
+        "root",
+        &[(
+            "App",
+            &[],
+            &[(
+                "Main.mw",
+                "use Std.Random (secureToken)\n\n\
+                 fun token () : String =\n  \
+                 handle secureToken 2 with { secureBytes n k -> k #[3, 4], return x -> x }\n\n\
+                 fun main () = println (token ())\n",
+            )],
+        )],
+    );
+    let (ok, err) = meadow("build", &package_dir(&root, "App"));
+    assert!(ok, "the build stopped: {err}");
+    assert!(err.contains("Warning:") && err.contains(SAID), "{err}");
+    assert!(!err.contains("Error:"), "{err}");
+}
+
+#[test]
+fn a_handler_of_entropy_in_a_dependency_is_an_error() {
+    let root = packages(
+        "dependency",
+        &[
+            ("Dep", &[], &[("Lib.mw", &weak_lib(""))]),
+            ("App", &["Dep"], &[("Main.mw", APP)]),
+        ],
+    );
+    let app = package_dir(&root, "App");
+    let (ok, err) = meadow("build", &app);
+    assert!(!ok, "the build went on: {err}");
+    assert!(err.contains("Error:") && err.contains(SAID), "{err}");
+    assert!(err.contains("Lib.mw"), "said where: {err}");
+    // And again once the dependency is in the incremental cache: what it
+    // handles was kept with it, and is said again.
+    let (again, err) = meadow("build", &app);
+    assert!(!again, "the second build went on: {err}");
+    assert!(err.contains(SAID), "{err}");
+    // Built by itself, the same package is the one being built: a warning.
+    let (alone, err) = meadow("build", &package_dir(&root, "Dep"));
+    assert!(alone, "the library alone did not build: {err}");
+    assert!(err.contains("Warning:") && err.contains(SAID), "{err}");
+}
+
+#[test]
+fn handles_entropy_says_it_is_meant() {
+    let root = packages(
+        "meant",
+        &[
+            ("Dep", &[], &[("Lib.mw", &weak_lib("@handlesEntropy\n"))]),
+            (
+                "App",
+                &["Dep"],
+                &[(
+                    "Main.mw",
+                    "use Std.Random (secureInt)\nuse Dep (weak)\n\n\
+                     @handlesEntropy\n\
+                     fun replayed () : Int =\n  \
+                     handle secureInt () with { secureBytes n k -> k #[0, 0, 0, 0, 0, 0, 0, 7], return x -> x }\n\n\
+                     fun main () = println \"${weak ()} ${show (replayed ())}\"\n",
+                )],
+            ),
+        ],
+    );
+    let (ok, err) = meadow("build", &package_dir(&root, "App"));
+    assert!(ok, "{err}");
+    assert!(!err.contains("Entropy"), "{err}");
+}
+
+/// A `@test`, a declaration under `@cfg(test)`, and everything in a module
+/// declared `@cfg(test) mod` may handle it, as may a dependency's `@test`.
+#[test]
+fn a_test_may_handle_entropy() {
+    let root = packages(
+        "tests",
+        &[
+            (
+                "Dep",
+                &[],
+                &[(
+                    "Lib.mw",
+                    "use Std.Random (secureToken)\nuse Std.Test (assertEq)\n\n\
+                     @test fun repeatable () =\n  \
+                     assertEq (handle secureToken 1 with { secureBytes n k -> k #[1], return x -> x }) \"01\" \"one\"\n\n\
+                     @pub fun two (u : ()) : Int = 2\n",
+                )],
+            ),
+            (
+                "App",
+                &["Dep"],
+                &[
+                    (
+                        "Main.mw",
+                        "use Std.Random (secureToken)\nuse Std.Test (assertEq)\nuse Dep (two)\n\n\
+                         @cfg(test)\nmod Tests\n\n\
+                         @cfg(test)\n\
+                         fun answering (b : #[UInt8]) (u : ()) : String =\n  \
+                         handle secureToken 1 with { secureBytes n k -> k b, return x -> x }\n\n\
+                         @cfg(test)\n\
+                         @test fun aTest () = assertEq (answering #[9] ()) \"09\" \"nine\"\n\n\
+                         fun main () = println (show (two ()))\n",
+                    ),
+                    (
+                        "Tests.mw",
+                        "use Std.Random (secureToken)\nuse Std.Test (assertEq)\n\n\
+                         fun eight (u : ()) : String =\n  \
+                         handle secureToken 1 with { secureBytes n k -> k #[8], return x -> x }\n\n\
+                         @test fun fromTests () = assertEq (eight ()) \"08\" \"eight\"\n",
+                    ),
+                ],
+            ),
+        ],
+    );
+    let app = package_dir(&root, "App");
+    let (ok, err) = meadow("test", &app);
+    assert!(ok, "{err}");
+    assert!(!err.contains("Entropy"), "{err}");
+    let (ok, err) = meadow("build", &app);
+    assert!(ok, "{err}");
+    assert!(!err.contains("Entropy"), "{err}");
+}
+
+/// The effect is known by what it is: an effect of the package's own with an
+/// operation of the same name is not it, and `Entropy` brought through
+/// another package's re-export, or performed through a module's alias, is.
+#[test]
+fn entropy_is_known_by_what_it_is_not_how_it_is_spelled() {
+    let root = packages(
+        "spelling",
+        &[
+            (
+                "Rx",
+                &[],
+                &[(
+                    "Lib.mw",
+                    "@pub use Std.Random (Entropy, secureToken)\n\n\
+                     effect Fake {\n  secureBytes : Int -> #[UInt8],\n}\n\n\
+                     fun fake (u : ()) : #[UInt8] =\n  \
+                     handle secureBytes 3 with { secureBytes n k -> k #[1], return x -> x }\n\n\
+                     @pub fun three (u : ()) : Int = arrayLen (fake ())\n",
+                )],
+            ),
+            (
+                "App",
+                &["Rx"],
+                &[(
+                    "Main.mw",
+                    "use Rx (Entropy, secureToken, three)\nuse Std.Random as R\n\n\
+                     fun viaRx (u : ()) : String =\n  \
+                     handle secureToken 1 with { secureBytes n k -> k #[5], return x -> x }\n\n\
+                     fun viaAlias (u : ()) : Int =\n  \
+                     handle R.secureInt () with { secureBytes n k -> k #[0, 0, 0, 0, 0, 0, 0, 7], return x -> x }\n\n\
+                     fun main () = println \"${viaRx ()} ${show (viaAlias ())} ${show (three ())}\"\n",
+                )],
+            ),
+        ],
+    );
+    let (ok, err) = meadow("build", &package_dir(&root, "App"));
+    // The dependency's handler of its own `Fake` is no error.
+    assert!(ok, "{err}");
+    assert_eq!(err.matches(SAID).count(), 2, "{err}");
+    assert_eq!(err.matches("Main.mw").count(), 2, "{err}");
+    assert!(!err.contains("Lib.mw"), "{err}");
+}
+
+/// The standard library declares `Entropy` and handles it for its own
+/// tests: building anything with it says nothing of that.
+#[test]
+fn the_standard_library_says_nothing_of_its_own_handlers() {
+    let root = packages(
+        "std",
+        &[(
+            "App",
+            &[],
+            &[(
+                "Main.mw",
+                "use Std.Random (secureToken)\n\nfun main () = println (secureToken 4)\n",
+            )],
+        )],
+    );
+    let (ok, err) = meadow("build", &package_dir(&root, "App"));
+    assert!(ok, "{err}");
+    assert!(!err.contains("Entropy"), "{err}");
+}

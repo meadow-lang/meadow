@@ -545,6 +545,21 @@ pub(crate) fn compile_graph(
                 cp
             }
         };
+        // A handler of `Std.Random.Entropy` outside a test decides what every
+        // secret beneath it is made of. The package being built is told, and
+        // goes on; a dependency is refused, since whoever builds it never sees
+        // its warnings and never chose to have their keys made predictable.
+        // Said here, of a package read back from the cache too, because the
+        // same package can be either from one build to the next.
+        let root = graph.roots().contains(&pid);
+        for (file, span) in &cp.entropy_handlers {
+            let d = meadow_compiler::rename::entropy_diagnostic(file, *span);
+            if root {
+                status::warning_diagnostic(&d);
+            } else {
+                diagnostics.push(d);
+            }
+        }
         fingerprints[pid] = fingerprint;
         floor = incremental::align(floor.max(cp.vars.end));
         packages[pid] = Some(cp);

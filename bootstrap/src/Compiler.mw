@@ -24,7 +24,7 @@ use Lingua.Green (Green)
 use Lingua.Red as R
 use Lingua.Diagnostic (Diagnostic, collect, whereAt, message)
 use MeadowBoot.Paint (drawnForErr, warningLine)
-use Lingua.Lang (metaStart)
+use Lingua.Lang (metaStart, metaEnd)
 use MeadowBoot.Syntax
 use MeadowBoot.Parse (checkedTree)
 use MeadowBoot.Channel (attributesSaid)
@@ -32,7 +32,7 @@ use MeadowBoot.Fixity (Fixity, Grouped, declare, grouped)
 use MeadowBoot.Unit (
   dependenciesOf, unitFilesOf, manifestOf, packageName, dependencyNames, embedsIn, beside
 )
-use MeadowBoot.Lower (lowered, loweredWith, Request, Cfg, shownCfg)
+use MeadowBoot.Lower (lowered, loweredWith, Request, Cfg, shownCfg, testModsOf)
 use MeadowBoot.Expand (
   Binding, MacroFun, Dep, Batch, scopeOf, procFor, visOf, writeRound, readAnswers
 )
@@ -43,8 +43,8 @@ use MeadowBoot.Rules as Ru
 use MeadowBoot.Rules (Tok)
 use Std.Process as Proc
 use MeadowBoot.Ast (
-  AstProgram, AstAttr, AstDecl, AstDeclKind, AstBindKind, kindAstDecl, kindAstBind, astDeclBindBind,
-  astBindFunName, astAttrName, astAttrArgs, astNameText
+  AstProgram, AstArena, AstAttr, AstDecl, AstDeclKind, AstBindKind, kindAstDecl, kindAstBind,
+  astDeclBindBind, astBindFunName, astAttrName, astAttrArgs, astAttrMetas, astNameText, metaAstDecl
 )
 use MeadowBoot.Rename (mentionsOf, Binder)
 use MeadowBoot.Scopes (
@@ -244,6 +244,9 @@ database! {
              False
              False
              False
+             False
+             []
+             (\x -> ())
              (\x -> ()))
     -- The same with no entry: every definition of the unit, for whoever runs
     -- one of them -- a macro -- rather than the unit.
@@ -272,6 +275,9 @@ database! {
              False
              False
              False
+             False
+             []
+             (\x -> ())
              (\x -> ()))
 }
 
@@ -511,7 +517,9 @@ fun studying db (imported : [Interface]) (homes : [String]) (clk : Clock) =
 -- lowered with, and its declarations of Cut as text. Unless it is to `keep`
 -- them, a method asked of a dictionary in plain sight is the method
 -- (`Dictionaries`); and if it `inlines`, a call of a small function is the
--- function's body (`Inline`).
+-- function's body (`Inline`). A handler of `Std.Random.Entropy` outside a
+-- test is wrong where the unit is a `dependency`, and otherwise said to
+-- `warn`.
 fun checkedOf
     (cfg : Cfg)
     (dir : String)
@@ -528,6 +536,9 @@ fun checkedOf
     (checked : Bool)
     (strict : Bool)
     (positions : Bool)
+    (dependency : Bool)
+    (testMods : [[String]])
+    (warn : String -> () ! e)
     (mark : String -> () ! e)
     : ([Export], Bool, TypeEnv, Maybe (CoreProgram, Linked, Object), [String]) ! e =
   let m0 = mark "start" in
@@ -774,8 +785,42 @@ fun checkedOf
               else [])
             r.exports
       in
+      -- Each clause that answers the standard library's `Entropy` outside a
+      -- test, where it is: whatever it answers is what every secret made
+      -- under it is made of. The standard library is not asked: it declares
+      -- the effect, and handles it only for its tests.
+      let entropy =
+        if not checked or pkg == "Std" then []
+        else
+          V.concatMap
+            (\x ->
+              match x with
+              | (m, at, answers) ->
+                  if answers != entropyEffect then []
+                  else
+                    (match moduleFile r m with
+                     | Just file ->
+                         (match V.find (\s -> fileOf (snd s) == file) sources with
+                          | Just (_, src) ->
+                              if entropyAllowed testMods src at then []
+                              else
+                                ["${file}:${placeIn (M.unwrapOr "" (H.lookup file texts)) at}: ${entropyMessage}"]
+                          | None -> [])
+                     | None -> []))
+            done.handled
+      in
+      -- The unit being built is told and goes on; a dependency is refused.
+      let warned = if dependency then () else V.foldl (\u w -> warn w) () entropy in
       let problems =
-        if checked then V.concat [undefined, unqualified, twice, placedSaid, unmatched]
+        if checked then
+          V.concat [
+            undefined,
+            unqualified,
+            twice,
+            placedSaid,
+            unmatched,
+            if dependency then entropy else []
+          ]
         else done.problems
       in
       let program = isProgram r.exports in
@@ -1285,6 +1330,66 @@ fun placeIn (text : String) (offset : Int) : String =
     (let before = S.split "\n" (stringSlice text 0 offset) in
      let line = V.getOr "" before (V.len before - 1) in
      "${show (V.len before)}:${show (stringByteLength line + 1)}")
+
+-- --- handlers of `Entropy` ---------------------------------------------------
+--
+-- A handler of the standard library's `Entropy` decides what every
+-- `secureBytes` beneath it answers, and so what every key, token and nonce
+-- made there is made of. One outside a test is said, as the Rust compiler
+-- says it (`meadow_rename::ENTROPY`): a warning in the unit being built, and
+-- an error in one it depends on, whose warnings whoever builds never sees.
+-- `@handlesEntropy` on the declaration says it is meant.
+
+-- The effect, by its canonical name: caught however a `use` named it, and an
+-- effect of another name with an operation `secureBytes` is not it.
+def entropyEffect : String = "Std.Random.Entropy"
+
+-- What is said of a handler of it, word for word the Rust compiler's.
+def entropyMessage : String =
+  "this handles `Std.Random.Entropy` outside a test, so every secure byte asked for under it is what the handler answers: say `@handlesEntropy` on the declaration if that is meant"
+
+-- Whether a handler at byte `at` of module `src` may answer `Entropy`: it is
+-- in a test-only module -- one of `testMods`, each a module some parent
+-- declares `@cfg(test) mod`, or under one -- or in a declaration that is a
+-- test, that only a test build has, or that says `@handlesEntropy`.
+fun entropyAllowed (testMods : [[String]]) (src : Source) (at : Int) : Bool =
+  V.any (\t -> V.take src.path (V.len t) == t) testMods
+    or (match src.ast with
+     | AstProgram a _ ->
+         V.any
+           (\x ->
+             match x with
+             | (attrs, d) ->
+                 (let m = metaAstDecl a d in
+                  metaStart m <= at and at < metaEnd m and allowsEntropy a attrs))
+           (declsOf src))
+
+fun allowsEntropy (a : AstArena) (attrs : [AstAttr]) : Bool =
+  V.any
+    (\at ->
+      let n = astNameText a (astAttrName a at) in
+      n == "test" or n == "handlesEntropy" or cfgTest a at)
+    attrs
+
+-- The test-only modules of unit `u`, by path: each a module of `sources`
+-- declares `@cfg(test) mod`, read from its grouped tree in `groups`, since a
+-- build that is not a test's has left the declaration out of its syntax.
+-- (The standard library is never asked, so its paths are not told apart.)
+fun testModulesOf (u : Given Interface) (sources : [(String, String)]) groups : [[String]] =
+  let src = Path.join (unitDir u) "src" in
+  V.concatMap
+    (\i ->
+      match (V.get sources i, V.get groups i) with
+      | (Just (path, _), Just (Just (g, _))) ->
+          V.map (\n -> V.pushBack (modulePath False src path) n) (testModsOf g)
+      | _ -> [])
+    (V.range 0 (V.len sources))
+
+-- Whether `at` is `@cfg(test)`: what only `meadow test` compiles.
+fun cfgTest (a : AstArena) (at : AstAttr) : Bool =
+  astNameText a (astAttrName a at) == "cfg"
+    and V.len (astAttrMetas a at) == 1
+    and V.map (\n -> astNameText a n) (astAttrArgs a at) == ["test"]
 
 -- The representations a value crosses into C as: numbers of each width,
 -- and `()` for `void`.
@@ -1901,6 +2006,11 @@ fun enteredChecked
        True
        False
        False
+       -- An entry is what was typed at a prompt: no package's, and so
+       -- nobody's dependency, and what it handles is its own business.
+       False
+       []
+       (\w -> ())
        (\x -> T.lap clk (T.passOf x)) with
      | (exports, anyVis, types, made, problems) ->
          Entered {
@@ -1974,6 +2084,9 @@ make! {
       checked : Bool =
         True
           "stop a build at whatever is wrong with a unit -- a name nothing binds, types that do not agree -- where it otherwise stops only at a `main` that is not one"
+      dependency : Bool =
+        False
+          "whether the unit is a dependency of the one asked for, where a handler of `Std.Random.Entropy` outside a test stops the build rather than being warned of: pinned for each unit, as `test` is"
       entry : Maybe String =
         None
           "a value at the root the program answers, in place of `result` or of running `main`"
@@ -2051,12 +2164,16 @@ fun cfgOf (o : UnitsOptions) : Cfg =
 -- `@cfg(test)` holds only in the unit the build was asked for, so a library
 -- whose tests stopped compiling does not break what depends on it. The
 -- standard library is that unit only when it is built by itself, which is
--- how `meadow test --std` runs its tests.
+-- how `meadow test --std` runs its tests. Every other unit than the one asked
+-- for is a `dependency`, where a handler of `Std.Random.Entropy` outside a
+-- test is an error and not a warning: the standard library declares the
+-- effect, and is never asked about it.
 fun pinnedOf (root : String) (dir : String) (manifest : String) (profile : String)
     : [(String, String)] =
   let notAsked = if dir != root then [("test", "false")] else [] in
   if packageName manifest == "Std" then
     V.append [("kind", "Debug"), ("backend", "jit"), ("flags", "")] notAsked
+  else if dir != root then V.pushBack notAsked ("dependency", "true")
   else notAsked
 
 -- Whether a build at these options copies small functions to where they are
@@ -2444,6 +2561,9 @@ fun compiling (o : UnitsOptions) (u : Given Interface) (clk : Clock) =
             in
             let m3b = mark "expanded" in
             let made = H.fromVec (V.map (\a -> (fst a, True)) asts) in
+            -- The modules a parent declares `@cfg(test) mod`, read from the
+            -- trees: where `Entropy` may be handled, as in a test.
+            let testMods = testModulesOf u sources groups in
             -- Its types inferred once, and lowered: its declarations of Cut
             -- are its object, written where the link reads them.
             match checkedOf
@@ -2475,6 +2595,9 @@ fun compiling (o : UnitsOptions) (u : Given Interface) (clk : Clock) =
               o.checked
               (o.checked and o.strict)
               o.positions
+              o.dependency
+              testMods
+              (\w -> writeError (warningLine w))
               mark with
             | _ if not (V.isEmpty misread and V.isEmpty unexpanded) ->
                 Err (S.join "" (V.append misread unexpanded))

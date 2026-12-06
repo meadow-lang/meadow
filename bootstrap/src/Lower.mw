@@ -2343,6 +2343,34 @@ fun holesIn (s : GTree) : [Int] =
 
 -- --- `@cfg` -------------------------------------------------------------------
 
+-- The children a module's grouped tree declares `@cfg(test) mod`, by name:
+-- the test-only modules, which only `meadow test` compiles. Read from the
+-- tree, since a build that is not a test's has left the declarations out of
+-- the module's syntax.
+@pub fun testModsOf (tree : Green Grouped) : [String] =
+  V.concatMap
+    (\d ->
+      match M.andThen firstNode (childOf NodeItem d) with
+      | Just i ->
+          if R.kindOf i == NodeModDecl and V.any cfgTestAttr (childrenOf NodeAttr d) then
+            [(firstName (must NodeSeg i)).text]
+          else []
+      | None -> [])
+    (childrenOf NodeDecl (R.root tree))
+
+-- Whether `a` is `@cfg(test)`, the condition the one bare word `test`.
+fun cfgTestAttr (a : GTree) : Bool =
+  let metas =
+    (match childOf NodeAttrArgs a with
+     | Just args -> childrenOf NodeMeta args
+     | None -> [])
+  in match (V.len metas, V.get metas 0) with
+     | (1, Just m) ->
+         (firstName (must NodeAttrName a)).text == "cfg"
+           and not (has NodeMetaRest m or has TokenStr m)
+           and (firstName m).text == "test"
+     | _ -> False
+
 -- Whether every `@cfg` among `attrs` holds for the build. One that cannot
 -- be read is said and taken to hold, so that it is the only thing wrong.
 fun cfgHolds (c : Lc) (attrs : [GTree]) : Bool ! { Expanding | e } =
