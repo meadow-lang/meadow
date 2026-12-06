@@ -762,6 +762,7 @@ pub fn version_of(exe: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub mod colour;
 pub mod lang;
 pub mod release;
 pub mod requires;

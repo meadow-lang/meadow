@@ -16,7 +16,9 @@
 #
 #   curl -fsSL …/meadowup-init.sh | sh -s -- --version v0.2.0
 #
-# Run with --help for the list.
+# `--bundle` installs every language and tool at once instead -- what
+# `meadowup install bundle` installs -- and `--bundle nightly` their nightly
+# builds. Run with --help for the list.
 #
 # Where `GITHUB_TOKEN` is set, as a CI job can set it to `${{ github.token }}`,
 # the requests to GitHub carry it -- here and in meadowup -- and are held to
@@ -28,9 +30,19 @@ set -eu
 REPO="meadow-lang/meadow"
 VERSION="latest"
 PASS_THROUGH=""
+# What `meadowup install` is told to install first: nothing for Meadow, or
+# `bundle` and the channel after it.
+WHAT=""
 
 main() {
     parse_args "$@"
+    # A bundle's channel and a release's tag both say which to install.
+    case "$WHAT" in
+        "bundle "*)
+            [ "$VERSION" = "latest" ] \
+                || err "--${WHAT} and --version $VERSION both say which release: give one of them"
+            ;;
+    esac
 
     target="$(detect_target)"
     asset="meadowup-$target"
@@ -52,10 +64,32 @@ main() {
        scripts/install.sh from it."
     chmod 755 "$tmp/meadowup"
 
+    # One that does not run at all -- cut short, built for another machine,
+    # or in a temporary directory that may not run programs -- is said to be
+    # that, before anything is asked of it.
+    if ! "$tmp/meadowup" --version >/dev/null 2>&1; then
+        err "the meadowup downloaded for $target does not run here.
+       The download may be cut short or for another machine, or $tmp
+       may be where programs are not allowed to run (mounted noexec):
+       set TMPDIR to a directory where they are, and run this again."
+    fi
+
+    # A meadowup from before the bundle -- every release up to 0.4.0 -- would
+    # read `install bundle` as a release tagged `bundle`. Its help says
+    # whether it knows the bundle.
+    case "$WHAT" in
+        bundle*)
+            if ! "$tmp/meadowup" help 2>/dev/null | grep -q 'install bundle'; then
+                err "--bundle needs meadowup 0.5.0 or later, and the meadowup of this
+       release is older. Take the nightly's: --version nightly --bundle"
+            fi
+            ;;
+    esac
+
     # Not `exec`: the trap has to run afterwards to remove the download, which
     # meadowup has already copied into place by then.
     # shellcheck disable=SC2086
-    "$tmp/meadowup" install $PASS_THROUGH
+    "$tmp/meadowup" install $WHAT $PASS_THROUGH
 }
 
 parse_args() {
@@ -65,6 +99,14 @@ parse_args() {
                 [ $# -ge 2 ] || err "--version needs a tag, e.g. --version v0.2.0"
                 VERSION="$2"
                 shift 2
+                ;;
+            --bundle)
+                WHAT="bundle"
+                # A channel may follow: `--bundle nightly`.
+                case "${2:-}" in
+                    stable|nightly) WHAT="bundle $2"; shift ;;
+                esac
+                shift
                 ;;
             --no-modify-path) PASS_THROUGH="$PASS_THROUGH --no-modify-path"; shift ;;
             --force) PASS_THROUGH="$PASS_THROUGH --force"; shift ;;
@@ -81,6 +123,14 @@ Downloads meadowup and runs `meadowup install`, which installs Meadow.
     meadowup-init.sh [options]
 
     --version <TAG>    a particular release, not the newest
+    --bundle [CHANNEL] every language and tool at once: meadow, meadowup,
+                       meadow-fmt, idyll and idyll-fmt, each tool from its
+                       language's release, and those not yet published
+                       passed over. CHANNEL is stable (the default) or
+                       nightly; or, in its place and not with it,
+                       --version names Meadow's release.
+                       Needs meadowup 0.5.0 or later: until a stable
+                       release has it, --version nightly --bundle
     --no-modify-path   do not touch your shell profiles
     --force            install again even if it is already here
 
@@ -89,6 +139,8 @@ Afterwards, meadowup manages the installation:
     meadowup update          bring the toolchain up to date
     meadowup show            what is installed, and where
     meadowup install idyll   Idyll, a language built on Meadow
+    meadowup install bundle  every language and tool at once
+    meadowup tui             every tool, in a window
     meadowup uninstall
 
 MEADOW_HOME overrides where everything goes. To build from source, run

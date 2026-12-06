@@ -348,7 +348,8 @@ impl Build {
         }
         match &r.name {
             Some(name) => dated(name).is_none(),
-            None => self.lang == Lang::Meadow && fixed_version(tag).is_some(),
+            // The tools published in Meadow's releases share its tags.
+            None => self.lang.repo() == crate::REPO && fixed_version(tag).is_some(),
         }
     }
 
@@ -459,6 +460,10 @@ fn verified_default(home: &Path, lang: Lang) -> Option<String> {
 /// Every toolchain of `lang` installed in `home`, by name, the default
 /// among them -- one only in `bin` too.
 pub fn installed(home: &Path, lang: Lang) -> Vec<Build> {
+    // meadowup is the program in `bin`, and has no toolchains.
+    if !lang.has_toolchains() {
+        return Vec::new();
+    }
     let default = verified_default(home, lang);
     let mut builds: Vec<Build> = std::fs::read_dir(lang_dir(home, lang))
         .into_iter()
@@ -669,6 +674,117 @@ pub struct Outcome {
     pub repaired: bool,
 }
 
+/// The first meadowup that keeps toolchains side by side. One older than
+/// this, put in `bin`, would not know of anything installed now.
+pub const FIRST_WITH_TOOLCHAINS: &str = "0.5.0";
+
+/// What the meadowup `file` says of its version, `meadowup <version>`, run
+/// as it would be from `bin` -- copied under that name, for on Windows a
+/// program runs by the name it has -- or why it would not say so.
+fn meadowup_said(home: &Path, file: &Path) -> Result<String, String> {
+    // In the home's scratch, where downloads go, not the system's temporary
+    // directory, which may forbid running what is in it: a `/tmp` mounted
+    // `noexec`, `%TEMP%` under AppLocker.
+    let dir = crate::scratch_in(home, "meadowup-check")?;
+    let copy = dir.join(crate::up_name());
+    std::fs::copy(file, &copy).map_err(|e| format!("could not copy it to run it: {e}"))?;
+    toolchain::make_runnable(&copy);
+    match crate::version_of(&copy) {
+        Some(said) if said.starts_with("meadowup ") && said.lines().count() == 1 => Ok(said),
+        Some(said) => Err(format!(
+            "it says `{}` of its version",
+            crate::ui::printable(&said)
+                .chars()
+                .take(60)
+                .collect::<String>()
+        )),
+        None => Err("it would not run, or say its version".to_string()),
+    }
+}
+
+/// Whether `a` and `b` are the same, byte for byte.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) if x.len() == y.len() => {
+            matches!((std::fs::read(a), std::fs::read(b)), (Ok(x), Ok(y)) if x == y)
+        }
+        _ => false,
+    }
+}
+
+/// What became of one tool of a bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Installed, or found installed already.
+    Installed(Outcome),
+    /// In its language's archive -- meadowup -- and what became of it.
+    WithLanguage(Came),
+    /// Passed over, and why: not published yet, or not built here.
+    Skipped(String),
+    /// It failed, and why.
+    Failed(String),
+}
+
+/// What became of a tool that comes in its language's archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Came {
+    /// Put in `bin` with the language.
+    Placed,
+    /// The language was installed already, and nothing was put in place.
+    Unchanged,
+    /// The language was put in place, but not the archive's copy of this:
+    /// it was older than the one running, or there was none.
+    NotPlaced,
+}
+
+/// What [`Manager::install_bundle`] did, tool by tool, in the bundle's order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bundled {
+    pub steps: Vec<(Lang, Step)>,
+}
+
+impl Bundled {
+    /// The tools that failed.
+    pub fn failed(&self) -> Vec<Lang> {
+        self.steps
+            .iter()
+            .filter(|(_, s)| matches!(s, Step::Failed(_)))
+            .map(|(l, _)| *l)
+            .collect()
+    }
+}
+
+/// What [`Manager::install_meadowup`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfUpdate {
+    /// What the meadowup in `bin` said of its version before, and after.
+    pub before: Option<String>,
+    pub after: Option<String>,
+    /// The release it came from.
+    pub tag: String,
+    /// Whether one was put in place.
+    pub changed: bool,
+}
+
+impl SelfUpdate {
+    /// What it did, in a line: `meadowup updated - meadowup 0.5.0 (from
+    /// 0.4.0)`.
+    pub fn said(&self) -> String {
+        let now = self
+            .after
+            .clone()
+            .unwrap_or_else(|| format!("meadowup of {}", self.tag));
+        match (&self.before, self.changed) {
+            (_, false) => format!("meadowup unchanged - {now}"),
+            (Some(b), true) if Some(b) != self.after.as_ref() => {
+                format!("meadowup updated - {now} (from {})", number(b))
+            }
+            (Some(_), true) => format!("meadowup reinstalled - {now}"),
+            (None, true) => format!("meadowup installed - {now}"),
+        }
+    }
+}
+
 /// The operations on a `home`'s toolchains: what the command line runs, and
 /// what anything else that manages them would.
 pub struct Manager<'a> {
@@ -708,6 +824,13 @@ impl<'a> Manager<'a> {
 
     /// Install what `req` asks for.
     pub fn install(&mut self, req: &Request) -> Result<Outcome, String> {
+        if !req.lang.has_toolchains() {
+            return Err(format!(
+                "{} has no toolchains: `meadowup install {}` replaces the one in bin",
+                req.lang.name(),
+                req.lang.name()
+            ));
+        }
         if let Some(dir) = &req.from {
             return self.install_local(req, dir);
         }
@@ -729,6 +852,232 @@ impl<'a> Manager<'a> {
             req.updating,
             asked_channel,
         )
+    }
+
+    /// Install the bundle, [`crate::lang::bundle`]: each language at
+    /// `wanted` -- a channel, or for Meadow a version too -- and after it
+    /// the tools of its release, from that same release, so that a tool is
+    /// always of the build its language is. A language's `requires` is
+    /// what keeps the languages agreed: an Idyll that the meadow installed
+    /// will not do for brings one that will, beside it.
+    ///
+    /// A tool its release does not hold -- one no release publishes yet --
+    /// is passed over and said to be, and so is a language not built for
+    /// this machine, with its tools. A language that fails is said, and the
+    /// rest still installed; only Meadow failing stops the bundle.
+    pub fn install_bundle(&mut self, wanted: Option<&str>, force: bool) -> Result<Bundled, String> {
+        self.tidy();
+        crate::sweep_scratch(&self.home);
+        let asked_channel = wanted.and_then(Channel::named);
+        let mut steps = Vec::new();
+        let bundle = crate::lang::bundle();
+        for lang in bundle.iter().copied().filter(|l| l.info().with.is_none()) {
+            let tools: Vec<Lang> = bundle
+                .iter()
+                .copied()
+                .filter(|t| t.info().with == Some(lang))
+                .collect();
+            if let Some(why) = lang.unsupported(&self.target) {
+                self.info(format!("passing over {}: {why}", lang.name()));
+                for t in std::iter::once(lang).chain(tools.iter().copied()) {
+                    steps.push((t, Step::Skipped(why.clone())));
+                }
+                continue;
+            }
+            // A version is Meadow's: the other languages number theirs apart,
+            // and take the channel it is of.
+            let own = match asked_channel {
+                Some(c) => Some(c.name()),
+                None if lang == Lang::Meadow => wanted,
+                None => None,
+            };
+            let ch = asked_channel.unwrap_or_else(|| channel(&self.home, lang));
+            let installed = self.resolve(lang, own, ch).and_then(|resolved| {
+                self.install_release(
+                    lang,
+                    &resolved,
+                    force,
+                    Become::Default,
+                    false,
+                    asked_channel,
+                )
+                .map(|out| (resolved, out))
+            });
+            let (resolved, out) = match installed {
+                Ok(done) => done,
+                Err(e) if lang == Lang::Meadow => return Err(e),
+                Err(e) => {
+                    self.warn(format!("could not install {}: {e}", lang.name()));
+                    let why = format!("{} was not installed", lang.name());
+                    steps.push((lang, Step::Failed(e)));
+                    for t in &tools {
+                        steps.push((*t, Step::Skipped(why.clone())));
+                    }
+                    continue;
+                }
+            };
+            let came = match (out.changed, out.meadowup) {
+                (false, _) => Came::Unchanged,
+                (true, true) => Came::Placed,
+                (true, false) => Came::NotPlaced,
+            };
+            steps.push((lang, Step::Installed(out)));
+            for tool in tools {
+                if !tool.has_toolchains() {
+                    // meadowup is in the language's archive, and was put in
+                    // `bin` with it where it is not older than this one.
+                    steps.push((tool, Step::WithLanguage(came)));
+                    continue;
+                }
+                let asset = tool.asset(&self.target);
+                if tool.unsupported(&self.target).is_some() || !resolved.release.may_have(&asset) {
+                    let why = self.no_build(tool, &resolved.release, &asset);
+                    self.info(format!("passing over {}: {why}", tool.name()));
+                    steps.push((tool, Step::Skipped(why)));
+                    continue;
+                }
+                match self.install_release(
+                    tool,
+                    &resolved,
+                    force,
+                    Become::Default,
+                    false,
+                    asked_channel,
+                ) {
+                    Ok(out) => steps.push((tool, Step::Installed(out))),
+                    // GitHub would not say what the release holds, and a
+                    // tool no release publishes yet was not in it: not
+                    // published, rather than failed.
+                    Err(e)
+                        if resolved.release.assets.is_none()
+                            && let Some(not_yet) = tool.not_yet() =>
+                    {
+                        let why = format!("{not_yet} (asked for, it was not there: {e})");
+                        self.info(format!("passing over {}: {why}", tool.name()));
+                        steps.push((tool, Step::Skipped(why)));
+                    }
+                    Err(e) => {
+                        self.warn(format!("could not install {}: {e}", tool.name()));
+                        steps.push((tool, Step::Failed(e)));
+                    }
+                }
+            }
+        }
+        Ok(Bundled { steps })
+    }
+
+    /// Put the meadowup of the release `wanted` -- a channel, a version or a
+    /// tag; with nothing, the newest of the channel Meadow follows -- in
+    /// `bin`, in place of the one there.
+    ///
+    /// What is downloaded is put in place only if it runs and says it is a
+    /// meadowup: a download cut short, built for another machine, or an
+    /// error page in its place would leave no meadowup to put it right with.
+    /// It is the one there already when it is the same, byte for byte --
+    /// every nightly of a version says the same version.
+    ///
+    /// The newest of a channel that is older than this meadowup is kept
+    /// out, as an install of Meadow keeps it out, for it would not know of
+    /// what this one installed. One asked for by its version is put in place
+    /// with a warning -- that is how meadowup is pinned -- unless it is from
+    /// before toolchains side by side ([`FIRST_WITH_TOOLCHAINS`]), which
+    /// would not know of anything installed now: that only with `force`.
+    pub fn install_meadowup(
+        &mut self,
+        wanted: Option<&str>,
+        force: bool,
+    ) -> Result<SelfUpdate, String> {
+        let me = Lang::Meadowup;
+        if let Some(e) = me.unsupported(&self.target) {
+            return Err(e);
+        }
+        crate::sweep_scratch(&self.home);
+        let asked_channel = wanted.and_then(Channel::named);
+        let ch = asked_channel.unwrap_or_else(|| channel(&self.home, Lang::Meadow));
+        let resolved = self.resolve(me, wanted, ch)?;
+        let release = &resolved.release;
+        let asset = me.asset(&self.target);
+        if !release.may_have(&asset) {
+            return Err(self.no_build(me, release, &asset));
+        }
+        let dest = self.bin().join(crate::up_name());
+        let before = crate::version_of(&dest);
+        self.info(format!(
+            "downloading meadowup for {}",
+            crate::ui::bold(&self.target)
+        ));
+        let say = &mut self.say;
+        let (_scratch, file) =
+            self.releases
+                .download(me.repo(), &release.tag, &asset, &mut |d| {
+                    say(Note::Download(d))
+                })?;
+        let said = meadowup_said(&self.home, &file).map_err(|why| {
+            format!(
+                "{asset} of the {} release is not a meadowup that runs here ({why}), so it \
+                 was not put in place, and the meadowup in bin is as it was",
+                release.tag
+            )
+        })?;
+        let theirs = Some(said.clone());
+        let ours = env!("CARGO_PKG_VERSION");
+        let unchanged = |b: &Option<String>| SelfUpdate {
+            before: b.clone(),
+            after: b.clone(),
+            tag: release.tag.clone(),
+            changed: false,
+        };
+        if !force && same_file(&file, &dest) {
+            return Ok(unchanged(&before));
+        }
+        let number = number(&said);
+        if !requires::at_least(number, ours) {
+            if wanted.is_none() || asked_channel.is_some() {
+                self.info(format!(
+                    "kept meadowup {ours}: the release's, {number}, is older"
+                ));
+                return Ok(unchanged(&before));
+            }
+            if !requires::at_least(number, FIRST_WITH_TOOLCHAINS) {
+                if !force {
+                    return Err(format!(
+                        "meadowup {number} is from before toolchains side by side \
+                         ({FIRST_WITH_TOOLCHAINS}), and would not know of what is installed \
+                         now; `--force` puts it in bin all the same"
+                    ));
+                }
+                self.warn(format!(
+                    "meadowup {number} is from before toolchains side by side, and will not \
+                     know of what is installed now"
+                ));
+            } else {
+                self.warn(format!(
+                    "meadowup {number} is older than this one, {ours}, and may not know of \
+                     everything this one installed"
+                ));
+            }
+        }
+        let bin = self.bin();
+        std::fs::create_dir_all(&bin)
+            .map_err(|e| format!("could not make {}: {e}", bin.display()))?;
+        let len = toolchain::place(&file, &dest)?;
+        self.info(format!(
+            "installed component '{}' ({})",
+            crate::ui::bold("meadowup"),
+            crate::ui::size(len)
+        ));
+        if let Err(e) = crate::uninstall::mark(&self.home) {
+            self.warn(format!(
+                "could not mark {} as meadow's ({e}): `meadowup uninstall` may not take it away",
+                self.home.display()
+            ));
+        }
+        Ok(SelfUpdate {
+            before,
+            after: theirs,
+            tag: release.tag.clone(),
+            changed: true,
+        })
     }
 
     /// Remove what was moved aside to be removed, and could not be then,
@@ -1057,6 +1406,11 @@ impl<'a> Manager<'a> {
             Some(n) => format!("{} ({n})", release.tag),
             None => release.tag.clone(),
         };
+        // A tool no release publishes yet is said to be that, rather than
+        // missing from this one release.
+        if let Some(not_yet) = lang.not_yet() {
+            return format!("{not_yet} (the {which} release holds no {asset})");
+        }
         let mut said = format!(
             "the {} release {which} has no build for {}: it holds no {asset}",
             lang.name(),
@@ -1427,7 +1781,13 @@ impl<'a> Manager<'a> {
                 return Ok(false);
             }
         }
-        let len = toolchain::place(&found, &self.bin().join(crate::up_name()))?;
+        // The one in `bin` already, byte for byte, as `install meadowup`
+        // tells it: every nightly of a version says the same version.
+        let dest = self.bin().join(crate::up_name());
+        if same_file(&found, &dest) {
+            return Ok(true);
+        }
+        let len = toolchain::place(&found, &dest)?;
         self.info(format!(
             "installed component '{}' ({})",
             crate::ui::bold("meadowup"),
@@ -1522,6 +1882,13 @@ impl<'a> Manager<'a> {
     /// installed becomes the default, and with none, `update` installs one.
     /// Answers the default it made, if it made one.
     pub fn set_default(&mut self, lang: Lang, which: &str) -> Result<Option<Build>, String> {
+        if !lang.has_toolchains() {
+            return Err(format!(
+                "{0} has no toolchains to choose from: `meadowup install {0} <version>` \
+                 puts that version in bin",
+                lang.name()
+            ));
+        }
         self.tidy();
         let builds = installed(&self.home, lang);
         if let Some(ch) = Channel::named(which) {
@@ -1628,6 +1995,12 @@ impl<'a> Manager<'a> {
     /// another of its toolchains the default ([`successor`]), or, where it
     /// was the last, takes it out of `bin`.
     pub fn remove(&mut self, lang: Lang, name: &str, force: bool) -> Result<(), String> {
+        if !lang.has_toolchains() {
+            return Err(format!(
+                "{} is taken away with everything else, by `meadowup uninstall`",
+                lang.name()
+            ));
+        }
         self.tidy();
         let builds = installed(&self.home, lang);
         let Some(b) = builds.iter().find(|b| b.name == name).cloned() else {

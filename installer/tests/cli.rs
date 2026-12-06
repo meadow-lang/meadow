@@ -591,3 +591,197 @@ fn idyll_installed_alone_is_on_a_new_login_shells_path_until_uninstalled() {
         "the .profile meadowup made was left"
     );
 }
+
+/// `meadowup tui` with its output a pipe, and `vars` set: what it printed,
+/// and what it said on stderr.
+fn tui_piped(vars: &[(&str, &str)]) -> (std::process::ExitStatus, String, String) {
+    let base = meadowup::scratch_dir("meadowup-cli-tui").unwrap();
+    let home = base.join("home");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_meadowup"));
+    command
+        .arg("tui")
+        .current_dir(&*base)
+        .env("MEADOW_HOME", &home)
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("CLICOLOR")
+        .stdin(Stdio::null());
+    for (k, v) in vars {
+        command.env(k, v);
+    }
+    let out = command.output().unwrap();
+    // Looking, and printing, makes no home.
+    assert!(!home.exists(), "`meadowup tui` made {}", home.display());
+    (
+        out.status,
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn tui_into_a_pipe_prints_every_tool_plainly_instead_of_drawing() {
+    let (status, out, err) = tui_piped(&[]);
+    assert!(status.success(), "{err}");
+    for tool in ["meadow", "meadowup", "meadow-fmt", "idyll", "idyll-fmt"] {
+        assert!(out.contains(tool), "{tool} is not listed:\n{out}");
+    }
+    assert!(out.contains("everything at once"), "{out}");
+    assert!(out.contains("not yet available"), "{out}");
+    // Not a terminal: no escape of any kind, on either stream.
+    assert!(!out.contains('\x1b'), "{out:?}");
+    assert!(!err.contains('\x1b'), "{err:?}");
+    assert!(err.contains("only on a terminal"), "{err}");
+}
+
+#[test]
+fn a_dumb_terminal_and_no_color_get_no_escapes_and_clicolor_force_does() {
+    let (_, out, err) = tui_piped(&[("TERM", "dumb")]);
+    assert!(
+        !out.contains('\x1b') && !err.contains('\x1b'),
+        "{out:?}{err:?}"
+    );
+    // Forced, the line on stderr is coloured though it is a pipe...
+    let (_, out, err) = tui_piped(&[("CLICOLOR_FORCE", "1")]);
+    assert!(err.contains("\x1b["), "{err:?}");
+    // ...but the list printed never is.
+    assert!(!out.contains('\x1b'), "{out:?}");
+    // And NO_COLOR wins over it.
+    let (_, _, err) = tui_piped(&[("CLICOLOR_FORCE", "1"), ("NO_COLOR", "1")]);
+    assert!(!err.contains('\x1b'), "{err:?}");
+}
+
+/// What the init script does, given `args`: its `curl` and `uname`
+/// stand-ins say this is x86-64 Linux, and the meadowup it "downloads"
+/// is `meadowup`. The arguments meadowup was run with, or what the script
+/// said as it failed.
+#[cfg(unix)]
+fn init_with(args: &[&str], meadowup: Fake) -> Result<Vec<String>, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = meadowup::scratch_dir("meadowup-init-args").unwrap();
+    let fake = dir.join("bin");
+    std::fs::create_dir_all(&fake).unwrap();
+    let help = match meadowup {
+        Fake::KnowsBundle => "  install bundle",
+        Fake::FromBefore => "  install      put the latest Meadow on this machine",
+        Fake::Broken => "",
+    };
+    let meadowup = match meadowup {
+        // An error page saved in its place: no program at all.
+        Fake::Broken => "<html>rate limited</html>\n".to_string(),
+        _ => [
+            "#!/bin/sh".to_string(),
+            format!("if [ \"$1\" = help ]; then echo '{help}'; exit 0; fi"),
+            "[ \"$1\" = --version ] && { echo 'meadowup 0.5.0'; exit 0; }".to_string(),
+            "for a in \"$@\"; do echo \"$a\"; done > \"$OUT/args\"".to_string(),
+            String::new(),
+        ]
+        .join("\n"),
+    };
+    let curl = [
+        "#!/bin/sh",
+        "while [ $# -gt 0 ]; do",
+        "  if [ \"$1\" = -o ]; then out=\"$2\"; fi",
+        "  shift",
+        "done",
+        "cp \"$OUT/meadowup\" \"$out\"",
+        "",
+    ]
+    .join("\n");
+    let uname = [
+        "#!/bin/sh",
+        "case \"$1\" in -s) echo Linux ;; -m) echo x86_64 ;; *) echo GNU/Linux ;; esac",
+        "",
+    ]
+    .join("\n");
+    for (path, text) in [
+        (dir.join("meadowup"), meadowup),
+        (fake.join("curl"), curl),
+        (fake.join("uname"), uname),
+    ] {
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("scripts")
+        .join("meadowup-init.sh");
+    let out = Command::new("sh")
+        .arg(&script)
+        .args(args)
+        .env("PATH", format!("{}:/usr/bin:/bin", fake.display()))
+        .env_remove("GITHUB_TOKEN")
+        .env("OUT", &*dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    Ok(std::fs::read_to_string(dir.join("args"))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect())
+}
+
+/// The meadowup the init script's stand-in `curl` hands it.
+#[cfg(unix)]
+enum Fake {
+    /// One that knows the bundle.
+    KnowsBundle,
+    /// One from before the bundle, as 0.4.0's is.
+    FromBefore,
+    /// Not a program that runs.
+    Broken,
+}
+
+#[cfg(unix)]
+#[test]
+fn the_init_script_installs_the_bundle_when_asked() {
+    let run = |args: &[&str]| init_with(args, Fake::KnowsBundle).unwrap();
+    assert_eq!(run(&[]), ["install"]);
+    assert_eq!(run(&["--bundle"]), ["install", "bundle"]);
+    assert_eq!(
+        run(&["--bundle", "nightly", "--no-modify-path"]),
+        ["install", "bundle", "nightly", "--no-modify-path"]
+    );
+    assert_eq!(
+        run(&["--version", "v0.5.0", "--bundle"]),
+        ["install", "bundle", "--version", "v0.5.0"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_init_script_refuses_the_bundle_with_a_meadowup_from_before_it() {
+    let said = init_with(&["--bundle"], Fake::FromBefore).unwrap_err();
+    assert!(
+        said.contains("--bundle needs meadowup 0.5.0 or later"),
+        "{said}"
+    );
+    assert!(said.contains("--version nightly --bundle"), "{said}");
+    // Without --bundle, the older meadowup is run as it always was.
+    assert_eq!(init_with(&[], Fake::FromBefore).unwrap(), ["install"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_init_script_says_when_the_meadowup_it_downloaded_does_not_run() {
+    for args in [&[][..], &["--bundle"]] {
+        let said = init_with(args, Fake::Broken).unwrap_err();
+        assert!(said.contains("does not run here"), "{said}");
+        assert!(!said.contains("0.5.0 or later"), "{said}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_init_script_refuses_a_bundles_channel_with_a_version() {
+    let said = init_with(
+        &["--bundle", "nightly", "--version", "v0.5.0"],
+        Fake::KnowsBundle,
+    )
+    .unwrap_err();
+    assert!(said.contains("give one of them"), "{said}");
+}
