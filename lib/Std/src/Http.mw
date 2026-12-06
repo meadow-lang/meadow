@@ -1942,27 +1942,34 @@ fun chunkedReadTime (n : Int) : Int ! Eff =
             if M.map (\(r : Response) -> bytesLength r.body) (resultMaybe got) == Just n then ns
             else 0 - 1))
 
--- The least of three readings of `n` chunks: load only ever adds time.
-fun bestOf3 (n : Int) : Int ! Eff =
-  let a = chunkedReadTime n in
-  let b = chunkedReadTime n in
-  let c = chunkedReadTime n in
-  if a < 0 or b < 0 or c < 0 then 0 - 1 else min a (min b c)
+-- The least readings of 10, `few` and `many` chunks over `rounds` rounds,
+-- each round reading all three in turn; all -1 where one was not read whole.
+-- Load only ever adds time, and a busy spell falls on a round's readings of
+-- both sizes rather than on every reading of one of them.
+fun leastOf (rounds : Int) (few : Int) (many : Int) : (Int, Int, Int) ! Eff =
+  let b = chunkedReadTime 10 in
+  let f = chunkedReadTime few in
+  let m = chunkedReadTime many in
+  if b < 0 or f < 0 or m < 0 then (0 - 1, 0 - 1, 0 - 1)
+  else if rounds <= 1 then (b, f, m)
+  else
+    (match leastOf (rounds - 1) few many with
+     | (b2, f2, m2) -> if b2 < 0 then (b2, f2, m2) else (min b b2, min f f2, min m m2))
 
 @test fun aChunkedBodyIsReadInTimeInStepWithItsLength () =
-  -- Five times the chunks take about five times as long when reading is
-  -- linear, and twenty-five times when each chunk copies what came before
-  -- it. What a run costs is the time past that of a body of a few chunks;
-  -- a busy machine stretches both runs alike, so the ratio holds where a
-  -- fixed bound would not, and the least of three runs of each is the one
-  -- least stretched. Fifteen times sits between, with room for noise.
-  let base = bestOf3 10 in
-  let few = bestOf3 20000 in
-  let many = bestOf3 100000 in
-  let cost = \(t : Int) -> max 0 (t - base) in
-  assertTrue
-    (base >= 0 and few > 0 and many > 0 and cost many < cost few * 15 + 200000000)
-    "${show many}ns to read 100000 chunks and ${show few}ns to read 20000, where 10 took ${show base}ns"
+  -- Ten times the chunks take about ten times as long when reading is
+  -- linear, and a hundred times when each chunk copies what came before it.
+  -- What a run costs is its time past that of a body of ten chunks, and of
+  -- five rounds the least of each size counts. Forty times sits far from
+  -- both: a busy machine passes for quadratic only by stretching every
+  -- round's larger read fourfold and no round's smaller one, where a fixed
+  -- bound, or sizes five times apart, came within its reach.
+  match leastOf 5 10000 100000 with
+  | (base, few, many) ->
+      (let cost = \(t : Int) -> max 0 (t - base) in
+       assertTrue
+         (base >= 0 and few > 0 and many > 0 and cost many < cost few * 40 + 20000000)
+         "${show many}ns to read 100000 chunks and ${show few}ns to read 10000, where 10 took ${show base}ns")
 
 -- --- time ----------------------------------------------------------------------
 

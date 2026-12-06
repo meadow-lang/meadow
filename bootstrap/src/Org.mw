@@ -1,0 +1,742 @@
+-- Org: the packages of the meadow-lang organisation on GitHub, which the
+-- prompt (`Repl`) fetches when an entry `use`s one it does not have yet.
+--
+-- The prompt's entries are built inside a scratch package of its own
+-- (`Repl.homeDir`), and what this module does is keep that package's
+-- `[dependencies]`: a package `use Semver` names that is neither the
+-- standard library nor already one of them is looked for at
+-- `https://github.com/meadow-lang/Semver`, with `git ls-remote` -- which
+-- the GitHub API's rate limit does not count -- and, where it is there,
+-- written into the scratch manifest at its newest release, or at its
+-- default branch's commit where it has tagged none. Fetching it and the
+-- packages it depends on is then the ordinary dependency machinery's: the
+-- Rust `meadow`'s `__resolve`, which writes `Meadow.lock`, so that a later
+-- prompt finds the same commits in the cache and needs no network.
+--
+-- Only that organisation is ever looked in, and only for a name of a
+-- package's shape: a capital, then letters and digits. A name is checked
+-- before it goes anywhere near a URL, a path or a process's arguments, and
+-- no shell is ever run. Fetched code is compiled, and a macro of it runs
+-- when it is; the organisation is the one the project's own maintainers
+-- control. `MEADOW_REPL_FETCH=0` turns fetching off.
+
+use MeadowBoot.Compiler (hostOs)
+use MeadowBoot.Unit (Entry, TomlValue, readToml)
+use MeadowBoot.Unit.TomlValue.*
+use Std.Collections.Vector as V
+use Std.String as S
+use Std.Char as C
+use Std.Maybe as M
+use Std.Maybe.Maybe.*
+use Std.Result.Result.*
+use Std.Result as Res
+use Std.Path as Path
+use Std.Fs (
+  FileMeta, readToString, writeString, rename, removeFile, createDir, createDirAll, removeDir,
+  removeDirAll, metadata, isDir, isFile
+)
+use Std.Process as Proc
+use Std.Process (getEnv)
+use Std.Time (now, sleep)
+use Std.Thread as Thread
+use Std.Test (assertEq, assert)
+
+-- Where the organisation's repositories are.
+@pub def orgUrl : String = "https://github.com/meadow-lang"
+
+-- Whether `name` is one a package of the organisation can have, and so one
+-- that may be looked for: an ASCII capital, then ASCII letters and digits,
+-- 64 at most. Nothing else is ever put into a URL.
+@pub fun validName (name : String) : Bool =
+  let cs = S.chars name in
+  match V.get cs 0 with
+  | None -> False
+  | Just first ->
+      V.len cs <= 64 and C.isUpper first and V.all (\c -> C.code c < 128 and C.isAlphaNum c) cs
+
+-- Whether the prompt may fetch: unless `MEADOW_REPL_FETCH` says not to.
+@pub fun fetchOn () =
+  match getEnv "MEADOW_REPL_FETCH" with
+  | Just v -> not (V.elem (S.toLower (S.trim v)) ["0", "false", "no", "off"])
+  | None -> True
+
+-- Where the packages are looked for: the organisation -- or, for this
+-- program's own tests and nothing else, a directory of local repositories
+-- standing in for it. That directory must be given by an absolute path,
+-- hold a file `.meadowboot-test-org` that says it is one, and is never a
+-- URL: no setting can point the prompt at another host. Set to anything
+-- else, nothing is looked up at all, rather than the organisation instead.
+@pub fun orgBase () =
+  match getEnv "MEADOWBOOT_TEST_ORG_DIR" with
+  | Just d ->
+      let dir = forward d in
+      if not (S.contains "://" dir)
+        and Path.isAbsolute dir
+        and isDir dir
+        and isFile (Path.join dir ".meadowboot-test-org") then Ok dir
+      else
+        Err
+          "`MEADOWBOOT_TEST_ORG_DIR` is set, but names no directory of test repositories, so nothing is looked up"
+  | None -> Ok orgUrl
+
+fun forward (p : String) : String = S.join "/" (S.split "\\" p)
+
+-- The repository of package `name`, which must be a `validName`.
+@pub fun urlOf (name : String) = Res.map (\base -> "${base}/${name}") (orgBase ())
+
+-- A URL as the prompt says it: without its scheme.
+@pub fun shownUrl (url : String) : String =
+  if S.startsWith "https://" url then S.drop url 8 else url
+
+-- --- what a repository has -------------------------------------------------------
+
+-- What `git ls-remote` found at a URL: its refs, each with its commit; that
+-- there is no such repository, or none that may be read; or that the host
+-- could not be reached, and why.
+@pub data Remote
+  = Found [(String, String)]
+  | Missing
+  | Unreachable String
+
+-- What every git the prompt starts is told, so that nothing it does can
+-- stop to ask for a password: not on the terminal, nor through a program
+-- -- `GIT_ASKPASS`, which an editor's terminal sets, is asked before
+-- `core.askPass`, so it is emptied too -- nor in a window to sign in; and
+-- a transfer slower than a kilobyte a second for fifteen seconds is given
+-- up. How ssh is run is left as the user has it: the packages a fetched
+-- package depends on are fetched as any build fetches them (`__resolve`),
+-- with the user's own ssh. Only the lookup in meadow-lang also keeps ssh
+-- from asking (`batchSsh`).
+@pub def quietGit : [(String, String)] =
+  [
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_ASKPASS", ""),
+    ("SSH_ASKPASS", ""),
+    ("GCM_INTERACTIVE", "never"),
+    ("GIT_HTTP_LOW_SPEED_LIMIT", "1000"),
+    ("GIT_HTTP_LOW_SPEED_TIME", "15")
+  ]
+
+-- For the lookup in meadow-lang, which is over https unless the user's git
+-- rewrites it to ssh (`insteadOf`): ssh told to ask nothing on the
+-- terminal, as `-o BatchMode=yes` added to however git would run it --
+-- `GIT_SSH_COMMAND`, else `core.sshCommand`, which git prefers to `GIT_SSH`
+-- -- or to plain `ssh`. A program named by `GIT_SSH` alone, which takes no
+-- options, is left alone.
+fun batchSsh (home : String) =
+  let set =
+    \name -> M.andThen (\v -> if S.isEmpty (S.trim v) then None else Just v) (getEnv name)
+  in match set "GIT_SSH_COMMAND" with
+     | Just own -> [("GIT_SSH_COMMAND", "${own} -o BatchMode=yes")]
+     | None ->
+         let configured =
+           match Proc.spawn
+             (outsideRepos
+                home
+                (Proc.command "git" |> Proc.withArgs ["config", "--get", "core.sshCommand"])) with
+           | Ok (code, out, _) ->
+               if code == 0 and not (S.isEmpty (S.trim out)) then Just (S.trim out) else None
+           | Err _ -> None
+         in match (configured, set "GIT_SSH") with
+            | (Just c, _) -> [("GIT_SSH_COMMAND", "${c} -o BatchMode=yes")]
+            | (None, Just _) -> []
+            | (None, None) -> [("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")]
+
+-- A git command run in the scratch package at `home`, and told that no
+-- repository starts above it: the configuration of whatever repository
+-- the prompt was started in never applies to what it asks of meadow-lang.
+fun outsideRepos (home : String) cmd =
+  let here = Proc.withCwd home cmd in
+  match Path.parent home with
+  | Just up -> Proc.withEnv ("GIT_CEILING_DIRECTORIES", up) here
+  | None -> here
+
+-- The refs of the repository at `url`, asked of git with no shell and no
+-- prompt for a password (`quietGit`, `batchSsh`), from the scratch package
+-- at `home` (`outsideRepos`): a repository that is not there, or is
+-- private, asks for one, and is then taken for missing. No credential
+-- helper is asked either, so that none opens a window to sign in.
+@pub fun remoteOf (home : String) (url : String) =
+  let asked =
+    Proc.spawn
+      (V.foldl
+         (\cmd e -> Proc.withEnv e cmd)
+         (outsideRepos
+            home
+            (Proc.command "git"
+               |> Proc.withArgs [
+                 "-c", "credential.helper=", "-c", "protocol.ext.allow=never", "-c",
+                 "core.askPass=", "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=15",
+                 "ls-remote", "--", url
+               ]))
+         (V.append quietGit (batchSsh home)))
+  in match asked with
+     | Err why -> Remote.Unreachable "git could not be run: ${why}"
+     | Ok (code, out, err) -> if code == 0 then Remote.Found (refsIn out) else remoteFailure err
+
+-- Why `git ls-remote` failed, as one of the two things it can mean.
+@pub fun remoteFailure (err : String) : Remote =
+  if S.contains "unable to access" err and not (S.contains "error: 404" err) then
+    Remote.Unreachable (firstLine err)
+  else Remote.Missing
+
+fun firstLine (text : String) : String = V.getOr "" (S.lines (S.trim text)) 0
+
+-- `git ls-remote`'s lines, `<commit>\t<ref>`, read.
+@pub fun refsIn (out : String) : [(String, String)] =
+  V.concatMap
+    (\l ->
+      let parts = S.split "\t" (S.trim l) in
+      if V.len parts == 2 then [(V.getOr "" parts 1, V.getOr "" parts 0)] else [])
+    (S.lines out)
+
+-- --- releases ---------------------------------------------------------------------
+
+-- What a dependency is pinned at: a release, `version = "0.3.0"` -- which
+-- the dependency machinery reads as that release or a later one that does
+-- not break it, and locks -- or a commit, `rev`.
+@pub data Pin = AtVersion String | AtRev String
+
+-- A release a tag names, `v1.2.3` or `1.2.3`: its numbers, what follows a
+-- `-` (nothing for a release that is no pre-release), and how it is
+-- written without its `v`.
+record Release = {
+  numbers : [Int],
+  pre : String,
+  written : String
+}
+
+fun releaseOf (tag : String) : Maybe Release =
+  let bare = if S.startsWith "v" tag then S.drop tag 1 else tag in
+  let (nums, pre) =
+    match S.indexOf "-" bare with
+    | Just k -> (stringSlice bare 0 k, S.drop bare (k + 1))
+    | None -> (bare, "")
+  in
+  let parts = S.split "." nums in
+  let numbers =
+    V.concatMap
+      (\p ->
+        if not (S.isEmpty p) and V.all C.isDigit (S.chars p) then
+          M.unwrapOr [] (M.map (\n -> [n]) (S.toInt p))
+        else [])
+      parts
+  in
+  -- What follows the `-` goes into the manifest as it is, so it may hold
+  -- only what a version's pre-release can: no quote, no space.
+  let preOk =
+    V.all
+      (\c -> (C.code c < 128 and C.isAlphaNum c) or c == '.' or c == '+' or c == '-')
+      (S.chars pre)
+  in if V.len parts == 3 and V.len numbers == 3 and preOk then
+       Just (Release { numbers, pre, written = bare })
+     else None
+
+-- Whether release `a` is later than `b`. Two pre-releases are told apart
+-- part by part, and within a part a run of digits by its number, so that
+-- `rc10` comes after `rc9`.
+fun laterThan (a : Release) (b : Release) : Bool =
+  let byNumbers = compareNumbers a.numbers b.numbers 0 in
+  if byNumbers != 0 then byNumbers > 0
+  else if S.isEmpty a.pre != S.isEmpty b.pre then S.isEmpty a.pre
+  else comparePre (S.split "." a.pre) (S.split "." b.pre) 0 > 0
+
+fun comparePre (xs : [String]) (ys : [String]) (i : Int) : Int =
+  match (V.get xs i, V.get ys i) with
+  | (Just x, Just y) ->
+      let c = compareRuns (runsOf x) (runsOf y) 0 in
+      if c != 0 then c else comparePre xs ys (i + 1)
+  | (Just _, None) -> 1
+  | (None, Just _) -> 0 - 1
+  | _ -> 0
+
+-- `s` cut where it goes from digits to anything else, or back.
+fun runsOf (s : String) : [String] =
+  V.foldl
+    (\acc c ->
+      match V.get acc (V.len acc - 1) with
+      | Just last ->
+          if C.isDigit c == C.isDigit (V.getOr ' ' (S.chars last) 0) then
+            V.pushBack (V.take acc (V.len acc - 1)) (last ++ S.fromChars [c])
+          else V.pushBack acc (S.fromChars [c])
+      | None -> [S.fromChars [c]])
+    []
+    (S.chars s)
+
+fun compareRuns (xs : [String]) (ys : [String]) (i : Int) : Int =
+  match (V.get xs i, V.get ys i) with
+  | (Just x, Just y) ->
+      let digits = \r -> V.all C.isDigit (S.chars r) in
+      let c =
+        if digits x and digits y then
+          (if stringByteLength x != stringByteLength y then
+             (if stringByteLength x > stringByteLength y then 1 else 0 - 1)
+           else if x == y then 0
+           else if x > y then 1
+           else 0 - 1)
+        else if x == y then 0
+        else if x > y then 1
+        else 0 - 1
+      in if c != 0 then c else compareRuns xs ys (i + 1)
+  | (Just _, None) -> 1
+  | (None, Just _) -> 0 - 1
+  | _ -> 0
+
+fun compareNumbers (a : [Int]) (b : [Int]) (i : Int) : Int =
+  match (V.get a i, V.get b i) with
+  | (Just x, Just y) -> if x != y then (if x > y then 1 else 0 - 1) else compareNumbers a b (i + 1)
+  | _ -> 0
+
+-- The newest release among `refs`: of those that are no pre-release, and
+-- of the pre-releases only where there is nothing else, as `meadow add`
+-- chooses.
+fun newestRelease (refs : [(String, String)]) : Maybe Release =
+  let releases =
+    V.concatMap
+      (\r ->
+        let name = fst r in
+        if S.startsWith "refs/tags/" name and not (S.endsWith "^{}" name) then
+          M.unwrapOr [] (M.map (\x -> [x]) (releaseOf (S.drop name 10)))
+        else [])
+      refs
+  in
+  let newest =
+    \(rs : [Release]) ->
+      V.foldl
+        (\best (r : Release) ->
+          match best with
+          | Just (b : Release) -> if laterThan r b then Just r else best
+          | None -> Just r)
+        None
+        rs
+  in match newest (V.filter (\(r : Release) -> S.isEmpty r.pre) releases) with
+     | Just r -> Just r
+     | None -> newest releases
+
+-- What a repository with these refs is pinned at: its newest release, or
+-- -- where it has tagged none -- the commit its default branch is at. A
+-- repository with neither is empty.
+@pub fun pinFor (refs : [(String, String)]) : Maybe Pin =
+  match newestRelease refs with
+  | Just r -> Just (Pin.AtVersion r.written)
+  | None -> M.map (\r -> Pin.AtRev (snd r)) (V.find (\r -> fst r == "HEAD") refs)
+
+-- A pin, as the prompt says it: a release's version, or a commit's first
+-- nine characters.
+@pub fun pinShown (p : Pin) : String =
+  match p with
+  | Pin.AtVersion v -> v
+  | Pin.AtRev r -> stringSlice r 0 (min 9 (stringByteLength r))
+
+-- --- the scratch package's manifest ------------------------------------------------
+
+-- A dependency of the scratch package: its name, its repository, and what
+-- it is pinned at.
+@pub record Dep = {
+  name : String,
+  url : String,
+  pin : Pin
+}
+
+-- The git dependencies a manifest's `text` names, in its order.
+@pub fun depsOf (text : String) : [Dep] =
+  V.concatMap
+    (\(e : Entry) ->
+      if e.section != "dependencies" then []
+      else
+        match e.value with
+        | Table kvs ->
+            (let at = \k -> M.map snd (V.find (\kv -> fst kv == k) kvs) in
+             match (at "git", at "version", at "rev") with
+             | (Just url, Just v, _) -> [Dep { name = e.key, url, pin = Pin.AtVersion v }]
+             | (Just url, _, Just r) -> [Dep { name = e.key, url, pin = Pin.AtRev r }]
+             | _ -> [])
+        | _ -> [])
+    (readToml text)
+
+-- How a dependency is written in a manifest.
+fun depLine (d : Dep) : String =
+  match d.pin with
+  | Pin.AtVersion v -> "${d.name} = { git = ${tomlString d.url}, version = ${tomlString v} }"
+  | Pin.AtRev r -> "${d.name} = { git = ${tomlString d.url}, rev = ${tomlString r} }"
+
+-- `s` as a TOML string: in quotes, with a quote, a backslash and anything
+-- below a space escaped.
+@pub fun tomlString (s : String) : String =
+  let hex = \n -> stringSlice "0123456789ABCDEF" n (n + 1) in
+  "\"${S.join
+    ""
+    (V.map
+       (\c ->
+         if c == '"' then "\\\""
+         else if c == '\\' then "\\\\"
+         else if C.code c < 32 or C.code c == 127 then
+           "\\u00${hex (C.code c / 16)}${hex (C.code c % 16)}"
+         else S.fromChars [c])
+       (S.chars s))}\""
+
+-- A line of a manifest without its comment, trimmed: what a section's
+-- header is told by.
+fun headerOf (line : String) : String =
+  S.trim (M.unwrapOr line (M.map (\k -> stringSlice line 0 k) (S.indexOf "#" line)))
+
+-- Where `[dependencies]` is among `lines`, and where the section ends.
+fun section (lines : [String]) : Maybe (Int, Int) =
+  match V.find
+    (\i -> headerOf (V.getOr "" lines i) == "[dependencies]")
+    (V.range 0 (V.len lines)) with
+  | None -> None
+  | Just start ->
+      let after = V.range (start + 1) (V.len lines) in
+      let next = V.find (\i -> S.startsWith "[" (headerOf (V.getOr "" lines i))) after in
+      Just (start, M.unwrapOr (V.len lines) next)
+
+-- Whether `line` is the one that names dependency `name`.
+fun names (name : String) (line : String) : Bool =
+  let t = S.trim line in
+  S.startsWith name t and S.startsWith "=" (S.trimStart (S.drop t (stringByteLength name)))
+
+fun joined (lines : [String]) : String =
+  let kept = V.take lines (lastFilled lines (V.len lines)) in
+  S.join "\n" kept ++ "\n"
+
+fun lastFilled (lines : [String]) (n : Int) : Int =
+  if n > 0 and S.isEmpty (S.trim (V.getOr "" lines (n - 1))) then lastFilled lines (n - 1) else n
+
+-- The manifest `text` with dependency `d` in it: in place of the line that
+-- names it already, or at the end of `[dependencies]`, which is made where
+-- there is none. Nothing else in it is touched.
+@pub fun withDep (text : String) (d : Dep) : String =
+  let lines = S.lines text in
+  let line = depLine d in
+  match section lines with
+  | None ->
+      joined
+        (V.concat [V.take lines (lastFilled lines (V.len lines)), ["", "[dependencies]", line]])
+  | Just (start, stop) ->
+      (match V.find (\i -> names d.name (V.getOr "" lines i)) (V.range (start + 1) stop) with
+       | Just i -> joined (V.concat [V.take lines i, [line], V.drop lines (i + 1)])
+       | None ->
+           (let at = lastFilled (V.take lines stop) stop in
+            joined (V.concat [V.take lines at, [line], V.drop lines at])))
+
+-- The manifest `text` with its package named `Repl`: a scratch package
+-- made before the prompt fetched anything was named `repl`, which the
+-- dependency machinery refuses, a package being named as a module is.
+@pub fun namedRepl (text : String) : String =
+  if not (V.any (\l -> S.trim l == "name = \"repl\"") (S.lines text)) then text
+  else
+    joined
+      (V.map (\l -> if S.trim l == "name = \"repl\"" then "name = \"Repl\"" else l) (S.lines text))
+
+-- The manifest `text` without dependency `name`.
+@pub fun withoutDep (text : String) (name : String) : String =
+  let lines = S.lines text in
+  match section lines with
+  | None -> text
+  | Just (start, stop) ->
+      joined
+        (V.concatMap
+           (\i ->
+             let l = V.getOr "" lines i in
+             if i > start and i < stop and names name l then [] else [l])
+           (V.range 0 (V.len lines)))
+
+-- `text` written to `path` all at once: into a file of its own beside it,
+-- which then takes its place, so that a prompt -- or a build -- reading it
+-- meanwhile reads the old text or the new, never half of one.
+@pub fun writeWhole (path : String) (text : String) =
+  let tmp = "${path}.${show (Proc.currentPid ())}.tmp" in
+  match writeString (tmp, text) with
+  | Err why -> Err why
+  | Ok _ ->
+      (match rename (tmp, path) with
+       | Ok _ -> Ok ()
+       | Err why -> (let r = removeFile tmp in Err why))
+
+-- --- one prompt at a time ----------------------------------------------------------
+
+-- What two prompts sharing the scratch package take turns at -- changing
+-- its dependencies, and building it -- is held by making a directory,
+-- which only one of them can, and writing in it who holds it: this
+-- process's number and this machine's name. It is given back when `act`
+-- ends, however it ends. A prompt that ended without giving it back --
+-- killed, or stopped with Ctrl-C mid-fetch -- left a number no process has
+-- any more, and the lock is then taken from it at once; one held from
+-- another machine, or whose holder cannot be told, is taken after ten
+-- minutes. A prompt waits half a minute for another's turn.
+@pub fun inTurn (home : String) act =
+  let made = createDirAll home in
+  let lock = lockPath home in
+  match taken lock (now () + 30000) None with
+  | Err why -> Err why
+  | Ok True -> Ok (Thread.finally (\() -> released lock) act)
+  | Ok False ->
+      Err
+        "another prompt is changing its packages, and holds ${lock}: try again when it has finished, or remove that directory if no prompt is running"
+
+-- Where the lock of the scratch package at `home` is.
+@pub fun lockPath (home : String) : String = Path.join home ".packages.lock"
+
+-- Who holds a lock taken here: this process, on this machine.
+fun holder () = "${show (Proc.currentPid ())} ${hostName ()}"
+
+-- This machine's name, or nothing where it cannot be had: Windows says it
+-- in `COMPUTERNAME`; Linux in `/proc`; anything else answers `uname -n`.
+fun hostName () =
+  match getEnv "COMPUTERNAME" with
+  | Just h -> S.trim h
+  | None ->
+      match readToString "/proc/sys/kernel/hostname" with
+      | Ok h -> S.trim h
+      | Err _ ->
+          (match Proc.run "uname" ["-n"] with
+           | Ok (code, out, _) -> if code == 0 then S.trim out else ""
+           | Err _ -> "")
+
+-- The lock taken, before `deadline`: `Ok False` where it was not, and why
+-- where it was made and could not be written in, and so is not kept.
+-- Whether its holder is gone is looked at once for each holder it names,
+-- and again every five seconds -- telling which processes run can take a
+-- second (`running`). `seen` is the holder last looked at, and when.
+fun taken (lock : String) (deadline : Int) (seen : Maybe (String, Int)) =
+  match createDir lock with
+  | Ok _ ->
+      (match writeString (Path.join lock "owner", holder ()) with
+       | Ok _ -> Ok True
+       | Err why ->
+           (let r = removeDirAll lock in
+            Err "the lock ${lock} could not be written in, so it was not taken: ${why}"))
+  | Err _ ->
+      if now () > deadline then Ok False
+      else
+        let owner = Res.unwrapOr "" (readToString (Path.join lock "owner")) in
+        let due =
+          match seen with
+          | Just (o, at) -> o != owner or now () - at > 5000
+          | None -> True
+        in if due and abandoned lock then (let b = brokenOpen lock in taken lock deadline None)
+           else
+             (let w = sleep 100 in taken lock deadline (if due then Just (owner, now ()) else seen))
+
+-- The lock given back: only by whoever holds it.
+fun released (lock : String) =
+  match readToString (Path.join lock "owner") with
+  | Ok said -> if S.trim said == holder () then (let r = removeDirAll lock in ()) else ()
+  | Err _ -> ()
+
+-- Whether whoever holds `lock` is gone: a process of this machine that is
+-- no longer running. Anything that cannot be told -- a holder still
+-- writing its name, one from another machine, a machine whose name or
+-- whose processes cannot be had -- is gone only once the lock is ten
+-- minutes old.
+@pub fun abandoned (lock : String) =
+  let aged = \() -> older lock 600000 in
+  match readToString (Path.join lock "owner") with
+  | Err _ -> aged ()
+  | Ok said ->
+      let ws = S.split " " (S.trim said) in
+      let host = S.join " " (V.drop ws 1) in
+      match M.andThen S.toInt (V.get ws 0) with
+      | None -> aged ()
+      | Just pid ->
+          if S.isEmpty host or host != hostName () then aged ()
+          else
+            (match running pid with
+             | Just alive -> not alive
+             | None -> aged ())
+
+-- Whether process `pid` of this machine is running, where that can be told:
+-- on Linux by whether `/proc` has it; on Windows by `tasklist`; elsewhere
+-- by `ps -p`, which says so by ending 0 or 1 and saying nothing on error --
+-- anything else, as from a `ps` that takes no `-p`, tells nothing. This
+-- process is taken to be running: it never waits for a lock it holds.
+fun running (pid : Int) =
+  if pid == Proc.currentPid () then Just True
+  else if hostOs == "windows" then
+    (match Proc.run "tasklist" ["/FI", "PID eq ${show pid}", "/NH", "/FO", "CSV"] with
+     | Ok (code, out, _) -> if code == 0 then Just (S.contains "\"${show pid}\"" out) else None
+     | Err _ -> None)
+  else if isDir "/proc/self" then Just (isDir "/proc/${show pid}")
+  else
+    match Proc.run "ps" ["-p", show pid] with
+    | Ok (code, _, err) ->
+        if code == 0 then Just True
+        else if code == 1 and S.isEmpty (S.trim err) then Just False
+        else None
+    | Err _ -> None
+
+-- An abandoned lock taken away -- by one prompt at a time, which holds a
+-- second directory beside it while it looks again and takes it away, so
+-- that two prompts that both found it abandoned cannot take away the lock
+-- the quicker of them then made. That second directory is held for a
+-- moment, and is taken to be left behind after half a minute.
+fun brokenOpen (lock : String) =
+  let breaker = "${lock}.break" in
+  match createDir breaker with
+  | Ok _ ->
+      let r = if abandoned lock then removeDirAll lock else Ok () in
+      let u = removeDir breaker in
+      ()
+  | Err _ -> if older breaker 30000 then (let r = removeDir breaker in ()) else ()
+
+-- Whether what is at `path` was last written over `ms` milliseconds ago.
+fun older (path : String) (ms : Int) =
+  match metadata path with
+  | Ok (m : FileMeta) -> m.modified > 0 and now () - m.modified > ms
+  | Err _ -> False
+
+-- Whether the scratch package at `home` may be used: on Windows, where it
+-- is in the user's own temporary directory, always; elsewhere only where it
+-- is not there yet, or is a directory -- not a link -- the user running the
+-- prompt owns. A scratch directory under a shared `/tmp` that someone else
+-- made first is not built in, nor fetched into. Where `test` cannot be run
+-- at all, the directory is taken as it is.
+@pub fun ownedHere (home : String) =
+  if hostOs == "windows" then True
+  else
+    let says =
+      \flag ->
+        (match Proc.run "test" [flag, home] with
+         | Ok (code, _, _) -> Just (code == 0)
+         | Err _ -> None)
+    in
+    -- A link first: one that points nowhere is no directory either.
+    if M.unwrapOr False (says "-L") then False
+    else if not (isDir home) then True
+    else M.unwrapOr True (says "-O")
+
+-- --- tests ---------------------------------------------------------------------------
+
+@test fun aNameIsAPackagesOrNothing () =
+  let a = assert (validName "Semver") "a package's name" in
+  let b = assert (validName "Sha2") "with a digit" in
+  let c = assert (not (validName "semver")) "no capital" in
+  let d = assert (not (validName "Bad_Name")) "an underscore" in
+  let e = assert (not (validName "../Evil")) "a path" in
+  let f = assert (not (validName "A-b")) "a dash" in
+  let g = assert (not (validName "")) "nothing" in
+  assert (not (validName "Ünicode")) "a capital that is not ASCII"
+
+@test fun theNewestReleaseIsChosen () =
+  let refs =
+    [
+      ("HEAD", "aaa"),
+      ("refs/heads/master", "aaa"),
+      ("refs/tags/v0.1.0", "b1"),
+      ("refs/tags/v0.2.0", "b2"),
+      ("refs/tags/v0.2.0^{}", "b2c"),
+      ("refs/tags/v0.10.0", "b3"),
+      ("refs/tags/v1.0.0-rc1", "b4"),
+      ("refs/tags/nightly", "b5")
+    ]
+  in
+  let a =
+    assertEq
+      (M.map pinShown (pinFor refs))
+      (Just "0.10.0")
+      "by number, not by text, and no pre-release"
+  in
+  let rcs =
+    [("refs/tags/v1.0.0-rc9", "a"), ("refs/tags/v1.0.0-rc10", "b"), ("refs/tags/v1.0.0-rc2", "c")]
+  in
+  let b = assertEq (M.map pinShown (pinFor rcs)) (Just "1.0.0-rc10") "rc10 after rc9" in
+  assertEq
+    (M.map pinShown (pinFor [("HEAD", "h"), ("refs/tags/v1.0.0-a\"b", "x")]))
+    (Just "h")
+    "a tag with a quote in it is no release"
+
+@test fun aRepositoryWithNoReleasesIsPinnedAtItsCommit () =
+  assertEq
+    (M.map
+       pinShown
+       (pinFor [("HEAD", "0123456789abcdef"), ("refs/heads/master", "0123456789abcdef")]))
+    (Just "012345678")
+    "the default branch's commit"
+
+@test fun lsRemoteSaysWhetherItWasThere () =
+  let a =
+    assertEq
+      (match remoteFailure
+         "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n" with
+       | Remote.Missing -> True
+       | _ -> False)
+      True
+      "a password asked for: no such repository"
+  in
+  let b =
+    assertEq
+      (match remoteFailure
+         "remote: Repository not found.\nfatal: Authentication failed for 'https://github.com/meadow-lang/Semvr/'\n" with
+       | Remote.Missing -> True
+       | _ -> False)
+      True
+      "a password refused: no such repository"
+  in assertEq
+       (match remoteFailure
+          "fatal: unable to access 'https://github.com/meadow-lang/X/': Could not resolve host: github.com\n" with
+        | Remote.Unreachable _ -> True
+        | _ -> False)
+       True
+       "no host: not reached"
+
+@test fun aDependencyIsWrittenAndTakenOut () =
+  let base = "[package]\nname = \"repl\"\nversion = \"0.1.0\"\n" in
+  let one =
+    withDep
+      base
+      (Dep {
+         name = "Semver",
+         url = "https://github.com/meadow-lang/Semver",
+         pin = Pin.AtVersion "0.2.1"
+       })
+  in
+  let a =
+    assertEq
+      one
+      "[package]\nname = \"repl\"\nversion = \"0.1.0\"\n\n[dependencies]\nSemver = { git = \"https://github.com/meadow-lang/Semver\", version = \"0.2.1\" }\n"
+      "a section made"
+  in
+  let two =
+    withDep
+      one
+      (Dep { name = "Hex", url = "https://github.com/meadow-lang/Hex", pin = Pin.AtRev "abc" })
+  in
+  let b =
+    assertEq (V.map (\(d : Dep) -> d.name) (depsOf two)) ["Semver", "Hex"] "joined at its end"
+  in
+  let moved =
+    withDep
+      two
+      (Dep {
+         name = "Semver",
+         url = "https://github.com/meadow-lang/Semver",
+         pin = Pin.AtVersion "0.3.0"
+       })
+  in
+  let c =
+    assertEq
+      (V.map (\(d : Dep) -> pinShown d.pin) (depsOf moved))
+      ["0.3.0", "abc"]
+      "replaced where it was"
+  in assertEq
+       (withoutDep (withoutDep moved "Semver") "Hex")
+       (S.join "" [base, "\n[dependencies]\n"])
+       "taken out"
+
+@test fun aDependencyIsWrittenAsTomlReadsIt () =
+  let a =
+    assertEq (tomlString "C:/x \"y\" \\z") "\"C:/x \\\"y\\\" \\\\z\"" "a quote and a backslash"
+  in
+  let d =
+    assertEq
+      (tomlString (S.fromChars [C.fromCode 9, C.fromCode 127]))
+      "\"\\u0009\\u007F\""
+      "a tab and a delete"
+  in
+  let text =
+    "[package]\nname = \"Repl\"\n\n[dependencies] # fetched\nHex = { git = \"h\", rev = \"r\" }\n"
+  in
+  let added = withDep text (Dep { name = "Csv", url = "c", pin = Pin.AtVersion "0.1.0" }) in
+  let b = assertEq (V.len (S.split "[dependencies]" added)) 2 "into the section, comment and all" in
+  assertEq (V.map (\(d : Dep) -> d.name) (depsOf added)) ["Hex", "Csv"] "both read back"

@@ -541,6 +541,17 @@ compiles, and the LLVM IR a Silo build would. They are MeadowBoot's IRs, not
 the Rust compiler's: a definition's symbol is its binder (`meadow:repl:3/d7`),
 where the Rust compiler's is its name (`meadow:repl-3/x`).
 
+A `use` of a package the prompt does not have fetches it from the meadow-lang
+organisation (`src/Org.mw`): the name is checked to be a package's,
+`git ls-remote` finds its newest release (or its default branch's commit),
+which is pinned in the scratch package's `Meadow.toml`, and the back end's
+`__resolve`, run as a program of its own, fetches it and what it depends on
+and writes `Meadow.lock`; the scratch package is then built again and every
+entry after is compiled against its interface. `:deps`, `:update` and
+`:drop` keep those packages; `MEADOW_REPL_FETCH=0` turns fetching off. The
+Rust prompt has no packages, so the differential below has no session that
+fetches.
+
 What it does not do yet: Tab completes from the session's names, not from
 the compiler's scope at the cursor.
 

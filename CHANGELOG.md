@@ -310,6 +310,33 @@ last release is under _Unreleased_.
 
 ### Added
 
+- The REPL can `use` any package of the meadow-lang organisation on GitHub
+  without a project: the first time an entry names a package it does not
+  have, as in `use Semver`, it looks the repository up with
+  `git ls-remote`, says `fetching Semver 0.2.1 from
+  github.com/meadow-lang/Semver`, pins the newest release (or, with no
+  release, the default branch's commit) in its scratch package's
+  `Meadow.toml`, resolves it and what it depends on through the usual
+  dependency machinery, and runs the entry. What was fetched stays pinned in
+  that package's `Meadow.toml` and `Meadow.lock`, so later sessions reuse it
+  offline. `:deps` lists the packages, `:update [P]` moves them to their
+  newest release, and `:drop P` takes one out; both of those forget the
+  entries typed so far. Only meadow-lang is looked in, and only for a name
+  made of a capital and then letters and digits. A missing package, a
+  repository that is not a Meadow package, and an unreachable network are
+  each reported, and the session goes on. `MEADOW_REPL_FETCH=0` turns
+  fetching off. Fetched code is compiled and its macros run, which is why
+  only that organisation is looked in; a fetched package's own dependencies
+  come from whatever URLs its manifest names, with the user's git
+  credentials, trusted because the organisation vouches for its packages.
+  Git is never allowed to ask for a password, and gives up on a stalled
+  transfer; the lookup in meadow-lang also runs ssh in batch mode, while
+  the dependencies are fetched with the user's own ssh setup, as any
+  build fetches them. Two REPLs that share the scratch
+  package take turns changing it, its manifest is written whole, and
+  `Meadow.lock` is now written whole by every build. On Unix, a scratch
+  package that is a link, or that another user owns, is refused.
+
 - `meadowup` lists every tool it ships in one table, `meadowup::lang::TOOLS`:
   `meadow`, `meadowup`, `meadow-fmt`, `idyll` and `idyll-fmt`, each with its
   repository, its asset's name and its binaries. Each is installed, updated,
@@ -765,6 +792,20 @@ last release is under _Unreleased_.
   until it runs what it was forked for; asking the tool its version now
   tries a busy file again, for up to about five seconds. This made a test
   of meadowup putting itself in `bin` fail now and then.
+
+- Glade in a debug build of `meadow` no longer slows down in step with what
+  a program keeps alive. Each time native code handed an instruction to the
+  interpreter, a debug check walked the old generation's whole block table,
+  so a program that keeps adding to what it holds ran in quadratic time,
+  and slower still on a busy machine, where the collector lets the table
+  grow. This is what now and then failed `Std.Http`'s test that reading
+  takes time in step with length, under MeadowBoot in CI. The check is gone,
+  since only the old generation itself writes the table, each entry from
+  its own block. Whether the old generation is empty, which every
+  allocation asks, is now a count rather than a walk of the table. The test
+  now compares sizes ten times apart, where linear reading takes ten times
+  as long and quadratic a hundred, and keeps the least time of each over
+  five rounds.
 
 - `meadow` with no command shows its prompt at once. MeadowBoot's prompt
   waited for two things before it wrote its banner. First, a run of

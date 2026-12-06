@@ -64,9 +64,11 @@ use MeadowBoot.Core (
   CoreProgram, linkedUnits, prettyDefs, coreArena, coreRoot, coreFileDefs, coreDefId
 )
 use MeadowBoot.Cek as Cek
-use MeadowBoot.Unit (stdDir, scratchDir)
+use MeadowBoot.Unit (stdDir, scratchDir, absolute)
 use MeadowBoot.Channel (hostLibrary)
 use MeadowBoot.Tour (Step, steps)
+use MeadowBoot.Org as Org
+use MeadowBoot.Org (Remote, Pin, Dep)
 use Std.Collections.Vector as V
 use Std.Collections.HashMap as H
 use Std.Collections.HashMap (HashMap)
@@ -80,7 +82,7 @@ use Std.Maybe as M
 use Std.Maybe.Maybe.*
 use Std.Result.Result.*
 use Std.Path as Path
-use Std.Fs (writeString, createDirAll, exists)
+use Std.Fs (writeString, createDirAll, exists, readToString)
 use Std.Console (writeError)
 use Std.Process (getEnv)
 use Std.Process as Proc
@@ -134,10 +136,11 @@ record Host = {
   pages : Function
 }
 
--- The standard library's object, and what each of its definitions
--- mentions, by symbol: what every entry is linked with, read once.
+-- The objects of the standard library and of every package fetched, each
+-- after what it depends on, and what each of their definitions mentions,
+-- by symbol: what every entry is linked with, read once.
 record Library = {
-  object : Object,
+  objects : [Object],
   mentions : HashMap String [String]
 }
 
@@ -152,15 +155,17 @@ record Library = {
 @pub record Session = {
   typed : Ref String,
   home : String,
-  loading : Task (Result String (Compact Interface)),
+  loading : Task (Result String (Compact Base)),
   -- Whether `loading` has ended, however it ended: set by the thread, and
   -- read without waiting (`stdIfReady`).
   loaded : TVar Bool,
-  std : Ref (Maybe (Result String Interface)),
-  stdCore : Ref (Maybe CoreProgram),
+  std : Ref (Maybe (Result String Base)),
+  cores : Ref (Maybe [(String, CoreProgram)]),
   library : Ref (Maybe (Maybe Library)),
   host : Ref (Maybe (Maybe Host)),
   kept : Ref [Kept],
+  -- The packages looked for in meadow-lang this session and not there.
+  missing : Ref [String],
   uses : Ref [String],
   engine : Ref String,
   timing : Ref Bool,
@@ -192,7 +197,7 @@ record Library = {
   let loading =
     Thread.spawn (\() ->
       Thread.finally (\() -> Stm.atomically (\() -> Stm.writeTVar loaded True)) (\() ->
-        Res.map Compact.make (loadStd home)))
+        Res.map Compact.make (loadBase home)))
   in
   let u = Thread.defer (\() -> finishing loading loaded) in
   Session {
@@ -201,10 +206,11 @@ record Library = {
     loading,
     loaded,
     std = newRef None,
-    stdCore = newRef None,
+    cores = newRef None,
     library = newRef None,
     host = newRef None,
     kept = newRef [],
+    missing = newRef [],
     uses = newRef [],
     engine = newRef "jit",
     timing = newRef False,
@@ -217,46 +223,89 @@ record Library = {
 
 -- Where the prompt's units are made: a package of its own in the scratch
 -- directory, which the standard library is built for once and then kept.
-fun homeDir () = Path.join (scratchDir ()) "meadowboot-repl"
+-- It is handed to other runs of this program, and to git, as an argument,
+-- so it never starts with `-`, which would be read as an option.
+fun homeDir () =
+  let home = absolute (Path.join (scratchDir ()) "meadowboot-repl") in
+  if S.startsWith "-" home then "./${home}" else home
 
--- The standard library, built for the package at `home` by another run of
--- this program -- so that what a build says does not reach the prompt --
--- and its interface read back. That run is `units`, which builds and does
--- no more; `infer` would also read the library's interface and infer the
--- package's one module, which is most of a second, on every start.
-fun loadStd (home : String) =
-  let main = Path.joinAll [home, "src", "Main.mw"] in
-  let made =
-    if exists main then ()
-    else
-      (let a = createDirAll (Path.join home "src") in
-       let b =
-         writeString (
-           Path.join home "Meadow.toml",
-           "[package]\nname = \"repl\"\nversion = \"0.1.0\"\n"
-         )
-       in
-       let c = writeString (main, "def result = ()\n") in
-       ())
-  in
-  let built = Proc.run (Proc.currentExe ()) ["units", home] in
+-- What the prompt's package is built with: the standard library's
+-- interface, and those of the packages it depends on -- the ones fetched
+-- from meadow-lang (`Org`) -- which every entry is compiled against.
+record Base = {
+  std : Interface,
+  deps : [Interface]
+}
+
+-- The standard library and the packages fetched before, built for the
+-- package at `home` by another run of this program -- so that what a build
+-- says does not reach the prompt -- and their interfaces read back. That
+-- run is `units`, which builds and does no more; `infer` would also read
+-- the library's interface and infer the package's one module, which is
+-- most of a second, on every start. Two prompts share the package, and
+-- take turns at building it (`Org.inTurn`). One that is a link, or someone
+-- else's, is not built in (`Org.ownedHere`).
+fun loadBase (home : String) =
+  if not (Org.ownedHere home) then
+    Err
+      "the prompt's scratch package, ${home}, is a link or belongs to someone else, so nothing is built in it"
+  else
+    let main = Path.joinAll [home, "src", "Main.mw"] in
+    let made =
+      if exists main then ()
+      else
+        (let a = createDirAll (Path.join home "src") in
+         let b =
+           Org.writeWhole
+             (Path.join home "Meadow.toml")
+             "[package]\nname = \"Repl\"\nversion = \"0.1.0\"\n"
+         in
+         let c = writeString (main, "def result = ()\n") in
+         ())
+    in
+    let built =
+      match Org.inTurn home (\() -> unitsBuilt home) with
+      | Ok r -> r
+      | Err why ->
+          (let w =
+             writeError
+               (if S.startsWith "the lock " why then
+                  "meadowboot: ${why}; building the prompt's package without it\n"
+                else
+                  "meadowboot: another prompt has held ${Org.lockPath home} for half a minute; building the prompt's package without waiting for it\n")
+           in unitsBuilt home)
+    in baseAt home
+
+-- The package at `home` and what it depends on built by `units`.
+fun unitsBuilt (home : String) = Proc.run (Proc.currentExe ()) ["units", home]
+
+-- What the last build of the package at `home` built it with.
+fun baseAt (home : String) =
   match givenUnits "debug" home home with
-  | Err why -> Err why
+  | Err why ->
+      Err
+        (if V.isEmpty (Org.depsOf (manifestAt home)) then why
+         else "${why} (a package fetched from meadow-lang may be what does not build: `:drop` it)")
   | Ok g ->
-      (match stdOf (unitImports g) with
-       | Just (_, i) -> Ok i
-       | None -> Err "the build has no standard library")
+      let imports = V.map snd (unitImports g) in
+      match V.find (\(i : Interface) -> i.package == "Std") imports with
+      | Just std ->
+          Ok (Base { std, deps = V.filter (\(i : Interface) -> i.package != "Std") imports })
+      | None -> Err "the build has no standard library"
 
--- The standard library's interface, or why `loadStd` could not have it:
+-- The manifest of the package at `home`, or nothing.
+fun manifestAt (home : String) = Res.unwrapOr "" (readToString (Path.join home "Meadow.toml"))
+
+-- What the package is built with, or why `loadBase` could not have it:
 -- waited for, the first time it is asked for, from the thread `newSession`
 -- started, and kept. What reads the package at `home` asks for it first, so
 -- nothing reads that build while the thread is still making it. The thread
--- hands the interface over compacted, which the thread pays for: a value
--- that crosses from one thread to another is otherwise copied as it
--- arrives, here a tenth of a second of the first entry's. Should the thread
--- itself fail -- the runtime stopping it, rather than `loadStd` answering
--- `Err` -- the wait fails with it, here, as the prompt's start once did.
-fun stdLoaded (s : Session) : Result String Interface ! { Thread | e } =
+-- hands it over compacted, which the thread pays for: a value that crosses
+-- from one thread to another is otherwise copied as it arrives, here a
+-- tenth of a second of the first entry's. Should the thread itself fail --
+-- the runtime stopping it, rather than `loadBase` answering `Err` -- the
+-- wait fails with it, here, as the prompt's start once did.
+fun baseLoaded (s : Session) : Result String Base ! { Thread | e } =
   match getRef s.std with
   | Just known -> known
   | None ->
@@ -264,23 +313,34 @@ fun stdLoaded (s : Session) : Result String Interface ! { Thread | e } =
       let u = setRef s.std (Just known) in
       known
 
+-- The standard library's interface, or why it could not be had.
+fun stdLoaded (s : Session) : Result String Interface ! { Thread | e } =
+  Res.map (\(b : Base) -> b.std) (baseLoaded s)
+
 -- The interface alone, where there is one.
 fun stdNow (s : Session) : Maybe Interface ! { Thread | e } = Res.toMaybe (stdLoaded s)
+
+-- The interfaces of the packages fetched, where there are any.
+fun depsNow (s : Session) : [Interface] ! { Thread | e } =
+  match baseLoaded s with
+  | Ok (b : Base) -> b.deps
+  | Err _ -> []
 
 -- The interface if the thread has ended, and nothing, without waiting, if
 -- it has not: for Tab, which is pressed with the terminal in raw mode, where
 -- a wait of seconds would be a line that answers no key, Ctrl-C included.
--- Until the library is there, Tab offers the session's own names.
+-- Until the library is there, Tab offers the session's own names. Nothing
+-- Tab does fetches a package either: only an entry that is run does.
 fun stdIfReady (s : Session) : Maybe Interface ! { Thread | e } =
   match getRef s.std with
-  | Just known -> Res.toMaybe known
+  | Just known -> Res.toMaybe (Res.map (\(b : Base) -> b.std) known)
   | None -> if Stm.readTVarIO s.loaded then stdNow s else None
 
 -- What the prompt does as it ends, with the thread still building: says
 -- so, on standard error, and waits for it. The terminal is the shell's
 -- again by then, so a second Ctrl-C ends this program and the build with
 -- it.
-fun finishing (loading : Task (Result String (Compact Interface))) (loaded : TVar Bool) =
+fun finishing (loading : Task (Result String (Compact Base))) (loaded : TVar Bool) =
   if Stm.readTVarIO loaded then ()
   else
     (let said =
@@ -289,32 +349,86 @@ fun finishing (loading : Task (Result String (Compact Interface))) (loaded : TVa
      let done = Thread.await loading in
      ())
 
--- The standard library among what a unit imports: where it is, and its
--- interface.
-fun stdOf (imports : [(String, Interface)]) : Maybe (String, Interface) =
-  V.find (\(x : (String, Interface)) -> (snd x).package == "Std") imports
+-- The package built again, after its dependencies changed, and what it is
+-- built with read back: what the build said, and the library's core and
+-- object to be read again when next wanted.
+fun rebuilt (s : Session) =
+  let built = unitsBuilt s.home in
+  let base = baseAt s.home in
+  let a = if Res.isOk base then setRef s.std (Just base) else () in
+  let b = setRef s.cores None in
+  let c = setRef s.library None in
+  built
 
--- The standard library's core, made the first time something is run.
-fun stdCoreOf (s : Session) =
-  match getRef s.stdCore with
-  | Just c -> Just c
+-- A unit the package is built with: its directory, its package, and the
+-- unit as its build left it.
+record BaseUnit = {
+  dir : String,
+  pkg : String,
+  given : Given Interface
+}
+
+-- Every unit the package at `home` is built with -- the standard library,
+-- each package fetched and each that one depends on -- each once, and after
+-- what it depends on.
+fun baseUnits (home : String) =
+  match givenUnits "debug" home home with
+  | Err why -> Err why
+  | Ok g ->
+      V.foldl
+        (\acc x ->
+          match acc with
+          | Err why -> Err why
+          | Ok done -> withUnit home x done)
+        (Ok [])
+        (unitImports g)
+
+fun withUnit (home : String) (x : (String, Interface)) (done : [BaseUnit]) =
+  let dir = fst x in
+  if V.any (\(b : BaseUnit) -> b.dir == dir) done then Ok done
+  else
+    match givenUnits "debug" home dir with
+    | Err why -> Err why
+    | Ok u ->
+        let before =
+          V.foldl
+            (\acc y ->
+              match acc with
+              | Err why -> Err why
+              | Ok d -> withUnit home y d)
+            (Ok done)
+            (unitImports u)
+        in match before with
+           | Err why -> Err why
+           | Ok d ->
+               if V.any (\(b : BaseUnit) -> b.dir == dir) d then Ok d
+               else Ok (V.pushBack d (BaseUnit { dir, pkg = (snd x).package, given = u }))
+
+-- The core of every unit the package is built with, each with its package,
+-- made the first time something is run.
+fun coresOf (s : Session) =
+  match getRef s.cores with
+  | Just cs -> cs
   | None ->
       -- Waited for only so that the build below is finished; what it
       -- answers is not needed here.
-      let ready = stdLoaded s in
+      let ready = baseLoaded s in
       let made =
-        (match givenUnits "debug" s.home s.home with
-         | Ok g ->
-             (match stdOf (unitImports g) with
-              | Just (dir, _) ->
-                  (match givenUnits "debug" s.home dir with
-                   | Ok u -> compilerWhole (unitDatabase u) 0
-                   | Err _ -> None)
-              | None -> None)
-         | Err _ -> None)
+        (match baseUnits s.home with
+         | Ok units ->
+             V.concatMap
+               (\(b : BaseUnit) ->
+                 match compilerWhole (unitDatabase b.given) 0 with
+                 | Just c -> [(b.pkg, c)]
+                 | None -> [])
+               units
+         | Err _ -> [])
       in
-      let u = setRef s.stdCore made in
+      let u = setRef s.cores (Just made) in
       made
+
+-- The standard library's core.
+fun stdCoreOf (s : Session) = M.map snd (V.find (\c -> fst c == "Std") (coresOf s))
 
 -- --- what is typed --------------------------------------------------------------
 
@@ -643,15 +757,32 @@ fun handled (s : Session) (input : String) (mode : Mode) (timed : Bool) say =
             ]
           in
           let before = V.map (\(k : Kept) -> k.interface) (getRef s.kept) in
-          let done = enteredUnit (cfgFor s) dir (V.pushFront before std) files in
+          let first = enteredUnit (cfgFor s) dir (V.concat [[std], depsNow s, before]) files in
+          -- A package the entry `use`s that the prompt does not have yet is
+          -- fetched from meadow-lang, and the entry compiled again; where it
+          -- cannot be, why is said in place of what the compiler said.
+          let wanted = missingPackages s input first.wrong in
+          let (done, refused) =
+            if V.isEmpty wanted then (first, False)
+            else
+              (match fetched s wanted say with
+               | Ok _ ->
+                   (enteredUnit (cfgFor s) dir (V.concat [[std], depsNow s, before]) files, False)
+               | Err (why, also) -> (let w = say (Spoken.ToErr why) in (first, not also)))
+          in
           let shift = if isExpr then stringByteLength itPrefix else 0 in
           let wrong =
-            V.map (\w -> placedIn input (V.len uses) (stringByteLength ahead) shift w) done.wrong
+            if refused then []
+            else
+              V.map (\w -> placedIn input (V.len uses) (stringByteLength ahead) shift w) done.wrong
           in
           let wrongly =
             if V.isEmpty wrong then [] else [wrongPart (drawn s.colour "repl" input wrong)]
           in
-          let values = V.filter (\e -> isBinding e and seen done.interface e) done.exports in
+          let values =
+            if refused then []
+            else V.filter (\e -> isBinding e and seen done.interface e) done.exports
+          in
           let label = if isExpr then Just (labelOf input) else None in
           -- A name the entry says nothing binds names no binding: its type
           -- is the error's.
@@ -669,7 +800,7 @@ fun handled (s : Session) (input : String) (mode : Mode) (timed : Bool) say =
                       | _ -> schemeOf e)))
               values
           in
-          let hadError = not (V.isEmpty wrong) in
+          let hadError = refused or not (V.isEmpty wrong) in
           let types =
             if V.isEmpty values and not hadError then
               V.concatMap
@@ -946,27 +1077,25 @@ fun hostIn (lib : String) =
       | (Ok run, Ok pages) -> Just (Host { run, pages })
       | _ -> None
 
--- The standard library's object, read back from where its build wrote it
--- the first time it is wanted, with what each definition mentions.
+-- The objects of the standard library and of the packages fetched, read
+-- back from where their builds wrote them the first time they are wanted,
+-- with what each definition mentions: none at all where one of them is
+-- missing, and the entry is then run on the CEK machine.
 fun libraryOf (s : Session) =
   match getRef s.library with
   | Just l -> l
   | None ->
       -- Waited for only so that the build below is finished; what it
       -- answers is not needed here.
-      let ready = stdLoaded s in
+      let ready = baseLoaded s in
       let made =
-        (match givenUnits "debug" s.home s.home with
-         | Ok g ->
-             (match stdOf (unitImports g) with
-              | Just (dir, _) ->
-                  (match givenUnits "debug" s.home dir with
-                   | Ok (u : Given Interface) ->
-                       M.map
-                         (\o -> Library { object = o, mentions = mentioning H.empty o })
-                         (objectAt (unitOut u) "Std")
-                   | Err _ -> None)
-              | None -> None)
+        (match baseUnits s.home with
+         | Ok units ->
+             (let read = V.map (\(b : BaseUnit) -> objectAt (unitOut b.given) b.pkg) units in
+              if V.isEmpty read or not (V.all M.isSome read) then None
+              else
+                (let objects = V.concatMap (\o -> M.unwrapOr [] (M.map (\x -> [x]) o)) read in
+                 Just (Library { objects, mentions = V.foldl mentioning H.empty objects })))
          | Err _ -> None)
       in
       let u = setRef s.library (Just made) in
@@ -986,7 +1115,7 @@ fun linkedEntry (s : Session) (k : Kept) (e : Export) =
   | (Just lib, Just own) ->
       let objects =
         V.concat [
-          [lib.object],
+          lib.objects,
           V.concatMap (\(x : Kept) -> M.unwrapOr [] (M.map (\o -> [o]) x.object)) (getRef s.kept),
           [own]
         ]
@@ -1004,7 +1133,7 @@ fun programOf
     (e : Export)
     (wanted : [String])
     : String =
-  let mentions = V.foldl mentioning lib.mentions (V.drop objects 1) in
+  let mentions = V.foldl mentioning lib.mentions (V.drop objects (V.len lib.objects)) in
   let kept = reached mentions wanted H.empty in
   let sc = M.unwrapOr (Scheme { quant = [], preds = [], ty = Type.Error, lacks = [] }) e.scheme in
   let (before, after) =
@@ -1051,7 +1180,7 @@ fun onCek (s : Session) (k : Kept) (e : Export) (checked : Int) (timed : Bool) =
   let t0 = monotonic () in
   let units =
     V.concat [
-      (match stdCoreOf s with | Just c -> [c] | None -> []),
+      V.map snd (coresOf s),
       V.concatMap (\(x : Kept) -> M.unwrapOr [] (M.map (\c -> [c]) x.core)) (getRef s.kept),
       M.unwrapOr [] (M.map (\c -> [c]) k.core)
     ]
@@ -1108,6 +1237,392 @@ fun timing (on : Bool) (total : String) (parts : String) : String =
 
 fun twoDigits (n : Int) : String = if n < 10 then "0${show n}" else show n
 
+-- --- packages from meadow-lang ---------------------------------------------------
+
+-- The packages an entry `use`s that the prompt does not have, by what the
+-- compiler said of it: each first segment of one of its `use`s with a
+-- capital, which names no module -- not the standard library, nor a
+-- package fetched before, nor a type an entry declared.
+fun missingPackages (s : Session) (input : String) (wrong : [String]) =
+  let known = V.pushBack (V.map (\(i : Interface) -> i.package) (depsNow s)) "Std" in
+  let types =
+    V.concatMap
+      (\(k : Kept) ->
+        V.concatMap (\(e : Export) -> if e.kind == "t" then [e.name] else []) k.exports)
+      (getRef s.kept)
+  in V.foldl
+       (\acc x ->
+         if V.elem x acc
+           or V.elem x known
+           or V.elem x types
+           or not (V.any (\w -> namesNoModule x w) wrong) then acc
+         else V.pushBack acc x)
+       []
+       (usedPackages input)
+
+-- Whether a problem the compiler found is that `x`, or a module under it,
+-- is no module: "no module `Trellis`", or "no module `Trellis.Node`".
+fun namesNoModule (x : String) (w : String) : Bool =
+  S.contains "no module `${x}`" w or S.contains "no module `${x}." w
+
+-- The first segment of each path `input` `use`s that starts with a capital.
+fun usedPackages (input : String) : [String] =
+  V.concatMap
+    (\line ->
+      let ws = V.filter (\w -> not (S.isEmpty w)) (S.split " " (spacedOut line)) in
+      let at =
+        if V.getOr "" ws 0 == "use" then 1
+        else if S.startsWith "@" (V.getOr "" ws 0) and V.getOr "" ws 1 == "use" then 2
+        else 0
+      in
+      let first =
+        S.fromChars (V.takeWhile (\c -> c != '.' and c != '(') (S.chars (V.getOr "" ws at)))
+      in if at > 0 and C.isUpper (V.getOr ' ' (S.chars first) 0) then [first] else [])
+    (S.split "\n" input)
+
+-- `wanted`, fetched from meadow-lang into the prompt's package, and the
+-- package built with them: what is fetched is said as it is looked up,
+-- each on a line of its own.
+fun fetched (s : Session) (wanted : [String]) say =
+  match V.find (\x -> not (Org.validName x)) wanted with
+  | Just bad -> Err (notAName bad, False)
+  | None ->
+      if not (Org.fetchOn ()) then
+        Err (
+          "no package `${S.join "`, `" wanted}` in the prompt, and fetching from meadow-lang is off (`MEADOW_REPL_FETCH=0`)",
+          False
+        )
+      else
+        -- Looked up before the scratch package is changed, and without
+        -- holding it from another prompt meanwhile; what another prompt
+        -- has fetched already is not looked up again.
+        let present = V.map (\(d : Dep) -> d.name) (fetchedDeps s) in
+        -- Nor is anything looked up -- git run in it -- from a scratch
+        -- package that is not this user's.
+        let looked =
+          if not (Org.ownedHere s.home) then Err (notOwned s, False)
+          else lookedUpAll s (V.filter (\x -> not (V.elem x present)) wanted) say
+        in match looked with
+           | Err failed -> Err failed
+           | Ok found ->
+               -- Said once every name is found: an entry that names one
+               -- package that is not there fetches none.
+               let said =
+                 V.foldl
+                   (\u (d : Dep) ->
+                     say
+                       (Spoken.ToErr
+                          "fetching ${d.name} ${Org.pinShown d.pin} from ${Org.shownUrl d.url}"))
+                   ()
+                   found
+               in
+               let added = newRef [] in
+               let edit =
+                 \text ->
+                   (let had = V.map (\(d : Dep) -> d.name) (Org.depsOf text) in
+                    let u =
+                      setRef
+                        added
+                        (V.concatMap
+                           (\(d : Dep) -> if V.elem d.name had then [] else [d.name])
+                           found)
+                    in Ok (V.foldl Org.withDep text found))
+               in match changed s edit with
+                  | Ok _ -> namedAsUsed s wanted (getRef added)
+                  | Err why -> Err (explained wanted why, False)
+
+-- Each of `wanted`, fetched, is a package of that name: a repository whose
+-- package calls itself something else -- `MeadowTorch` holds `Torch`, and
+-- GitHub answers for `SEMVER` with `Semver` -- is one `use` cannot name,
+-- and is taken out again, where this prompt put it in: what another
+-- prompt fetched is its own.
+fun namedAsUsed (s : Session) (wanted : [String]) (added : [String]) =
+  let have = V.map (\(i : Interface) -> i.package) (depsNow s) in
+  match V.find (\x -> not (V.elem x have)) wanted with
+  | None -> Ok ()
+  | Just x ->
+      let out = if V.elem x added then changed s (\text -> Ok (Org.withoutDep text x)) else Ok () in
+      match V.find (\h -> S.toLower h == S.toLower x) have with
+      | Just h -> Err ("no package `${x}` in meadow-lang, but there is `${h}`: `use ${h}`", False)
+      | None ->
+          Err (
+            "the repository of `${x}` in meadow-lang holds a package with another name, which `use ${x}` cannot name",
+            False
+          )
+
+fun notOwned (s : Session) : String =
+  "the prompt's scratch package, ${s.home}, is a link or belongs to someone else, so it is not changed"
+
+fun notAName (x : String) : String =
+  "`${x}` is not a name a meadow-lang package has: a capital, then letters and digits"
+
+-- What looking a package up found: what to pin it at; that there is no
+-- such package; or that the organisation could not be reached.
+data Lookup = Pinned Pin | Absent String | Unreached String
+
+-- Each of `names` looked up in meadow-lang, and said as it is found: what
+-- to pin each at, or why one cannot be -- with whether what the compiler
+-- said of the entry is to be said too, as it is where the network could
+-- not be reached and the name may only be mistyped. A name found missing
+-- is not looked for again in the session.
+fun lookedUpAll (s : Session) (names : [String]) say =
+  V.foldl
+    (\acc x ->
+      match acc with
+      | Err failed -> Err failed
+      | Ok found ->
+          if V.elem x (getRef s.missing) then
+            Err ("no package `${x}` in meadow-lang (looked for earlier in this session)", False)
+          else
+            match Org.urlOf x with
+            | Err why -> Err (why, False)
+            | Ok url ->
+                match lookedUp s.home x url with
+                | Lookup.Absent why ->
+                    (let u = setRef s.missing (V.pushBack (getRef s.missing) x) in Err (why, False))
+                | Lookup.Unreached why -> Err (why, True)
+                | Lookup.Pinned pin -> Ok (V.pushBack found (Dep { name = x, url, pin })))
+    (Ok [])
+    names
+
+-- What package `x`, whose repository would be at `url`, is to be pinned at.
+fun lookedUp (home : String) (x : String) (url : String) =
+  match Org.remoteOf home url with
+  | Remote.Missing ->
+      Lookup.Absent "no package `${x}` in meadow-lang: there is no repository ${Org.shownUrl url}"
+  | Remote.Unreachable why ->
+      Lookup.Unreached "could not reach ${siteOf url} to look for `${x}`: ${why}"
+  | Remote.Found refs ->
+      (match Org.pinFor refs with
+       | Just pin -> Lookup.Pinned pin
+       | None -> Lookup.Absent "no package `${x}` in meadow-lang: ${Org.shownUrl url} is empty")
+
+-- The host a repository's URL is on, as the prompt says it.
+fun siteOf (url : String) : String =
+  let shown = Org.shownUrl url in
+  if S.contains "://" url then V.getOr shown (S.split "/" shown) 0 else shown
+
+-- Why fetching `wanted` failed, as the prompt says it: a repository with
+-- no manifest at its root is no package.
+fun explained (wanted : [String]) (why : String) : String =
+  match V.find
+    (\x -> S.contains "`${x}` from" why and S.contains "has no `Meadow.toml`" why)
+    wanted with
+  | Just x ->
+      "no package `${x}` in meadow-lang: its repository has no `Meadow.toml`, so it is not a Meadow package"
+  | None -> why
+
+-- The prompt's package with its manifest changed by `edit`, its
+-- dependencies resolved and fetched, and built again -- in turn with any
+-- other prompt sharing it, and the manifest written whole. Where any of
+-- that fails, the manifest is put back as it was, and so is the build.
+fun changed (s : Session) edit =
+  let manifest = Path.join s.home "Meadow.toml" in
+  let turn =
+    if not (Org.ownedHere s.home) then Err (notOwned s)
+    else
+      Org.inTurn s.home (\() ->
+        match readToString manifest with
+        | Err why -> Err "the prompt's manifest could not be read: ${why}"
+        | Ok old ->
+            match edit (Org.namedRepl old) with
+            | Err why -> Err why
+            | Ok new ->
+                -- Nothing to change; but another prompt may have changed it
+                -- since this one read what it is built with, and then the
+                -- package is built for this one too.
+                if new == old then (if builtWith s new then Ok () else settled s)
+                else
+                  match Org.writeWhole manifest new with
+                  | Err why -> Err "the prompt's manifest could not be written: ${why}"
+                  | Ok _ ->
+                      match settled s with
+                      | Ok _ -> Ok ()
+                      | Err why ->
+                          (let back = Org.writeWhole manifest old in
+                           let again = settled s in
+                           Err why))
+  in match turn with | Ok r -> r | Err why -> Err why
+
+-- Whether what this prompt read of its package's build has every
+-- dependency the manifest `text` names.
+fun builtWith (s : Session) (text : String) =
+  let have = V.map (\(i : Interface) -> i.package) (depsNow s) in
+  V.all (\(d : Dep) -> V.elem d.name have) (Org.depsOf text)
+
+-- The prompt's package resolved -- what it depends on fetched, and
+-- `Meadow.lock` written, by the dependency machinery every build uses --
+-- and built again.
+fun settled (s : Session) =
+  match resolvedAt s.home with
+  | Err why -> Err why
+  | Ok _ ->
+      match rebuilt s with
+      | Err why -> Err "the build could not be run: ${why}"
+      | Ok (code, out, err) ->
+          if code == 0 then Ok ()
+          else Err "the packages did not build:\n${lastLines (out ++ err) 12}"
+
+-- The package at `home` resolved by the back end's `__resolve`, in a run of
+-- this program of its own, so that what it says while fetching does not
+-- reach the prompt, and with git told never to ask for a password nor to
+-- wait on a stalled transfer (`Org.quietGit`) -- ssh is run as the user
+-- runs it, as for any build: what it could not resolve is
+-- what it says at the margin, its progress being indented.
+fun resolvedAt (home : String) =
+  let command =
+    V.foldl
+      (\cmd e -> Proc.withEnv e cmd)
+      (Proc.command (Proc.currentExe ()) |> Proc.withArgs ["__resolve", "--as", "dis", home])
+      Org.quietGit
+  in match Proc.spawn command with
+     | Err why -> Err "the packages could not be resolved: ${why}"
+     | Ok (code, out, err) ->
+         if code == 0 then Ok ()
+         else
+           (let said =
+              V.filter
+                (\l -> not (S.isEmpty (S.trim l)) and not (S.startsWith " " l))
+                (S.lines (out ++ "\n" ++ err))
+            in Err (S.join "\n" (V.drop said (max 0 (V.len said - 8)))))
+
+-- The last `n` lines of `text` with anything on them.
+fun lastLines (text : String) (n : Int) : String =
+  let ls = V.filter (\l -> not (S.isEmpty (S.trim l))) (S.lines text) in
+  S.join "\n" (V.drop ls (max 0 (V.len ls - n)))
+
+-- The packages fetched into the prompt's package.
+fun fetchedDeps (s : Session) = Org.depsOf (manifestAt s.home)
+
+-- `:deps`: each package fetched, with its version and where it is from.
+fun depsListed (s : Session) =
+  let ready = baseLoaded s in
+  let ds = fetchedDeps s in
+  if V.isEmpty ds then
+    "(no packages yet: `use` one of meadow-lang's, as `use Semver`, and it is fetched)"
+  else
+    let width = V.foldl (\w (d : Dep) -> max w (S.charLength d.name)) 0 ds in
+    S.join
+      "\n"
+      (V.map
+         (\(d : Dep) -> "${padded d.name width}  ${Org.pinShown d.pin}  ${Org.shownUrl d.url}")
+         ds)
+
+-- What `:update` and `:drop` are given: one of the packages fetched, by
+-- name, or why it is not one.
+fun fetchedNamed (s : Session) (name : String) =
+  if not (Org.validName name) then Err "(${notAName name})"
+  else if V.any (\(d : Dep) -> d.name == name) (fetchedDeps s) then Ok name
+  else Err "(`${name}` is not one of the prompt's packages: `:deps` lists them)"
+
+-- `:update` and `:update X`: every package fetched, or the one named, moved
+-- to its newest release -- or to its default branch's newest commit, where
+-- it has tagged none. The entries so far were compiled against what it
+-- moved from, and are forgotten.
+fun updated (s : Session) (rest : String) =
+  let ready = baseLoaded s in
+  let name = S.trim rest in
+  let chosen = if S.isEmpty name then Ok "" else fetchedNamed s name in
+  match chosen with
+  | Err why -> why
+  | Ok _ ->
+      if not (Org.fetchOn ()) then "(fetching from meadow-lang is off: `MEADOW_REPL_FETCH=0`)"
+      else if not (Org.ownedHere s.home) then "(${notOwned s})"
+      else
+        let targets = V.filter (\(d : Dep) -> S.isEmpty name or d.name == name) (fetchedDeps s) in
+        if V.isEmpty targets then
+          "(no packages yet: `use` one of meadow-lang's, as `use Semver`, and it is fetched)"
+        else
+          let looked = V.map (\(d : Dep) -> (d, lookedUpAgain s.home d)) targets in
+          let failures =
+            V.concatMap (\x -> match x with | (_, Err why) -> ["(${why})"] | _ -> []) looked
+          in
+          let moves =
+            V.concatMap
+              (\x ->
+                match x with
+                | ((d : Dep), Ok pin) -> if samePin pin d.pin then [] else [(d, pin)]
+                | _ -> [])
+              looked
+          in if V.isEmpty moves then
+               S.join
+                 "\n"
+                 (V.pushBack
+                    failures
+                    (if V.isEmpty failures then
+                       (if S.isEmpty name then "(every package is at its newest release)"
+                        else
+                          "(${name} is at its newest: ${M.unwrapOr "" (M.map (\(d : Dep) -> Org.pinShown d.pin) (V.get targets 0))})")
+                     else ""))
+             else
+               let moved =
+                 \text ->
+                   Ok
+                     (V.foldl
+                        (\t m ->
+                          match m with
+                          | ((d : Dep), pin) -> Org.withDep t { d | pin = pin })
+                        text
+                        moves)
+               in match changed s moved with
+                  | Err why -> S.join "\n" (V.pushBack failures "(could not update: ${why})")
+                  | Ok _ ->
+                      S.join
+                        "\n"
+                        (V.concat [
+                           failures,
+                           V.map
+                             (\m ->
+                               match m with
+                               | ((d : Dep), pin) ->
+                                   "updated ${d.name} ${Org.pinShown d.pin} -> ${Org.pinShown pin}")
+                             moves,
+                           forgotten s
+                         ])
+
+-- What dependency `d` is to be pinned at now: looked up where it was
+-- fetched from, if that is where meadow-lang's package of its name is.
+fun lookedUpAgain (home : String) (d : Dep) =
+  match Org.urlOf d.name with
+  | Err why -> Err why
+  | Ok url ->
+      if url != d.url then
+        Err
+          "${d.name} is not from meadow-lang (it is from ${Org.shownUrl d.url}), and is left as it is"
+      else
+        match lookedUp home d.name url with
+        | Lookup.Pinned pin -> Ok pin
+        | Lookup.Absent why -> Err why
+        | Lookup.Unreached why -> Err why
+
+fun samePin (a : Pin) (b : Pin) : Bool =
+  match (a, b) with
+  | (Pin.AtVersion x, Pin.AtVersion y) -> x == y
+  | (Pin.AtRev x, Pin.AtRev y) -> x == y
+  | _ -> False
+
+-- `:drop X`: package `X` taken out of the prompt's package. The entries so
+-- far may have used it, and are forgotten.
+fun dropped (s : Session) (rest : String) =
+  let ready = baseLoaded s in
+  let name = S.trim rest in
+  if S.isEmpty name then "(`:drop` takes the package to drop: `:deps` lists them)"
+  else
+    match fetchedNamed s name with
+    | Err why -> why
+    | Ok _ ->
+        match changed s (\text -> Ok (Org.withoutDep text name)) with
+        | Err why -> "(could not drop ${name}: ${why})"
+        | Ok _ -> S.join "\n" (V.pushFront (forgotten s) "(dropped ${name})")
+
+-- The entries so far forgotten, where there are any, as `:reset` forgets
+-- them, and that said.
+fun forgotten (s : Session) =
+  if V.isEmpty (getRef s.kept) then []
+  else
+    (let r = reset s in
+     ["(the entries so far were forgotten: they were compiled against the packages as they were)"])
+
 -- --- the banner and `:help` ----------------------------------------------------
 
 def logo : String =
@@ -1151,7 +1666,10 @@ def commandList : [(String, String)] =
     (":time", "time every entry from now on, or stop"),
     (":time <expr>", "time just this entry"),
     (":tour", "a guided tour of the language, one step at a time"),
-    (":next / :back", "move through it; `:try` puts its example on the prompt")
+    (":next / :back", "move through it; `:try` puts its example on the prompt"),
+    (":deps", "the packages fetched from meadow-lang, with their versions"),
+    (":update [<pkg>]", "move them, or one, to the newest release"),
+    (":drop <pkg>", "take one out")
   ]
 
 fun padded (s : String) (width : Int) : String = s ++ S.repeat " " (max 0 (width - S.charLength s))
@@ -1173,7 +1691,10 @@ fun helpIn (on : Bool) : String =
          "  ${command "Ctrl+F"} finds a declaration — by name, or by a type like ${key "[a] -> Int"}.",
          "  ${paint on "1" "Multi-line"}: ${key "Alt+Enter"} / ${key "Ctrl+J"} insert a newline; an unfinished line (open bracket,",
          "  dangling operator, trailing `\\`, a signature, `| ...` arms) keeps reading.",
-         "  End a multi-line entry with a blank line."
+         "  End a multi-line entry with a blank line.",
+         "  ${paint on "1" "Packages"}: ${key "use Semver"} fetches a package of github.com/meadow-lang the",
+         "  first time, at its newest release, and later prompts reuse it offline.",
+         "  ${key "MEADOW_REPL_FETCH=0"} turns fetching off."
        ],
        (if hostOs == "macos" then
           [
@@ -1225,7 +1746,15 @@ def sessionCommands =
     ("back", "", "the tour's step before", \s rest -> Reply.Said (backStep s)),
     ("b", "", "the tour's step before", \s rest -> Reply.Said (backStep s)),
     ("try", "", "put the step's next example on the prompt", \s rest -> tryStep s),
-    ("ir", "[<which>] [<name>]", "an entry in the compiler's IRs", \s rest -> shownIr s rest)
+    ("ir", "[<which>] [<name>]", "an entry in the compiler's IRs", \s rest -> shownIr s rest),
+    ("deps", "", "the packages fetched from meadow-lang", \s rest -> Reply.Said (depsListed s)),
+    (
+      "update",
+      "[<package>]",
+      "move the packages, or one, to the newest release",
+      \s rest -> Reply.Said (updated s rest)
+    ),
+    ("drop", "<package>", "take a package out", \s rest -> Reply.Said (dropped s rest))
   ]
 
 fun switched (s : Session) (engine : String) =
@@ -1566,9 +2095,9 @@ fun backEndPages (s : Session) (which : Maybe String) (shown : Shown) =
   match (hostOf s, libraryOf s) with
   | (Just h, Just lib) ->
       let objects =
-        V.pushFront
+        V.append
+          lib.objects
           (V.concatMap (\(k : Kept) -> M.unwrapOr [] (M.map (\o -> [o]) k.object)) shown.kept)
-          lib.object
       in
       let program = programOf lib objects shown.pkg shown.interface shown.entry shown.symbols in
       let own =

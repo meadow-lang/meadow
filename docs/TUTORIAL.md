@@ -146,6 +146,9 @@ Useful commands:
 | `:time`        | time every entry from now on (`:time` again stops)         |
 | `:time <expr>` | time just this entry                                       |
 | `:tour`        | a guided tour of the language, a step at a time            |
+| `:deps`        | the packages fetched from meadow-lang, with their versions |
+| `:update [P]`  | move them, or just `P`, to the newest release              |
+| `:drop P`      | take package `P` out                                       |
 | `:help`        | every command, and the keys                                |
 | `:q`           | quit                                                       |
 
@@ -163,6 +166,40 @@ parallelism, channels, transactions, mutation that cannot escape, failure that
 travels, and writing an effect of your own. `:tour advanced` starts it,
 `:tour 14` goes to a step, and the end of the basics stops rather than sliding
 into it.
+
+**Packages.** The REPL can `use` any package of the
+[meadow-lang](https://github.com/meadow-lang) organisation without a project
+around it. The first time an entry names one it does not have, it looks for
+the repository of that name, fetches the newest release, and goes on:
+
+```
+> use Semver
+fetching Semver 0.2.1 from github.com/meadow-lang/Semver
+```
+
+Packages that one depends on come with it, the way a build's dependencies do.
+The REPL keeps what it fetched in its own scratch package, pinned in that
+package's `Meadow.toml` and `Meadow.lock`, so a later session uses the same
+versions without asking the network. `:deps` lists them, `:update` moves them
+to their newest releases, and `:drop` takes one out. Both forget the entries
+typed so far, which were compiled against the old versions. A repository with
+no releases is pinned at its default branch's current commit.
+
+Only meadow-lang is ever looked in, and only for a name shaped like a package's
+(a capital, then letters and digits). A name that has no repository there, or
+whose repository is not a Meadow package, is reported (``no package `Nope` in
+meadow-lang``), and so is a network that cannot be reached; the session carries
+on either way. A project's own dependencies are never touched: the REPL fetches
+only into its scratch package, wherever it is started.
+
+Fetching a package means compiling its code, and a package's macros run while
+it compiles. That is why only the organisation that maintains Meadow is
+trusted this way. The packages a fetched package depends on are another
+matter: they come from whatever URLs its `Meadow.toml` names, fetched with
+your git credentials as any build's dependencies are, and are trusted
+because the organisation vouches for the packages it publishes, not because
+the REPL checks where they are. `MEADOW_REPL_FETCH=0` turns fetching off;
+the REPL then says that a package is missing rather than fetching it.
 
 Tab completes names, and knows whether the cursor wants a value, a type or a `use`
 path. For multi-line entries, an unfinished line (open bracket, dangling operator,
