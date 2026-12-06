@@ -759,6 +759,20 @@ last release is under _Unreleased_.
 
 ### Fixed
 
+- Glade in a debug build of `meadow` no longer slows down in step with what
+  a program keeps alive. Each time native code handed an instruction to the
+  interpreter, a debug check walked the old generation's whole block table,
+  so a program that keeps adding to what it holds ran in quadratic time,
+  and slower still on a busy machine, where the collector lets the table
+  grow. This is what now and then failed `Std.Http`'s test that reading
+  takes time in step with length, under MeadowBoot in CI. The check is gone,
+  since only the old generation itself writes the table, each entry from
+  its own block. Whether the old generation is empty, which every
+  allocation asks, is now a count rather than a walk of the table. The test
+  now compares sizes ten times apart, where linear reading takes ten times
+  as long and quadratic a hundred, and keeps the least time of each over
+  five rounds.
+
 - `meadow` with no command shows its prompt at once. MeadowBoot's prompt
   waited for two things before it wrote its banner. First, a run of
   `meadow infer` on its scratch package, to keep that package's build of
