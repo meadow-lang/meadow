@@ -6717,6 +6717,181 @@ fn meadowboot_s_prompt_is_coloured_where_meadow_s_was() {
     }
 }
 
+/// MeadowBoot's prompt, started with no command in a scratch directory of
+/// its own, `dir` -- so that the standard library is built for it from its
+/// sources, which takes seconds -- its input, output and errors piped. Each
+/// of the two outputs is read on a thread of its own, into a channel, so
+/// that nothing the test waits for can block the prompt.
+struct ColdPrompt {
+    child: std::process::Child,
+    out: std::sync::mpsc::Receiver<Vec<u8>>,
+    err: std::sync::mpsc::Receiver<Vec<u8>>,
+    said: Vec<u8>,
+    deadline: std::time::Instant,
+}
+
+impl ColdPrompt {
+    fn start(dir: &Path) -> ColdPrompt {
+        use std::process::Stdio;
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).expect("a directory");
+        let mut child = plain_command(meadowboot_exe())
+            .current_dir(dir)
+            .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
+            .env("MEADOW", meadow())
+            .env_remove("MEADOWBOOT_EXPANSIONS")
+            .env("TEMP", dir)
+            .env("TMP", dir)
+            .env("TMPDIR", dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the prompt starts");
+        let out = Self::drained(child.stdout.take().expect("its output"));
+        let err = Self::drained(child.stderr.take().expect("its errors"));
+        ColdPrompt {
+            child,
+            out,
+            err,
+            said: Vec::new(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(600),
+        }
+    }
+
+    fn drained(
+        mut from: impl std::io::Read + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = from.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    return;
+                }
+            }
+        });
+        rx
+    }
+
+    /// The prompt stopped, and the test failed with `why`.
+    fn fail(&mut self, why: String) -> ! {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        panic!("{why}\noutput: {:?}", String::from_utf8_lossy(&self.said));
+    }
+
+    /// What it writes, up to the banner's last line, which names `:help`.
+    fn banner(&mut self) {
+        while !String::from_utf8_lossy(&self.said).contains(":help") {
+            let left = self
+                .deadline
+                .saturating_duration_since(std::time::Instant::now());
+            match self.out.recv_timeout(left) {
+                Ok(bytes) => self.said.extend(bytes),
+                Err(_) => self.fail("no banner".into()),
+            }
+        }
+    }
+
+    /// `lines` typed and the input closed; then how it ended, everything it
+    /// wrote and everything it said on standard error -- or the test failed
+    /// if it took past the deadline, or left its output open after.
+    fn typed(mut self, lines: &[u8]) -> (std::process::ExitStatus, String, String) {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+        let mut stdin = self.child.stdin.take().expect("its input");
+        if let Err(e) = stdin.write_all(lines) {
+            self.fail(format!("the input was not taken: {e}"));
+        }
+        drop(stdin);
+        let ended = loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < self.deadline => {
+                    std::thread::sleep(Duration::from_millis(50))
+                }
+                Ok(None) => self.fail("the prompt did not end".into()),
+                Err(e) => self.fail(format!("the prompt could not be waited for: {e}")),
+            }
+        };
+        // Its output closes as it ends: nothing it started holds it open.
+        let mut collect = |from: &std::sync::mpsc::Receiver<Vec<u8>>, into: &mut Vec<u8>| loop {
+            match from.recv_timeout(Duration::from_secs(30)) {
+                Ok(bytes) => into.extend(bytes),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return true,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return false,
+            }
+        };
+        let mut said = std::mem::take(&mut self.said);
+        let mut err = Vec::new();
+        let closed = collect(&self.out, &mut said) && collect(&self.err, &mut err);
+        let said = String::from_utf8_lossy(&said).replace("\r\n", "\n");
+        let err = String::from_utf8_lossy(&err).replace("\r\n", "\n");
+        assert!(
+            closed,
+            "its output stayed open after it ended:\n{said}\n{err}"
+        );
+        (ended, said, err)
+    }
+}
+
+/// Whether the standard library's interface has been written for the
+/// prompt's scratch package in `dir`: whether its build has finished.
+fn prompt_std_built(dir: &Path) -> bool {
+    std::fs::read_dir(dir.join("meadowboot-repl/target/debug/interfaces"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("Std"))
+        })
+        .unwrap_or(false)
+}
+
+/// MeadowBoot's prompt writes its banner without waiting for the standard
+/// library: building it for the prompt's scratch package and reading its
+/// interface back happen in a thread, which the first entry waits for. With
+/// a scratch directory of its own the library is built from its sources,
+/// which takes seconds, so the banner comes while the library's interface
+/// is not there yet -- and the entry after it is still compiled against the
+/// whole library. A prompt that waited for the library first, as it once
+/// did on every start, would have written that interface before the banner.
+#[test]
+fn meadowboot_s_prompt_starts_before_its_library_is_built() {
+    let dir = meadow_scratch::scratch!("meadowboot-prompt-start-{}", std::process::id());
+    let mut prompt = ColdPrompt::start(&dir);
+    prompt.banner();
+    if prompt_std_built(&dir) {
+        prompt.fail("the banner waited for the standard library to be built".into());
+    }
+    let (ended, out, err) = prompt.typed(b"def answer = 41 + 1\n:q\n");
+    assert!(ended.success(), "{ended:?}\n{out}\n{err}");
+    assert!(out.contains("answer : Int"), "{out:?}\n{err:?}");
+    assert!(!err.contains("could not be loaded"), "{err:?}");
+}
+
+/// A prompt that ends while the standard library is still being built for
+/// it says so and waits for the build, rather than leaving it to die
+/// writing to nobody -- after which the next prompt would build it all
+/// again -- and its output closes when it ends, with nothing it started
+/// still holding it.
+#[test]
+fn meadowboot_s_prompt_finishes_its_library_s_build_when_it_ends_early() {
+    let dir = meadow_scratch::scratch!("meadowboot-prompt-quit-{}", std::process::id());
+    let mut prompt = ColdPrompt::start(&dir);
+    prompt.banner();
+    if prompt_std_built(&dir) {
+        prompt.fail("the banner waited for the standard library to be built".into());
+    }
+    let (ended, out, err) = prompt.typed(b":q\n");
+    assert!(ended.success(), "{ended:?}\n{out}\n{err}");
+    assert!(
+        err.contains("finishing the standard library's build"),
+        "{err:?}"
+    );
+    assert!(prompt_std_built(&dir), "the build was not kept\n{err}");
+}
+
 /// What `meadowboot dap`, told `CLICOLOR_FORCE`, writes for a session that
 /// launches the package at `root` -- initialized, launched and, unless the
 /// launch is refused, run to its end -- before it is told to disconnect.
