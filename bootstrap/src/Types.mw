@@ -684,6 +684,15 @@ fun quantifyAll (ar : Arena s) (ts : [Type]) (level : Maybe Int) (q : Quantified
   | Just at -> stringSlice name (at + 1) (stringByteLength name)
   | None -> name
 
+-- The effect an operation performs, by its canonical name: the one its
+-- scheme's row names, `Std.Random.Entropy` for `secureBytes` however the
+-- operation was brought in. It is the effect a handler clause for that
+-- operation answers, as `Elab` makes the clause.
+@pub fun performedBy (sc : Scheme) : Maybe String =
+  match sc.ty with
+  | Fun _ _ (RowExtend name _ _) -> Just name
+  | _ -> None
+
 fun lastIndexOf (needle : String) (hay : String) : Maybe Int =
   let n = stringByteLength needle in
   V.find
