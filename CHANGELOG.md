@@ -26,17 +26,32 @@ last release is under _Unreleased_.
 - A handler clause names its operation, and which effect that is no longer
   depends on the order of a package's dependencies. If the module has an
   operation of that name in scope, its own or one it brought in with `use`,
-  the clause is of that operation's effect. If not, it is of the one effect
-  the package's dependencies declare with an operation of that name. Where
-  two or more do, the clause is refused, naming them: "`ask` is an
-  operation of more than one effect, `Ax.Ask` and `Bx.Ask`: bring the one
-  meant into scope with `use`". Where none does, it is an unknown
-  operation. It used to be the last dependency's effect, and MeadowBoot's
-  was the first by name of every effect it knew, the package's own other
-  modules' too, so a module's own `effect Noise { secureBytes : … }` could
-  take a clause for `Std.Random`'s `secureBytes` and let the program draw
-  from the operating system. A program whose clause the two dependencies
-  shared brings the effect it meant into scope: `use Ax (Ask)`.
+  the clause is of that operation's effect; a parameter or a `let` of the
+  same name does not hide it. If not, it is of the one effect the package's
+  dependencies declare with an operation of that name. Where two or more
+  do, the clause is refused, naming them: "`ask` is an operation of more
+  than one effect, `Ax.Ask` and `Bx.Ask`: bring the one meant into scope
+  with `use`". So is a clause whose module has operations of that name
+  from two effects in scope, two it brought in or one of its own and one
+  it brought in: as with two values of one name, neither shadows the other,
+  and a clause has no type to choose between them by. A module that
+  declares `effect Fake { secureBytes : … }` and brings in `Std.Random`'s
+  `Entropy` had its own `Fake` take a bare `secureBytes` clause; now the
+  clause is refused. Where nothing in scope and no dependency has an
+  operation of that name, it is an unknown operation. With nothing in
+  scope, the clause used to be of the last dependency's effect, and in
+  MeadowBoot of the first by name of every effect it knew, the package's
+  own other modules' too, so a module's own `effect Noise { secureBytes :
+  … }` could take a clause for `Std.Random`'s `secureBytes` and let the
+  program draw from the operating system. The standard library is one of
+  the dependencies, and its public operations -- `get`, `put`, `throw`,
+  `yield`, `fail`, `exit`, `lookup`, `define`, `now` and `sleep` among
+  them -- are among the candidates: in a package that depends on a library
+  declaring an operation of one of those names, a clause for that name is
+  ambiguous unless its module brings in the operation it means. A program
+  whose clause two dependencies shared names the operation it meant in a
+  `use`, `use Ax (ask)`, which brings it in from a dependency and from a
+  sibling module alike.
 
 ### Changed
 

@@ -581,6 +581,28 @@ pub struct RefSite {
     pub what: NameRef,
 }
 
+/// Effects' canonical names as a person writes them -- each package without
+/// the version the build gave it, `Ax.Ask` for `Ax@0.1.0.Ask` -- sorted, in
+/// backquotes, the last after `and`.
+fn listed_effects(effects: &[InternedString]) -> String {
+    let mut named: Vec<String> = effects
+        .iter()
+        .map(|e| match hir::type_package(e) {
+            Some(p) if p.contains('@') => {
+                let bare = p.split('@').next().unwrap_or(p);
+                format!("`{bare}{}`", &e[p.len()..])
+            }
+            _ => format!("`{e}`"),
+        })
+        .collect();
+    named.sort();
+    match named.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        Some((last, _)) => last.clone(),
+        None => String::new(),
+    }
+}
+
 /// One module's own declarations, kept apart from every other module's.
 #[derive(Debug, Default, Clone)]
 struct ModuleFrame {
@@ -1253,20 +1275,49 @@ impl Resolver {
     }
 
     /// The effect a handler clause for the operation `opname` answers, by
-    /// canonical name. The operation the name is in scope as, if it is one:
-    /// the module's own, or one it brought in with `use`. Otherwise the one
-    /// effect among those the package's dependencies declare that has an
-    /// operation of that name. Two or more of them is an error rather than a
-    /// guess -- the one meant is brought into scope -- and none is an unknown
-    /// operation; either way the clause answers no effect, and the build
-    /// stops here rather than in the back end.
+    /// canonical name. The effect of the operation of that name in scope, if
+    /// there is one: the module's own, or one it brought in with `use` -- or,
+    /// failing those, one the prelude brings. An ordinary value of the name,
+    /// a parameter or a `let`, hides none of them: a clause names an
+    /// operation. Otherwise the one effect among those the package's
+    /// dependencies declare that has an operation of that name. Two or more
+    /// effects at either step is an error rather than a guess, and none at
+    /// all an unknown operation; either way the clause answers no effect,
+    /// and the build stops here rather than in the back end.
     fn clause_effect(&mut self, opname: InternedString, span: Span) -> InternedString {
-        if let Some(&(effect, op)) = self
-            .lookup(opname)
-            .and_then(|id| self.effect_op_ids.get(&id))
-            && op == opname
-        {
-            return effect;
+        let base = self.base_scope.min(self.scope.len());
+        let in_scope = |layer: &[(InternedString, VarId)]| {
+            let mut found: Vec<InternedString> = Vec::new();
+            for (n, id) in layer.iter().rev() {
+                if *n == opname
+                    && let Some(&(effect, op)) = self.effect_op_ids.get(id)
+                    && op == opname
+                    && !found.contains(&effect)
+                {
+                    found.push(effect);
+                }
+            }
+            found
+        };
+        let mut found = in_scope(&self.scope[base..]);
+        if found.is_empty() {
+            found = in_scope(&self.scope[..base]);
+        }
+        match found.len() {
+            1 => return found[0],
+            0 => {}
+            _ => {
+                self.error(
+                    format!(
+                        "`{opname}` is an operation of more than one effect in scope, {}: \
+                         bring in only the one meant",
+                        listed_effects(&found)
+                    ),
+                    "which effect's operation".to_string(),
+                    span,
+                );
+                return InternedString::default();
+            }
         }
         let known = self.dep_effects.get(&opname).cloned().unwrap_or_default();
         match known.len() {
@@ -1280,25 +1331,11 @@ impl Resolver {
                 InternedString::default()
             }
             _ => {
-                // As a person writes the name: its package without the
-                // version the build gave it, `Ax.Ask` for `Ax@0.1.0.Ask`.
-                let mut named: Vec<String> = known
-                    .iter()
-                    .map(|e| match hir::type_package(e) {
-                        Some(p) if p.contains('@') => {
-                            let bare = p.split('@').next().unwrap_or(p);
-                            format!("`{bare}{}`", &e[p.len()..])
-                        }
-                        _ => format!("`{e}`"),
-                    })
-                    .collect();
-                named.sort();
-                let (last, rest) = named.split_last().expect("two or more");
                 self.error(
                     format!(
-                        "`{opname}` is an operation of more than one effect, {} and {last}: \
+                        "`{opname}` is an operation of more than one effect, {}: \
                          bring the one meant into scope with `use`",
-                        rest.join(", ")
+                        listed_effects(&known)
                     ),
                     "which effect's operation".to_string(),
                     span,

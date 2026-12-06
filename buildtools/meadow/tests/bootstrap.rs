@@ -2741,10 +2741,12 @@ fn the_impls_of_two_packages_that_do_not_know_each_other_are_told_apart() {
 /// the Rust compiler knows the effects only of the packages a unit depends
 /// on itself.
 ///
-/// Where two dependencies each declare an effect with the operation and the
-/// module brings in neither, or where no dependency declares one, both
-/// compilers refuse the clause, saying why, rather than pick one or leave
-/// it to the back end.
+/// A parameter or a `let` of the operation's name hides nothing from the
+/// clause, which names an operation. Where two dependencies each declare an
+/// effect with the operation and the module brings in neither, where it
+/// brings in both, or where no dependency declares one, both compilers
+/// refuse the clause, saying why, rather than pick one or leave it to the
+/// back end.
 #[test]
 fn a_handler_catches_an_effect_another_package_exports_again() {
     let root = meadow_scratch::scratch!("meadowboot-reexported-{}", std::process::id());
@@ -2923,11 +2925,88 @@ fn a_handler_catches_an_effect_another_package_exports_again() {
         "use Wx (viaW)\n\n\
          fun main () = println (show (handle viaW 10 with { ask n k -> k (n * 100) }))\n",
     );
+    // Both operations in scope, from two `use`s: neither is the clause's.
+    let crowded = package(
+        "Crowded",
+        "\n[dependencies]\nAx = { path = \"../Ax\" }\nBx = { path = \"../Bx\" }\n",
+        "Main.mw",
+        "use Ax (ask, twiceAx)\nuse Bx (ask, twiceBx)\n\n\
+         fun main () = println (show (handle twiceBx 1 with { ask n k -> k (n * 10) }))\n",
+    );
+    // An operation of the module's own beside one it brings in, as two values
+    // of one name are two meanings and neither shadows the other.
+    let own_and_used = package(
+        "OwnOp",
+        "",
+        "Main.mw",
+        "@pub effect Fake {\n  secureBytes : Int -> #[UInt8],\n}\n\n\
+         @pub use Std.Random (Entropy, secureToken)\n\n\
+         fun main () = println (handle secureToken 2 with { secureBytes n k -> k #[5, 6] })\n",
+    );
+    // An ordinary value of the operation's name, a parameter or a `let`,
+    // does not hide the operation from the clause: the package's own, and a
+    // dependency's brought in with `use` where another dependency declares
+    // one of the name too.
+    let own = "@pub effect Ask {\n  ask : Int -> Int,\n}\n\n\
+               fun twice (n : Int) : Int ! { Ask | e } = ask n + ask (n + 1)\n\n";
+    let shadowed = [
+        package(
+            "ShadowOwn",
+            "",
+            "Main.mw",
+            &format!(
+                "{own}fun f (ask : Int) = handle twice ask with {{ ask n k -> k (n * 10) }}\n\n\
+                 fun main () = println (show (f 1))\n"
+            ),
+        ),
+        package(
+            "ShadowLet",
+            "",
+            "Main.mw",
+            &format!(
+                "{own}fun main () =\n  let ask = 1 in\n  \
+                 println (show (handle twice ask with {{ ask n k -> k (n * 10) }}))\n"
+            ),
+        ),
+        package(
+            "ShadowDep",
+            "\n[dependencies]\nAx = { path = \"../Ax\" }\nBx = { path = \"../Bx\" }\n",
+            "Main.mw",
+            "use Ax (ask, twiceAx)\n\n\
+             fun f (ask : Int) = handle twiceAx ask with { ask n k -> k (n * 10) }\n\n\
+             fun main () = println (show (f 1))\n",
+        ),
+    ];
+    for dir in &shadowed {
+        let ((rust_code, rust), (boot_code, boot)) =
+            both_say(&["run".as_ref(), "--offline".as_ref(), dir.as_os_str()]);
+        let tail = |s: &str| s.lines().last().unwrap_or_default().to_string();
+        assert_eq!(
+            (rust_code, tail(&rust)),
+            (Some(0), "30".to_string()),
+            "meadow run:\n{rust}"
+        );
+        assert_eq!(
+            (boot_code, tail(&boot)),
+            (rust_code, tail(&rust)),
+            "MeadowBoot run:\n{boot}"
+        );
+    }
     for (dir, why) in [
         (
             &two,
             "`ask` is an operation of more than one effect, `Ax.Ask` and `Bx.Ask`: \
              bring the one meant into scope with `use`",
+        ),
+        (
+            &crowded,
+            "`ask` is an operation of more than one effect in scope, `Ax.Ask` and `Bx.Ask`: \
+             bring in only the one meant",
+        ),
+        (
+            &own_and_used,
+            "`secureBytes` is an operation of more than one effect in scope, `OwnOp.Fake` and \
+             `Std.Random.Entropy`: bring in only the one meant",
         ),
         (&far, "unknown operation `ask`"),
     ] {
