@@ -431,14 +431,24 @@ fn entropy_is_known_by_what_it_is_not_how_it_is_spelled() {
             (
                 "Rx",
                 &[],
-                &[(
-                    "Lib.mw",
-                    "@pub use Std.Random (Entropy, secureToken)\n\n\
-                     effect Fake {\n  secureBytes : Int -> #[UInt8],\n}\n\n\
-                     fun fake (u : ()) : #[UInt8] =\n  \
-                     handle secureBytes 3 with { secureBytes n k -> k #[1], return x -> x }\n\n\
-                     @pub fun three (u : ()) : Int = arrayLen (fake ())\n",
-                )],
+                &[
+                    // The package's own effect is in a module of its own: in
+                    // one that also `use`s the standard library's, which of
+                    // the two a clause of `secureBytes` answers is a question
+                    // of scope, not of this check.
+                    (
+                        "Lib.mw",
+                        "@pub use Std.Random (Entropy, secureToken)\n\nmod Own\n\n\
+                         @pub use Own (three)\n",
+                    ),
+                    (
+                        "Own.mw",
+                        "effect Fake {\n  secureBytes : Int -> #[UInt8],\n}\n\n\
+                         fun fake (u : ()) : #[UInt8] =\n  \
+                         handle secureBytes 3 with { secureBytes n k -> k #[1], return x -> x }\n\n\
+                         @pub fun three (u : ()) : Int = arrayLen (fake ())\n",
+                    ),
+                ],
             ),
             (
                 "App",
