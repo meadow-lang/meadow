@@ -325,8 +325,10 @@ last release is under _Unreleased_.
   only that organisation is looked in; a fetched package's own dependencies
   come from whatever URLs its manifest names, with the user's git
   credentials, trusted because the organisation vouches for its packages.
-  Git is never allowed to ask for a password or a passphrase, and gives up
-  on a stalled transfer. Two REPLs that share the scratch
+  Git is never allowed to ask for a password, and gives up on a stalled
+  transfer; the lookup in meadow-lang also runs ssh in batch mode, while
+  the dependencies are fetched with the user's own ssh setup, as any
+  build fetches them. Two REPLs that share the scratch
   package take turns changing it, its manifest is written whole, and
   `Meadow.lock` is now written whole by every build. On Unix, a scratch
   package that is a link, or that another user owns, is refused.

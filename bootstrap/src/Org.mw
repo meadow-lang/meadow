@@ -99,24 +99,46 @@ fun forward (p : String) : String = S.join "/" (S.split "\\" p)
   | Unreachable String
 
 -- What every git the prompt starts is told, so that nothing it does can
--- stop to ask for anything: no password on the terminal, nor through a
--- program -- `GIT_ASKPASS`, which an editor's terminal sets, is asked
--- before `core.askPass`, so it is emptied too -- no window to sign in, no
--- ssh asking on the terminal for a passphrase or a host key; and a
--- transfer slower than a kilobyte a second for fifteen seconds is given up.
+-- stop to ask for a password: not on the terminal, nor through a program
+-- -- `GIT_ASKPASS`, which an editor's terminal sets, is asked before
+-- `core.askPass`, so it is emptied too -- nor in a window to sign in; and
+-- a transfer slower than a kilobyte a second for fifteen seconds is given
+-- up. How ssh is run is left as the user has it: the packages a fetched
+-- package depends on are fetched as any build fetches them (`__resolve`),
+-- with the user's own ssh. Only the lookup in meadow-lang also keeps ssh
+-- from asking (`batchSsh`).
 @pub def quietGit : [(String, String)] =
   [
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_ASKPASS", ""),
     ("SSH_ASKPASS", ""),
     ("GCM_INTERACTIVE", "never"),
-    ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
     ("GIT_HTTP_LOW_SPEED_LIMIT", "1000"),
     ("GIT_HTTP_LOW_SPEED_TIME", "15")
   ]
 
+-- For the lookup in meadow-lang, which is over https unless the user's git
+-- rewrites it to ssh (`insteadOf`): ssh told to ask nothing on the
+-- terminal, as `-o BatchMode=yes` added to however the user runs it --
+-- `GIT_SSH_COMMAND`, or else `core.sshCommand` -- or to plain `ssh`. Where
+-- the user names a program by `GIT_SSH`, which takes no options, that is
+-- left alone.
+fun batchSsh () =
+  let set =
+    \name -> M.andThen (\v -> if S.isEmpty (S.trim v) then None else Just v) (getEnv name)
+  in match (set "GIT_SSH_COMMAND", set "GIT_SSH") with
+     | (Just own, _) -> [("GIT_SSH_COMMAND", "${own} -o BatchMode=yes")]
+     | (None, Just _) -> []
+     | (None, None) ->
+         let configured =
+           match Proc.run "git" ["config", "--get", "core.sshCommand"] with
+           | Ok (code, out, _) ->
+               if code == 0 and not (S.isEmpty (S.trim out)) then Just (S.trim out) else None
+           | Err _ -> None
+         in [("GIT_SSH_COMMAND", "${M.unwrapOr "ssh" configured} -o BatchMode=yes")]
+
 -- The refs of the repository at `url`, asked of git with no shell and no
--- prompt for a password (`quietGit`): a repository that is not there, or
+-- prompt for a password (`quietGit`, `batchSsh`): a repository that is not there, or
 -- is private, asks for one, and is then taken for missing. No credential
 -- helper is asked either, so that none opens a window to sign in.
 @pub fun remoteOf (url : String) =
@@ -129,7 +151,7 @@ fun forward (p : String) : String = S.join "/" (S.split "\\" p)
               "-c", "credential.helper=", "-c", "protocol.ext.allow=never", "-c", "core.askPass=",
               "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=15", "ls-remote", "--", url
             ])
-         quietGit)
+         (V.append quietGit (batchSsh ())))
   in match asked with
      | Err why -> Remote.Unreachable "git could not be run: ${why}"
      | Ok (code, out, err) -> if code == 0 then Remote.Found (refsIn out) else remoteFailure err

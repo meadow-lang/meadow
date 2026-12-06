@@ -1447,8 +1447,9 @@ fun settled (s : Session) =
 
 -- The package at `home` resolved by the back end's `__resolve`, in a run of
 -- this program of its own, so that what it says while fetching does not
--- reach the prompt, and with git told never to ask for anything nor to
--- wait on a stalled transfer (`Org.quietGit`): what it could not resolve is
+-- reach the prompt, and with git told never to ask for a password nor to
+-- wait on a stalled transfer (`Org.quietGit`) -- ssh is run as the user
+-- runs it, as for any build: what it could not resolve is
 -- what it says at the margin, its progress being indented.
 fun resolvedAt (home : String) =
   let command =
