@@ -712,7 +712,8 @@ fun quantifyAll (ar : Arena s) (ts : [Type]) (level : Maybe Int) (q : Quantified
           else
             (match M.andThen performedBy sc with
              | Just canon ->
-                 if declaringPackage canon != pkg or V.any (\y -> fst y == canon) acc then acc
+                 if unversioned (declaringPackage canon) != unversioned pkg
+                   or V.any (\y -> fst y == canon) acc then acc
                  else V.pushBack acc (canon, id)
              | None -> acc))
     []
@@ -725,9 +726,19 @@ fun quantifyAll (ar : Arena s) (ts : [Type]) (level : Maybe Int) (q : Quantified
   if V.isEmpty found then "unknown operation `${op}`"
   else
     (let named = sort (V.map fst found) in
-     let n = V.len named in
-     let quoted = V.map (\e -> "`${e}`") named in
-     "`${op}` is an operation of more than one effect, ${S.join ", " (V.take quoted (n - 1))} and ${V.getOr "" quoted (n - 1)}: bring the one meant into scope with `use`")
+     "`${op}` is an operation of more than one effect, ${listed named}: bring the one meant into scope with `use`")
+
+-- Why a handler clause for `op` answers none of `found`, the effects of the
+-- operations of that name in scope where the `handle` is written: two or
+-- more of them, which the module brought in, and only one is meant.
+@pub fun crowded (op : String) (found : [(String, Int)]) : String =
+  "`${op}` is an operation of more than one effect in scope, ${listed (sort (V.map fst found))}: bring in only the one meant"
+
+-- Effects' names, each in backquotes, the last after `and`.
+fun listed (names : [String]) : String =
+  let n = V.len names in
+  let quoted = V.map (\e -> "`${e}`") names in
+  "${S.join ", " (V.take quoted (n - 1))} and ${V.getOr "" quoted (n - 1)}"
 
 -- The package an effect's canonical name says declares it: its first
 -- segment, or the standard library for an effect the language itself knows.
@@ -735,6 +746,10 @@ fun declaringPackage (canon : String) : String =
   match S.indexOf "." canon with
   | Just at -> stringSlice canon 0 at
   | None -> "Std"
+
+-- A package's name without the version a build may give it, `Ax` for
+-- `Ax@0.1.0`.
+fun unversioned (pkg : String) : String = V.getOr pkg (S.split "@" pkg) 0
 
 fun lastIndexOf (needle : String) (hay : String) : Maybe Int =
   let n = stringByteLength needle in

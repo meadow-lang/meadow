@@ -1442,7 +1442,8 @@ fun handleParts (cx : Cx s) (src : HirArena) out body (arms : [HirHArm]) (ret : 
     V.foldl
       (\w h ->
         match armChoice i src h with
-        | Err why -> reportAtName cx src (hirHArmOp src h) why
+        | Err why ->
+            (let u = stSetRef i.undecided True in reportAtName cx src (hirHArmOp src h) why)
         | Ok _ -> ())
       ()
       arms
@@ -1545,14 +1546,27 @@ fun armChoice (i : Inf s) (a : HirArena) (h : HirHArm) : Result String String ! 
   let effects = H.toVec (stGetRef i.effects) in
   let having = V.filter (\kv -> V.any (\(o : EffOp) -> o.name == op) (opsOf (snd kv))) effects in
   let ref = hirRefId a (hirHArmOpRef a h) in
-  let performed =
-    if M.isNone (opOwner i ref) then None else M.andThen performedBy (schemeOf i ref)
-  in match M.andThen (\p -> V.find (\kv -> fst kv == p) having) performed with
-     | Just kv -> Ok (fst kv)
-     | None ->
-         (let found = declaredWith op (stGetRef i.depOps) in
-          if V.len found == 1 then Ok (M.unwrapOr "" (M.map fst (V.get found 0)))
-          else Err (undecided op found))
+  -- Every operation of the name in scope (`Rename.opsNamed`), and the
+  -- effects they are of: one of them is the clause's, two are too many.
+  let alts = hirRefAlts a (hirHArmOpRef a h) in
+  let refs = if V.isEmpty alts then [ref] else alts in
+  let performing =
+    \r -> if M.isNone (opOwner i r) then None else M.andThen performedBy (schemeOf i r)
+  in
+  let inScope =
+    V.foldl
+      (\acc r ->
+        match M.andThen (\p -> V.find (\kv -> fst kv == p) having) (performing r) with
+        | Just kv -> if V.any (\y -> fst y == fst kv) acc then acc else V.pushBack acc (fst kv, r)
+        | None -> acc)
+      []
+      refs
+  in if V.len inScope == 1 then Ok (M.unwrapOr "" (M.map fst (V.get inScope 0)))
+     else if V.len inScope > 1 then Err (crowded op inScope)
+     else
+       (let found = declaredWith op (stGetRef i.depOps) in
+        if V.len found == 1 then Ok (M.unwrapOr "" (M.map fst (V.get found 0)))
+        else Err (undecided op found))
 
 -- The spelled name of the effect an operation's binder belongs to.
 fun opOwner (i : Inf s) (id : Int) : Maybe String =
@@ -3094,6 +3108,7 @@ fun fits (i : Inf s) (a : Type) (b : Type) : Bool ! { St s | e } =
 fun unanswered (i : Inf s) (eff : Type) : Bool ! { St s | e } =
   let names = V.filter (\l -> not (V.elem l runtimeEffects)) (V.map fst (labelsOf eff)) in
   if V.isEmpty names then True
+  else if stGetRef i.undecided then False
   else
     (let r =
        report
@@ -3163,6 +3178,7 @@ fun newInf (r : Renamed) : Inf s ! { St s | e } =
     recordFields = stNewRef H.empty,
     effects = stNewRef H.empty,
     depOps = stNewRef [],
+    undecided = stNewRef False,
     curEffect = stNewRef RowEmpty,
     annTyvars = stNewRef H.empty,
     aliases = stNewRef H.empty,
