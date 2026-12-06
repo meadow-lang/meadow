@@ -786,6 +786,13 @@ last release is under _Unreleased_.
 
 ### Fixed
 
+- `meadowup` no longer takes a tool it has just put in place for one that
+  will not run when Linux says the file is busy (`ETXTBSY`). A process
+  forked elsewhere in meadowup can hold the handle that wrote the file
+  until it runs what it was forked for; asking the tool its version now
+  tries a busy file again, for up to about five seconds. This made a test
+  of meadowup putting itself in `bin` fail now and then.
+
 - Glade in a debug build of `meadow` no longer slows down in step with what
   a program keeps alive. Each time native code handed an instruction to the
   interpreter, a debug check walked the old generation's whole block table,
