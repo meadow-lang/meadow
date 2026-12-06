@@ -1517,16 +1517,25 @@ fun handleParts (cx : Cx s) (src : HirArena) out body (arms : [HirHArm]) (ret : 
   (b, hs, r, result)
 
 -- The effect a handler clause answers: its operation's own, which the
--- resolver found where the `handle` is written, or else some effect with an
--- operation of that name -- the same one every time.
+-- resolver found where the `handle` is written -- the effect its scheme
+-- performs, or failing that the effect its binder is spelled as of -- or
+-- else some effect with an operation of that name, the same one every time.
 fun armEffect (i : Inf s) (a : HirArena) (h : HirHArm) : Maybe String ! { St s | e } =
   let op = hirNameText a (hirHArmOp a h) in
   let effects = H.toVec (stGetRef i.effects) in
   let having = V.filter (\kv -> V.any (\(o : EffOp) -> o.name == op) (opsOf (snd kv))) effects in
-  let owner = opOwner i (hirRefId a (hirHArmOpRef a h)) in
-  match V.find (\kv -> Just (spelling (fst kv)) == owner) having with
+  let ref = hirRefId a (hirHArmOpRef a h) in
+  -- The effect the operation's scheme performs: what it is, however it was
+  -- brought in and whatever else is spelled as its effect is -- and so what
+  -- the back end keys the clause by (`Types.performedBy`).
+  let performed = M.andThen performedBy (schemeOf i ref) in
+  match M.andThen (\p -> V.find (\kv -> fst kv == p) having) performed with
   | Just kv -> Just (fst kv)
-  | None -> M.map fst (V.get (sortOn fst having) 0)
+  | None ->
+      (let owner = opOwner i ref in
+       match V.find (\kv -> Just (spelling (fst kv)) == owner) having with
+       | Just kv -> Just (fst kv)
+       | None -> M.map fst (V.get (sortOn fst having) 0))
 
 -- The spelled name of the effect an operation's binder belongs to.
 fun opOwner (i : Inf s) (id : Int) : Maybe String =

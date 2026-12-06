@@ -46,8 +46,8 @@ use Std.Process as Proc
 use MeadowBoot.Ast (
   AstProgram, AstArena, AstAttr, AstDecl, AstDeclKind, AstBindKind, kindAstDecl, kindAstBind,
   astDeclBindBind, astBindFunName, astAttrName, astAttrArgs, astAttrMetas, astNameText, metaAstDecl,
-  metaAstName, astBindPatPat, kindAstPat, AstPatKind, astPatVarName, astDeclImplTr,
-  astDeclModName, astModuleDecls, astDeclAttributedDecl
+  metaAstName, astBindPatPat, kindAstPat, AstPatKind, astPatVarName, astDeclImplTr, astDeclModName,
+  astModuleDecls, astDeclAttributedDecl
 )
 use MeadowBoot.Rename (mentionsOf, Binder)
 use MeadowBoot.Scopes (
@@ -834,7 +834,9 @@ fun checkedOf
       in
       -- A `@test` named outside test code, and one that is `@pub`: a test
       -- is run by the runner and called by tests, and by nothing else.
-      let tests = if not checked then [] else testsMisused (M.isSome testing) testMods sources r texts in
+      let tests =
+        if not checked then [] else testsMisused (M.isSome testing) testMods sources r texts
+      in
       let problems =
         if checked then
           V.concat [
@@ -1388,7 +1390,8 @@ fun entropyOptOutNote (pkg : String) (decl : String) : String =
 fun testMentionMessage (name : String) : String =
   "`${name}` is a `@test`, which only test code may name: another `@test`, a declaration under `@cfg(test)`, or a module declared `@cfg(test) mod`"
 
-def pubTestMessage : String = "a `@test` cannot be `@pub`: nothing outside its package may call a test"
+def pubTestMessage : String =
+  "a `@test` cannot be `@pub`: nothing outside its package may call a test"
 
 -- Whether a clause of operation `op` that answers the effect `answers` may
 -- answer `Entropy`: it does, or its effect was not found and its operation
@@ -1412,18 +1415,14 @@ fun withinDecl (testMods : [[String]]) (src : Source) (at : Int) ok : Bool =
            (\x ->
              match x with
              | (attrs, d) ->
-                 (let m = metaAstDecl a d in
-                  metaStart m <= at and at < metaEnd m and ok a attrs d))
+                 (let m = metaAstDecl a d in metaStart m <= at and at < metaEnd m and ok a attrs d))
            (declsOf src))
 
 -- Whether a handler at byte `at` of module `src` may answer `Entropy`: it is
 -- test code, or in a declaration that says `@handlesEntropy`.
 fun entropyAllowed (testMods : [[String]]) (src : Source) (at : Int) : Bool =
-  withinDecl
-    testMods
-    src
-    at
-    (\a attrs d -> testCode a attrs or V.any (\t -> attrNamed a t == "handlesEntropy") attrs)
+  withinDecl testMods src at (\a attrs d ->
+    testCode a attrs or V.any (\t -> attrNamed a t == "handlesEntropy") attrs)
 
 -- Whether `attrs` make a declaration test code: `@test`, or `@cfg(test)`,
 -- what only a test build has. A `@test` is that in any build, since nothing
@@ -1468,71 +1467,67 @@ fun testsMisused
     (r : Renamed)
     (texts : HashMap String String)
     : [String] =
-  let placed =
-    \file -> \at -> "${file}:${placeIn (M.unwrapOr "" (H.lookup file texts)) at}"
-  in
+  let placed = \file -> \at -> "${file}:${placeIn (M.unwrapOr "" (H.lookup file texts)) at}" in
   let inTest =
-    \src -> \at ->
-      withinDecl
-        testMods
-        src
-        at
-        (\a attrs d -> testCode a attrs or (testing and S.startsWith "meadowTests" (declName a d)))
-  in
-  V.concatMap
-    (\s ->
-      match s with
-      | (_, (src : Source)) ->
-          (match src.ast with
-           | AstProgram a _ ->
-               V.concatMap
-                 (\x ->
-                   match x with
-                   | (attrs, d) ->
-                       if not (V.any (\t -> attrNamed a t == "test") attrs)
-                         or kindAstDecl a d != AstDeclKind.Bind
-                         or kindAstBind a (astDeclBindBind a d) != AstBindKind.Fun then []
-                       else
-                         (let name = astNameText a (astBindFunName a (astDeclBindBind a d)) in
-                          let public =
-                            V.concatMap
-                              (\t ->
-                                if attrNamed a t == "pub" and V.isEmpty (astAttrArgs a t) then
-                                  [
-                                    "${placed src.file (metaStart (metaAstName a (astAttrName a t)))}: ${pubTestMessage}"
-                                  ]
-                                else [])
-                              attrs
-                          in
-                          let binder =
-                            V.find
-                              (\(e : Export) ->
-                                e.module == src.path
-                                  and e.name == name
-                                  and e.kind == "v"
-                                  and S.isEmpty e.owner)
-                              r.exports
-                          in
-                          let uses =
-                            (match M.andThen (\(e : Export) -> V.get r.binders e.binder) binder with
-                             | Just (b : Binder) -> b.uses
-                             | None -> [])
-                          in
-                          let named =
-                            V.concatMap
-                              (\u ->
-                                match u with
-                                | (file, at, _) ->
-                                    (match V.find (\o -> fileOf (snd o) == file) sources with
-                                     | Just (_, (at2 : Source)) ->
-                                         if inTest at2 at then []
-                                         else ["${placed file at}: ${testMentionMessage name}"]
-                                     | None -> ["${placed file at}: ${testMentionMessage name}"]))
-                              uses
-                          in V.append public named))
-                 (declsOf src))
-          | _ -> [])
-    sources
+    \src ->
+      \at ->
+        withinDecl testMods src at (\a attrs d ->
+          testCode a attrs or (testing and S.startsWith "meadowTests" (declName a d)))
+  in V.concatMap
+       (\s ->
+         match s with
+         | (_, (src : Source)) ->
+             (match src.ast with
+              | AstProgram a _ ->
+                  V.concatMap
+                    (\x ->
+                      match x with
+                      | (attrs, d) ->
+                          if not (V.any (\t -> attrNamed a t == "test") attrs)
+                            or kindAstDecl a d != AstDeclKind.Bind
+                            or kindAstBind a (astDeclBindBind a d) != AstBindKind.Fun then []
+                          else
+                            (let name = astNameText a (astBindFunName a (astDeclBindBind a d)) in
+                             let public =
+                               V.concatMap
+                                 (\t ->
+                                   if attrNamed a t == "pub" and V.isEmpty (astAttrArgs a t) then
+                                     ["${placed src.file (metaStart (metaAstName a (astAttrName a t)))}: ${pubTestMessage}"]
+                                   else [])
+                                 attrs
+                             in
+                             let binder =
+                               V.find
+                                 (\(e : Export) ->
+                                   e.module == src.path
+                                     and e.name == name
+                                     and e.kind == "v"
+                                     and S.isEmpty e.owner)
+                                 r.exports
+                             in
+                             let uses =
+                               (match M.andThen
+                                  (\(e : Export) -> V.get r.binders e.binder)
+                                  binder with
+                                | Just (b : Binder) -> b.uses
+                                | None -> [])
+                             in
+                             let named =
+                               V.concatMap
+                                 (\u ->
+                                   match u with
+                                   | (file, at, _) ->
+                                       (match V.find (\o -> fileOf (snd o) == file) sources with
+                                        | Just (_, (at2 : Source)) ->
+                                            if inTest at2 at then []
+                                            else ["${placed file at}: ${testMentionMessage name}"]
+                                        | None ->
+                                            ["${placed file at}: ${testMentionMessage name}"]))
+                                 uses
+                             in V.append public named))
+                    (declsOf src))
+         | _ -> [])
+       sources
 
 -- The modules of unit `u` a parent declares `@cfg(test) mod`, by path, read
 -- from the grouped trees in `groups`; and those a parent declares under a
@@ -2772,9 +2767,7 @@ fun compiling (o : UnitsOptions) (u : Given Interface) (clk : Clock) =
               \path ->
                 not (S.endsWith ".mw" path)
                   or not
-                       (V.any
-                          (\d -> V.take (modulePath False srcDir path) (V.len d) == d)
-                          dropped)
+                    (V.any (\d -> V.take (modulePath False srcDir path) (V.len d) == d) dropped)
             in
             -- Its types inferred once, and lowered: its declarations of Cut
             -- are its object, written where the link reads them.

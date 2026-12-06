@@ -4812,7 +4812,6 @@ fn a_handler_of_entropy_is_said_by_meadowboot_as_by_meadow() {
 /// declares an effect of its own called `Entropy`, beside a handler of the
 /// standard library's, is refused for the one and not the other.
 #[test]
-#[ignore = "MeadowBoot names a clause's effect by its spelling until the `reexport-handler` change gives the check the effect Elab answers it as"]
 fn an_effect_called_entropy_is_told_from_the_standard_library_s() {
     let decoy = "@pub effect Entropy {\n  secureBytes : Int -> #[UInt8],\n}\n";
     let lib = "mod Aaa\nuse Std.Random (Entropy, secureToken)\n\n\
