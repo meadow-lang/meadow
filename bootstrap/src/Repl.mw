@@ -86,6 +86,7 @@ use Std.Process (getEnv)
 use Std.Process as Proc
 use Std.Thread as Thread
 use Std.Compact as Compact
+use Std.Stm as Stm
 use Std.Time (monotonic)
 use Std.Result as Res
 use Std.Test (assertEq)
@@ -152,6 +153,9 @@ record Library = {
   typed : Ref String,
   home : String,
   loading : Task (Result String (Compact Interface)),
+  -- Whether `loading` has ended, however it ended: set by the thread, and
+  -- read without waiting (`stdIfReady`).
+  loaded : TVar Bool,
   std : Ref (Maybe (Result String Interface)),
   stdCore : Ref (Maybe CoreProgram),
   library : Ref (Maybe (Maybe Library)),
@@ -173,14 +177,29 @@ record Library = {
 -- made, and its interface read back -- in a thread of its own, so that the
 -- banner (`started`) and the prompt come at once. That takes a few hundred
 -- milliseconds when nothing has changed, and seconds after this program
--- does; the prompt waits for it only when something first needs the
--- library (`stdLoaded`), which is after a line has been typed.
+-- does; the prompt waits for it only when an entry or a command first
+-- needs the library (`stdLoaded`), and Tab does not wait for it at all
+-- (`stdIfReady`).
+--
+-- A prompt that ends while the build is still going waits for it
+-- (`finishing`): the build is a run of this program whose output this one
+-- reads, and left behind it would die writing to nobody before it kept
+-- anything -- and on Windows it would hold this program's own output open
+-- for whoever reads that.
 @pub fun newSession () =
   let home = homeDir () in
+  let loaded = Stm.newTVarIO False in
+  let loading =
+    Thread.spawn (\() ->
+      Thread.finally (\() -> Stm.atomically (\() -> Stm.writeTVar loaded True)) (\() ->
+        Res.map Compact.make (loadStd home)))
+  in
+  let u = Thread.defer (\() -> finishing loading loaded) in
   Session {
     typed = newRef "",
     home,
-    loading = Thread.spawn (\() -> Res.map Compact.make (loadStd home)),
+    loading,
+    loaded,
     std = newRef None,
     stdCore = newRef None,
     library = newRef None,
@@ -228,13 +247,15 @@ fun loadStd (home : String) =
        | Just (_, i) -> Ok i
        | None -> Err "the build has no standard library")
 
--- The standard library's interface, or why it could not be had: waited
--- for the first time it is asked for (`newSession`), and kept. What reads
--- the package at `home` asks for it first, so nothing reads that build
--- while the thread is still making it. The thread hands the interface
--- over compacted, which the thread pays for: a value that crosses from one
--- thread to another is otherwise copied as it arrives, here a tenth of a
--- second of the first entry's.
+-- The standard library's interface, or why `loadStd` could not have it:
+-- waited for, the first time it is asked for, from the thread `newSession`
+-- started, and kept. What reads the package at `home` asks for it first, so
+-- nothing reads that build while the thread is still making it. The thread
+-- hands the interface over compacted, which the thread pays for: a value
+-- that crosses from one thread to another is otherwise copied as it
+-- arrives, here a tenth of a second of the first entry's. Should the thread
+-- itself fail -- the runtime stopping it, rather than `loadStd` answering
+-- `Err` -- the wait fails with it, here, as the prompt's start once did.
 fun stdLoaded (s : Session) : Result String Interface ! { Thread | e } =
   match getRef s.std with
   | Just known -> known
@@ -246,6 +267,28 @@ fun stdLoaded (s : Session) : Result String Interface ! { Thread | e } =
 -- The interface alone, where there is one.
 fun stdNow (s : Session) : Maybe Interface ! { Thread | e } = Res.toMaybe (stdLoaded s)
 
+-- The interface if the thread has ended, and nothing, without waiting, if
+-- it has not: for Tab, which is pressed with the terminal in raw mode, where
+-- a wait of seconds would be a line that answers no key, Ctrl-C included.
+-- Until the library is there, Tab offers the session's own names.
+fun stdIfReady (s : Session) : Maybe Interface ! { Thread | e } =
+  match getRef s.std with
+  | Just known -> Res.toMaybe known
+  | None -> if Stm.readTVarIO s.loaded then stdNow s else None
+
+-- What the prompt does as it ends, with the thread still building: says
+-- so, on standard error, and waits for it. The terminal is the shell's
+-- again by then, so a second Ctrl-C ends this program and the build with
+-- it.
+fun finishing (loading : Task (Result String (Compact Interface))) (loaded : TVar Bool) =
+  if Stm.readTVarIO loaded then ()
+  else
+    (let said =
+       writeError "meadowboot: finishing the standard library's build for the prompt...\n"
+     in
+     let done = Thread.await loading in
+     ())
+
 -- The standard library among what a unit imports: where it is, and its
 -- interface.
 fun stdOf (imports : [(String, Interface)]) : Maybe (String, Interface) =
@@ -256,6 +299,8 @@ fun stdCoreOf (s : Session) =
   match getRef s.stdCore with
   | Just c -> Just c
   | None ->
+      -- Waited for only so that the build below is finished; what it
+      -- answers is not needed here.
       let ready = stdLoaded s in
       let made =
         (match givenUnits "debug" s.home s.home with
@@ -291,7 +336,7 @@ fun completionAt (s : Session) (file : Int) (at : Int) =
   let start = back (V.len cs) in
   let qualified = start > 0 and V.getOr ' ' cs (start - 1) == '.' in
   let stdExports =
-    (match stdNow s with
+    (match stdIfReady s with
      | Just (i : Interface) -> i.exports
      | None -> [])
   in if qualified then
@@ -560,9 +605,7 @@ fun sayAll say (parts : [Spoken]) = V.foldl (\u part -> say part) () parts
 -- and the prompt writes it then: what is said of the entry before it runs
 -- comes before what its run writes, as it does for the Rust prompt.
 fun handled (s : Session) (input : String) (mode : Mode) (timed : Bool) say =
-  -- Waited for before the clock starts, so that `:time` does not count it.
-  let std = stdLoaded s in
-  let started = monotonic () in
+  let parsing = monotonic () in
   match entryOf input with
   -- The first thing wrong, as the Rust parser stops at it.
   | Parsed.Wrong errs ->
@@ -574,6 +617,12 @@ fun handled (s : Session) (input : String) (mode : Mode) (timed : Bool) say =
               input
               (V.map (\e -> errorAt (Meta (fst e) (fst e + 1)) (snd e)) (V.take errs 1))))
   | parsed ->
+      -- The library, waited for once the entry is known to parse -- what is
+      -- wrong with one is said at once -- and off the clock: `:time`
+      -- counts the parse and not the wait.
+      let waiting = monotonic () in
+      let std = stdLoaded s in
+      let started = parsing + (monotonic () - waiting) in
       match std with
       | Err why ->
           say
@@ -903,6 +952,8 @@ fun libraryOf (s : Session) =
   match getRef s.library with
   | Just l -> l
   | None ->
+      -- Waited for only so that the build below is finished; what it
+      -- answers is not needed here.
       let ready = stdLoaded s in
       let made =
         (match givenUnits "debug" s.home s.home with

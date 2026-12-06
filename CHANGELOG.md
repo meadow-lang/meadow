@@ -688,10 +688,15 @@ last release is under _Unreleased_.
   `meadow units`, which builds and does nothing more (40 ms when nothing
   changed). The build and the read happen in a thread while the banner and
   the prompt are written, so the prompt appears in a few milliseconds. The
-  first line that needs `Std` (an entry, Tab, `:ir`) waits for whatever is
-  left of that work, and `:time` does not count the wait. If `Std` cannot
-  be loaded, an entry says why, rather than the reason being written once
-  above the banner.
+  first entry or command that needs `Std` (an entry, `:ir`) waits for
+  whatever is left of that work, and `:time` does not count the wait. An
+  entry with a syntax error is reported without waiting. Tab never waits:
+  until `Std` is loaded, it offers only the session's own names. If the
+  prompt ends before the build is done, it prints a line saying it is
+  finishing the build and waits for it, so the next start is not cold
+  again. A second Ctrl-C stops it. If the build cannot load `Std`, an
+  entry says why, rather than the reason being written once above the
+  banner.
 
 - A program built for Silo no longer crashes after a handler's clause drops
   its continuation when a reuse token was riding in the continuation of a
