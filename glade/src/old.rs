@@ -490,7 +490,10 @@ fn prefetch(p: *const Word) {
 
 /// The old generation, as its heap sees it.
 pub struct Old {
-    pub blocks: Vec<Arc<Block>>,
+    /// Private, so that only this module changes it and every entry of
+    /// `bases` stays its block's `base`: native code indexes `bases` without
+    /// a check. Read it through [`Old::blocks`].
+    blocks: Vec<Arc<Block>>,
     /// The first slot of each block, for native code -- which cannot follow an
     /// `Arc` or index a `Vec`, and reads a heap word as `bases[block][offset]`.
     ///
@@ -532,6 +535,12 @@ pub struct Old {
     /// Blocks with memory behind them, and table entries without.
     pub real_blocks: usize,
     empty_entries: usize,
+    /// Of `real_blocks`, the frame-stack chunks: [`Old::stack_block`] counts
+    /// one in, and nothing counts one out, because a chunk is never given
+    /// back -- the heap keeps popped ones in `free_chunks` (see
+    /// [`Old::in_stack`]). [`Old::is_empty`] is `real_blocks` against this, so
+    /// whatever starts freeing chunks has to count them out here.
+    stack_blocks: usize,
 }
 
 impl Drop for Old {
@@ -563,6 +572,7 @@ impl Default for Old {
             reached: 0,
             real_blocks: 0,
             empty_entries: 0,
+            stack_blocks: 0,
         }
     }
 }
@@ -571,10 +581,27 @@ impl Old {
     /// Nothing promoted here yet. Frame-stack chunks do not count: what is in
     /// them is roots, not old objects, and a collection with only those to
     /// look at still sees everything.
+    ///
+    /// By count, not by looking: `Heap::overdue` asks at every allocation the
+    /// machine makes room for, and a walk over the table to the first block
+    /// that is neither given back nor a chunk grew with the generation --
+    /// what made a program that keeps a great deal alive slow down the more
+    /// it kept.
     pub fn is_empty(&self) -> bool {
+        self.real_blocks == self.stack_blocks
+    }
+
+    /// [`Old::is_empty`] the long way, every block looked at: for a debug
+    /// check of the count where a collection already costs that much.
+    pub(crate) fn is_empty_by_looking(&self) -> bool {
         self.blocks
             .iter()
             .all(|b| b.is_empty() || b.state() == STACK)
+    }
+
+    /// The block table, to read. Only this module writes it.
+    pub(crate) fn blocks(&self) -> &[Arc<Block>] {
+        &self.blocks
     }
 
     pub fn capacity(&self) -> usize {
@@ -794,6 +821,7 @@ impl Old {
     pub fn stack_block(&mut self) -> Addr {
         let i = self.fresh_blocks(1);
         self.blocks[i].set_state(STACK);
+        self.stack_blocks += 1;
         // Stamped as in use, so it never looks empty to anything that looks at
         // lines rather than state.
         self.stamp_run(addr(i, 0), BLOCK);
@@ -829,13 +857,12 @@ impl Old {
             self.blocks.len(),
             "the block table and the blocks have come apart"
         );
-        debug_assert!(
-            self.bases
-                .iter()
-                .zip(&self.blocks)
-                .all(|(p, b)| *p == b.base()),
-            "a block table entry points at the wrong block"
-        );
+        // Not every entry against its block as well: this runs each time
+        // native code hands an instruction to the interpreter, and that walk
+        // of the whole table made a debug build slow down in step with the
+        // old generation -- quadratic, for a program that keeps adding to
+        // what it holds. An entry is only ever written from its own block's
+        // `base`, in `fresh_blocks` and `free_block`, beside the block.
         self.bases.as_ptr()
     }
 
@@ -1105,5 +1132,90 @@ mod tests {
         assert!(old.real_blocks <= 4, "down to the reserve");
         let again = old.alloc(BLOCK * 3, false);
         assert!(block_of(again) < 8, "an empty run of the table is reused");
+    }
+
+    #[test]
+    fn frame_stack_chunks_leave_the_generation_empty() {
+        let mut old = Old::default();
+        assert!(old.is_empty());
+        for _ in 0..3 {
+            old.stack_block();
+        }
+        assert!(old.is_empty(), "chunks hold roots, not old objects");
+        let big = old.alloc(BLOCK * 2, false);
+        assert!(!old.is_empty());
+        old.free_block(block_of(big));
+        assert!(!old.is_empty(), "one of its blocks is still there");
+        old.free_block(block_of(big) + 1);
+        assert!(old.is_empty(), "given back, the blocks hold nothing");
+        assert_eq!(old.is_empty(), old.is_empty_by_looking());
+        let small = old.alloc(2, false);
+        assert!(!old.is_empty());
+        assert_eq!(old.is_empty(), old.is_empty_by_looking());
+        let _ = small;
+    }
+
+    #[test]
+    fn what_a_cycle_gives_back_leaves_the_generation_empty() {
+        let mut old = Old::default();
+        for _ in 0..4 {
+            old.stack_block();
+        }
+        let big = old.alloc(BLOCK + 1, false);
+        let _ = big;
+        assert!(!old.is_empty());
+        old.begin(2);
+        old.finish(0); // nothing survived
+        old.release(100);
+        assert_eq!(old.real_blocks, 4, "only the chunks are left");
+        assert!(old.is_empty());
+        assert_eq!(old.is_empty(), old.is_empty_by_looking());
+    }
+
+    /// What native code asks at every instruction it hands the interpreter
+    /// -- where the block table is -- and what every allocation asks --
+    /// whether the generation is empty -- each cost the same however many
+    /// blocks there are. Both walked the table, and a program that kept
+    /// adding to what it held ran in quadratic time in a debug build.
+    ///
+    /// Each is timed alone, 500 blocks against one, the least of five
+    /// batches of 200000 calls: a walk of 500 entries makes a batch take
+    /// some forty milliseconds where it takes under one, and ten times
+    /// plus a millisecond is far from both.
+    #[test]
+    fn the_block_table_costs_the_same_at_any_size() {
+        fn least(old: &Old, ask: fn(&Old)) -> std::time::Duration {
+            (0..5)
+                .map(|_| {
+                    let began = std::time::Instant::now();
+                    for _ in 0..200_000 {
+                        ask(std::hint::black_box(old));
+                    }
+                    began.elapsed()
+                })
+                .min()
+                .expect("five batches")
+        }
+        let mut one = Old::default();
+        one.stack_block();
+        let mut many = Old::default();
+        for _ in 0..500 {
+            many.stack_block();
+        }
+        let asks: [(&str, fn(&Old)); 2] = [
+            ("bases_ptr", |o| {
+                std::hint::black_box(o.bases_ptr());
+            }),
+            ("is_empty", |o| {
+                std::hint::black_box(o.is_empty());
+            }),
+        ];
+        for (name, ask) in asks {
+            let (small, large) = (least(&one, ask), least(&many, ask));
+            assert!(
+                large < small * 10 + std::time::Duration::from_millis(1),
+                "{name}: {large:?} with 500 blocks against {small:?} with one"
+            );
+        }
     }
 }
