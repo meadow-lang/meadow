@@ -1552,7 +1552,7 @@ impl Heap {
         }
         let job = mark::Job::new(
             epoch,
-            self.old.blocks.clone(),
+            self.old.blocks().to_vec(),
             self.blocks.clone(),
             self.mutation.clone(),
         );
@@ -1685,7 +1685,14 @@ impl Heap {
             to.truncate(want);
         }
         // With nothing in the old generation, this collection sees everything,
-        // and can tell which regions nothing reaches.
+        // and can tell which regions nothing reaches. Taken for empty when it
+        // is not, it would let go of regions old objects still reach: so a
+        // debug build counts the long way too, once a collection.
+        debug_assert_eq!(
+            self.old.is_empty(),
+            self.old.is_empty_by_looking(),
+            "the old generation's count of its blocks has drifted"
+        );
         let whole = self.old.is_empty() && self.marking.is_none();
         if whole {
             for r in self.regions.values_mut() {
@@ -2002,7 +2009,7 @@ impl Heap {
                     "old object {a} ({kind:?}) is reachable but was not marked"
                 );
                 for s in a..a + h.size() as Addr {
-                    let b = &self.old.blocks[old::block_of(s)];
+                    let b = &self.old.blocks()[old::block_of(s)];
                     assert_eq!(
                         b.line(old::offset_of(s) / old::LINE),
                         epoch,
@@ -3433,7 +3440,7 @@ mod tests {
         h.collect_all(&mut roots);
         // A cell deep in the chain, in a block chosen to move.
         let (mut cell, mut n) = (roots[0], 40_000);
-        while !h.old.blocks[old::block_of(cell.addr().unwrap())].is_tracked() {
+        while !h.old.blocks()[old::block_of(cell.addr().unwrap())].is_tracked() {
             cell = h.field(cell.addr().unwrap(), 1);
             n -= 1;
             assert!(n > 0, "no cell in a chosen block");
@@ -3479,7 +3486,7 @@ mod tests {
         let mut roots = sparse(&mut h, 40_000);
         h.collect_all(&mut roots);
         let (mut cell, mut n) = (roots[0], 40_000);
-        while !h.old.blocks[old::block_of(cell.addr().unwrap())].is_tracked() {
+        while !h.old.blocks()[old::block_of(cell.addr().unwrap())].is_tracked() {
             cell = h.field(cell.addr().unwrap(), 1);
             n -= 1;
             assert!(n > 0, "no cell in a chosen block");
