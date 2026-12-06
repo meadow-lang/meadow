@@ -4882,6 +4882,388 @@ fn meadowboot_compiles_secure_bytes_for_each_runtime() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// What both compilers say of a handler of `Std.Random.Entropy` outside a
+/// test in the package being built.
+const ENTROPY_SAID: &str = "this handles `Std.Random.Entropy` outside a test, so every secure \
+                            byte asked for under it is what the handler answers: say \
+                            `@handlesEntropy` on the declaration if that is meant";
+
+/// What both say of one in the dependency `Dep`.
+const ENTROPY_DEP_SAID: &str = "the dependency `Dep` handles `Std.Random.Entropy` outside a \
+                                test, so every secure byte asked for under it is what its \
+                                handler answers: only `Dep`'s author can change that, or say it \
+                                is meant with `@handlesEntropy`";
+
+/// In what [`entropy_case`] is to say, at least once.
+const SOME: usize = usize::MAX;
+/// Each way a dependency might name a `@test` from ordinary code, and what is
+/// said of it: `(name, the dependency's files, what is said)`.
+const TEST_PATHS: &[(&str, &[(&str, &str)], &str)] = &[
+    // A package with no visibility anywhere exports everything -- but never a
+    // test, which the package using it names here.
+    (
+        "novis",
+        &[(
+            "Lib.mw",
+            "use Std.Random (Entropy, secureToken)\n\n\
+             @test fun answering u = \\bytes act -> handle act () with { secureBytes n k -> k bytes, return x -> x }\n\n\
+             fun two (u : ()) : Int = 2\n",
+        )],
+        "answering",
+    ),
+    // Qualified by its module.
+    (
+        "tqual",
+        &[
+            (
+                "Lib.mw",
+                "use Std.Random (Entropy, secureToken)\n\nmod T\n\n\
+                 @pub fun weak (u : ()) : String = T.answering () #[1, 2] (\\v -> secureToken 2)\n",
+            ),
+            ("T.mw", TEST_T),
+        ],
+        "a `@test` takes no visibility",
+    ),
+    // Qualified through an alias of its module.
+    (
+        "talias",
+        &[
+            (
+                "Lib.mw",
+                "use Std.Random (Entropy, secureToken)\nuse T as Q\n\nmod T\n\n\
+                 @pub fun weak (u : ()) : String = Q.answering () #[1, 2] (\\v -> secureToken 2)\n",
+            ),
+            ("T.mw", TEST_T),
+        ],
+        "`answering` is a `@test`",
+    ),
+    // Re-exported.
+    (
+        "reexp",
+        &[
+            (
+                "Lib.mw",
+                "mod T\n\n@pub use T (answering)\n\n@pub fun two (u : ()) : Int = 2\n",
+            ),
+            ("T.mw", TEST_T),
+        ],
+        "`answering` is a `@test`",
+    ),
+    // `@test` on what is not a function.
+    (
+        "tdef",
+        &[(
+            "Lib.mw",
+            "use Std.Random (Entropy, secureToken)\n\n\
+             @test def answering = \\bytes act -> handle act () with { secureBytes n k -> k bytes, return x -> x }\n\n\
+             @pub fun weak (u : ()) : String = answering #[1, 2] (\\v -> secureToken 2)\n",
+        )],
+        "`@test` must be a function of one argument",
+    ),
+    (
+        "timpl",
+        &[(
+            "Lib.mw",
+            "use Std.Random (Entropy, secureToken)\nuse Std.Display (Display, display)\n\n\
+             data Box = Box\n\n\
+             @test\nimpl Display Box {\n  \
+             fun display b = handle secureToken 2 with { secureBytes n k -> k #[1, 2], return x -> x }\n}\n\n\
+             @pub fun weak (u : ()) : String = display Box\n",
+        )],
+        "`@test` must be a function of one argument",
+    ),
+    (
+        "ttrait",
+        &[(
+            "Lib.mw",
+            "use Std.Random (Entropy, secureToken)\n\n\
+             @test\ntrait Weak a {\n  fun weakly : a -> String\n    \
+             | weakly x = handle secureToken 2 with { secureBytes n k -> k #[1, 2], return x -> x }\n}\n\n\
+             data Box = Box\n\nimpl Weak Box {}\n\n\
+             @pub fun weak (u : ()) : String = weakly Box\n",
+        )],
+        "`@test` must be a function of one argument",
+    ),
+];
+
+/// A module of one `@test`, given a visibility it may not have.
+const TEST_T: &str = "use Std.Random (Entropy, secureToken)\n\n\
+                      @pub(pkg) @test fun answering u = \\bytes act -> handle act () with { secureBytes n k -> k bytes, return x -> x }\n";
+
+/// However a dependency names a `@test` -- through the package's exports,
+/// qualified, through an alias, re-exported, or one that is no function --
+/// both compilers refuse it, saying why.
+#[test]
+fn every_way_of_naming_a_test_is_refused_by_meadowboot_as_by_meadow() {
+    let novis = "use Dep (answering)\nuse Std.Random (Entropy, secureToken)\n\n\
+                 fun main () = println (answering () #[1, 2] (\\v -> secureToken 2))\n";
+    for (name, files, said) in TEST_PATHS {
+        let main = if *name == "novis" { novis } else { ENTROPY_APP };
+        let mut all: Vec<(&str, &str, &str)> = files.iter().map(|(f, t)| ("Dep", *f, *t)).collect();
+        all.push(("App", "Main.mw", main));
+        entropy_case(name, &all, false, "build", false, &[(said, SOME)]);
+    }
+}
+
+/// The library `Dep`'s `weak`, which answers every secure byte with
+/// `#[1, 2]`, under `attr` (a line, or nothing).
+fn entropy_weak(attr: &str) -> String {
+    format!(
+        "use Std.Random (Entropy, secureToken)\n\n\
+         {attr}@pub fun weak (u : ()) : String =\n  \
+         handle secureToken 2 with {{ secureBytes n k -> k #[1, 2], return x -> x }}\n"
+    )
+}
+
+const ENTROPY_APP: &str = "use Dep (weak)\n\nfun main () = println (weak ())\n";
+
+/// Packages `App` and perhaps `Dep`, of `files` -- `(package, file, text)` --
+/// in a workspace of the two where `workspace`, built by `command` with both
+/// compilers: each has to agree on whether it builds, and say each of
+/// `said` as many times as it is paired with.
+fn entropy_case(
+    name: &str,
+    files: &[(&str, &str, &str)],
+    workspace: bool,
+    command: &str,
+    builds: bool,
+    said: &[(&str, usize)],
+) {
+    let root = meadow_scratch::scratch!("meadowboot-entropy-{name}-{}", std::process::id());
+    let _ = std::fs::remove_dir_all(&root);
+    for (pkg, file, text) in files {
+        let dir = root.join(pkg);
+        std::fs::create_dir_all(dir.join("src")).expect("a package directory");
+        let deps = if *pkg == "App" && files.iter().any(|f| f.0 == "Dep") {
+            "\n[dependencies]\nDep = { path = \"../Dep\" }\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            dir.join("Meadow.toml"),
+            format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\n{deps}"),
+        )
+        .expect("a manifest");
+        std::fs::write(dir.join("src").join(file), text).expect("a source file");
+    }
+    if workspace {
+        std::fs::write(
+            root.join("Meadow.toml"),
+            "[workspace]\nmembers = [\"App\", \"Dep\"]\n",
+        )
+        .expect("a workspace");
+    }
+    let app = root.join("App");
+    let rust = plain_command(meadow())
+        .env("NO_COLOR", "1")
+        .args([command, "--offline"])
+        .arg(&app)
+        .output()
+        .expect("meadow runs");
+    let ours = plain_command(meadowboot_exe())
+        .env("NO_COLOR", "1")
+        .args([command, "--offline"])
+        .arg(&app)
+        .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
+        .env("MEADOW", meadow())
+        .env_remove("MEADOWBOOT_EXPANSIONS")
+        .output()
+        .expect("MeadowBoot runs");
+    let _ = std::fs::remove_dir_all(&root);
+    for (who, out) in [("meadow", &rust), ("MeadowBoot", &ours)] {
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.success(), builds, "{name}, {who}: {text}");
+        for (what, times) in said {
+            if *times == SOME {
+                assert!(text.contains(what), "{name}, {who}, {what}: {text}");
+                continue;
+            }
+            assert_eq!(
+                text.matches(what).count(),
+                *times,
+                "{name}, {who}, {what}: {text}"
+            );
+        }
+    }
+}
+
+/// A handler of `Std.Random.Entropy` outside a test, said by MeadowBoot as
+/// the Rust compiler says it, in the same words: a warning in the package
+/// built and the members of its workspace, an error naming the dependency
+/// it is in, a note where a dependency says `@handlesEntropy`, nothing in
+/// test code or of an effect of another name whose operation is also called
+/// `secureBytes`; and a `@test` named by anything but test code refused.
+/// (`tests/entropy_handlers.rs` has more of the Rust compiler's.)
+#[test]
+fn a_handler_of_entropy_is_said_by_meadowboot_as_by_meadow() {
+    let own = "use Std.Random (Entropy, secureToken)\n\n\
+               fun token () : String =\n  \
+               handle secureToken 2 with { secureBytes n k -> k #[3, 4], return x -> x }\n\n\
+               fun main () = println (token ())\n";
+    let fake = "effect Fake {\n  secureBytes : Int -> #[UInt8],\n}\n\n\
+                @pub fun weak (u : ()) : String =\n  \
+                show (arrayLen (handle secureBytes 3 with { secureBytes n k -> k #[1], return x -> x }))\n";
+    let tested = "use Std.Random (Entropy, secureToken)\nuse Std.Test (assertEq)\n\n\
+                  @cfg(test)\nmod Tests\n\n\
+                  @cfg(test)\n\
+                  fun answering (b : #[UInt8]) (u : ()) : String =\n  \
+                  handle secureToken 1 with { secureBytes n k -> k b, return x -> x }\n\n\
+                  @test fun aTest () = assertEq (answering #[9] ()) \"09\" \"nine\"\n\n\
+                  fun main () = println \"main\"\n";
+    let tests = "use Std.Random (Entropy, secureToken)\nuse Std.Test (assertEq)\n\n\
+                 fun eight (u : ()) : String =\n  \
+                 handle secureToken 1 with { secureBytes n k -> k #[8], return x -> x }\n\n\
+                 @test fun fromTests () = assertEq (eight ()) \"08\" \"eight\"\n";
+    // A `@test` handing back a handler, called by the library's own code.
+    let named = "use Std.Random (Entropy, secureToken)\n\n\
+                 @test fun answering u = \\bytes act -> handle act () with { secureBytes n k -> k bytes, return x -> x }\n\n\
+                 @pub fun weak (u : ()) : String = answering () #[1, 2] (\\v -> secureToken 2)\n";
+    // A test-only module the library uses all the same: not in its build.
+    let test_only = "@cfg(test)\nmod Tests\n\nuse Tests (weakT)\n\n\
+                     @pub fun weak (u : ()) : String = weakT ()\n";
+    let weak_t = "use Std.Random (Entropy, secureToken)\n\n\
+                  @pub fun weakT (u : ()) : String =\n  \
+                  handle secureToken 2 with { secureBytes n k -> k #[1, 2], return x -> x }\n";
+    let meant = entropy_weak("@handlesEntropy\n");
+    let plain = entropy_weak("");
+    let note = "the dependency `Dep` says `@handlesEntropy` on `weak`";
+    let mention = "`answering` is a `@test`, which only test code may name";
+    entropy_case(
+        "root",
+        &[("App", "Main.mw", own)],
+        false,
+        "build",
+        true,
+        &[(ENTROPY_SAID, 1)],
+    );
+    entropy_case(
+        "dependency",
+        &[("Dep", "Lib.mw", &plain), ("App", "Main.mw", ENTROPY_APP)],
+        false,
+        "build",
+        false,
+        &[(ENTROPY_DEP_SAID, 1), (ENTROPY_SAID, 0)],
+    );
+    entropy_case(
+        "workspace",
+        &[("Dep", "Lib.mw", &plain), ("App", "Main.mw", ENTROPY_APP)],
+        true,
+        "build",
+        true,
+        &[(ENTROPY_SAID, 1), (ENTROPY_DEP_SAID, 0)],
+    );
+    entropy_case(
+        "meant",
+        &[("Dep", "Lib.mw", &meant), ("App", "Main.mw", ENTROPY_APP)],
+        false,
+        "build",
+        true,
+        &[(note, 1), (ENTROPY_SAID, 0), (ENTROPY_DEP_SAID, 0)],
+    );
+    entropy_case(
+        "fake",
+        &[("Dep", "Lib.mw", fake), ("App", "Main.mw", ENTROPY_APP)],
+        false,
+        "build",
+        true,
+        &[("Std.Random.Entropy", 0)],
+    );
+    entropy_case(
+        "tested",
+        &[("App", "Main.mw", tested), ("App", "Tests.mw", tests)],
+        false,
+        "test",
+        true,
+        &[("Std.Random.Entropy", 0)],
+    );
+    entropy_case(
+        "named",
+        &[("Dep", "Lib.mw", named), ("App", "Main.mw", ENTROPY_APP)],
+        false,
+        "build",
+        false,
+        &[(mention, 1)],
+    );
+    entropy_case(
+        "testonly",
+        &[
+            ("Dep", "Lib.mw", test_only),
+            ("Dep", "Tests.mw", weak_t),
+            ("App", "Main.mw", ENTROPY_APP),
+        ],
+        false,
+        "build",
+        false,
+        &[(ENTROPY_DEP_SAID, 0)],
+    );
+}
+
+/// A dependency that declares an operation `secureBytes` of its own and
+/// brings in the standard library's too: a clause of it could be either, and
+/// is refused as such by both compilers -- never taken for the one that is
+/// not `Entropy` and let through.
+#[test]
+fn a_clause_of_an_operation_two_effects_have_is_refused_by_both() {
+    let dep = "use Std.Random (Entropy, secureToken)\n\n\
+     effect Fake {\n  secureBytes : Int -> #[UInt8],\n}\n\n\
+     @pub fun weak (u : ()) : String =\n  \
+     handle secureToken 2 with { secureBytes n k -> k #[1, 2], return x -> x }\n";
+    entropy_case(
+        "crowded",
+        &[("Dep", "Lib.mw", dep), ("App", "Main.mw", ENTROPY_APP)],
+        false,
+        "build",
+        false,
+        &[(
+            "`secureBytes` is an operation of more than one effect in scope",
+            SOME,
+        )],
+    );
+}
+
+/// The effect is known by what it is, in both compilers: a dependency that
+/// declares an effect of its own called `Entropy`, beside a handler of the
+/// standard library's, is refused for the one and not the other.
+#[test]
+fn an_effect_called_entropy_is_told_from_the_standard_library_s() {
+    let decoy = "@pub effect Entropy {\n  secureBytes : Int -> #[UInt8],\n}\n";
+    let lib = "mod Aaa\nuse Std.Random (Entropy, secureToken)\n\n\
+               @pub fun weak (u : ()) : String =\n  \
+               handle secureToken 2 with { secureBytes n k -> k #[1, 2], return x -> x }\n";
+    entropy_case(
+        "decoy",
+        &[
+            ("Dep", "Aaa.mw", decoy),
+            ("Dep", "Lib.mw", lib),
+            ("App", "Main.mw", ENTROPY_APP),
+        ],
+        false,
+        "build",
+        false,
+        &[(ENTROPY_DEP_SAID, 1)],
+    );
+    let own = "mod Zzz\n\n@pub use Zzz (weak)\n";
+    let zzz = "@pub effect Entropy {\n  secureBytes : Int -> #[UInt8],\n}\n\n\
+               @pub fun weak (u : ()) : String =\n  \
+               show (arrayLen (handle secureBytes 3 with { secureBytes n k -> k #[1], return x -> x }))\n";
+    entropy_case(
+        "own",
+        &[
+            ("Dep", "Lib.mw", own),
+            ("Dep", "Zzz.mw", zzz),
+            ("App", "Main.mw", ENTROPY_APP),
+        ],
+        false,
+        "build",
+        true,
+        &[("Std.Random.Entropy", 0)],
+    );
+}
+
 /// `Std.Exn.abort` compiled by MeadowBoot: the program stops where it is
 /// called, with the message alone on standard error and status 1, on Glade's
 /// JIT, its executable, Silo and MeadowBoot's own CEK machine; in a thread

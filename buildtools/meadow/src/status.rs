@@ -131,6 +131,12 @@ pub fn warning(msg: impl AsRef<str>) {
     above_bar(&format!("{} {}", label("warning:", "33"), msg.as_ref()));
 }
 
+/// `note: …`, in bold cyan: what the build goes on past without it being
+/// wrong, but that the person building should know.
+pub fn notice(msg: impl AsRef<str>) {
+    above_bar(&format!("{} {}", label("note:", "36"), msg.as_ref()));
+}
+
 /// `error: …`, in bold red. Said whether or not narration is on: an error is
 /// never narration.
 pub fn error(msg: impl AsRef<str>) {
@@ -188,6 +194,17 @@ pub fn diagnostic(d: &meadow_compiler::diagnostics::Diagnostic) {
             above_bar(rendered.trim_end());
         }
         _ => error(format!("{}: {}", d.filename, d.msg)),
+    }
+}
+
+/// [`diagnostic`], for something the build goes on past: a warning.
+pub fn warning_diagnostic(d: &meadow_compiler::diagnostics::Diagnostic) {
+    match std::fs::read_to_string(&d.filename) {
+        Ok(text) if (d.label.1.end as usize) <= text.len() => {
+            let rendered = meadow_compiler::diagnostics::render_warning(d, &text, colour());
+            above_bar(rendered.trim_end());
+        }
+        _ => warning(format!("{}: {}", d.filename, d.msg)),
     }
 }
 

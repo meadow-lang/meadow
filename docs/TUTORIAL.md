@@ -3865,6 +3865,68 @@ Operations: `nextInt`, `intBetween` (and the friendlier `between lo hi`),
 `nextFloat`, `nextSeed`, plus `bool`, `choose` and `shuffle` on top. Unhandled,
 `between` uses real entropy.
 
+#### Entropy — secure bytes, faked only in a test
+
+`secureBytes n`, and `secureToken`, `secureInt` and `secureBetween` built on it,
+are the operating system's secure random bytes: what keys, nonces and session
+tokens are made of. They perform `Entropy`, an effect of their own, so
+`withSeed` leaves them alone. A handler of `Entropy` could still answer them,
+and whatever it answers is what every secret beneath it is made of, so the
+compiler says where one is outside a test:
+
+```meadow
+use Std.Random (Entropy, secureToken)
+
+fun token () = handle secureToken 2 with { secureBytes n k -> k #[1, 2], return t -> t }
+```
+
+```
+Warning: this handles `Std.Random.Entropy` outside a test, so every secure byte asked for under it is what the handler answers: say `@handlesEntropy` on the declaration if that is meant
+```
+
+In the package being built, and in the other members of its workspace, that is
+a warning, and the build goes on. As in Cargo, a path dependency that lies
+under the workspace's directory, and that the workspace does not `exclude`, is
+a member too. In a package it depends on it is an error
+that names the package, since only that package's author can change it. It is
+the effect that is checked, whatever a `use` calls it or re-exports it as; an
+effect of your own called `Entropy`, or with an operation named `secureBytes`,
+is not the standard library's.
+
+A test is how repeatable bytes are meant to be had, and handling `Entropy` there
+is fine: in a `@test` function, in a declaration under `@cfg(test)`, and in
+anything in a module declared `@cfg(test) mod`. A `@test` is test code in every
+build, so nothing but test code may name one — another `@test`, or code under
+`@cfg(test)` — however it is written: bare, qualified, through an alias, in a
+`use`, or by a macro. A `@test` takes no visibility and is never exported, and
+`@test` goes only on a function of one argument. Otherwise a test that hands
+back a handler would be a way for ordinary code to fake secure bytes.
+
+Where handling it outside a test is meant — a deterministic simulation, say —
+write `@handlesEntropy` on the declaration that does it. On an `impl` it covers
+every method of the `impl`.
+
+```meadow
+use Std.Random (Entropy)
+
+@handlesEntropy
+fun replay (seed : #[UInt8]) (act : () -> a ! { Entropy | e }) : a ! e =
+  handle act () with { secureBytes n k -> k seed, return x -> x }
+```
+
+The package itself is told nothing of it. A package that depends on it is
+always told, on every build, with a note naming the dependency and the
+declaration:
+
+```
+note: the dependency `Sim` says `@handlesEntropy` on `replay`: what a handler of `Std.Random.Entropy` there answers is what every secure byte asked for under it is
+```
+
+So the check catches a handler written by accident, and makes a dependency's
+handler visible. It does not stop a dependency that says `@handlesEntropy`:
+what that dependency's handler answers is still what code under it gets, and
+the note is how you find out.
+
 #### Time — a clock you control
 
 ```meadow

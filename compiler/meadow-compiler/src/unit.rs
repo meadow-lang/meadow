@@ -175,6 +175,19 @@ pub struct CompiledPackage {
     /// `compact` is. See `meadow_exhaust::compacting_wrappers`.
     #[serde(default)]
     pub compacting: Vec<(VarId, usize)>,
+    /// Each handler clause of `Std.Random.Entropy` outside a test that
+    /// `@handlesEntropy` does not allow: its file, and where it names the
+    /// operation (`meadow_rename::ENTROPY`). Kept rather than said, because
+    /// whether it is a warning or an error is not this package's to know: a
+    /// warning where the package is the one being built, an error where it is
+    /// a dependency. A build read back from the cache says them again.
+    #[serde(default)]
+    pub entropy_handlers: Vec<(String, crate::span::Span)>,
+    /// Each declaration that says `@handlesEntropy`: its file, where the
+    /// attribute is, and what the declaration is called. A build that has
+    /// this package as a dependency tells the package it builds of each.
+    #[serde(default)]
+    pub entropy_opt_outs: Vec<(String, crate::span::Span, String)>,
 }
 
 /// A `@test` function, and the module it is declared in.
@@ -501,6 +514,9 @@ fn compile_unit_inner(
         }
     }
     modules.retain(|m| !dropped.iter().any(|d| m.path.starts_with(d)));
+    // And a child its parent declares `@cfg(test) mod` is test-only, and so is
+    // everything below it: there, as in a `@test`, `Entropy` may be handled.
+    let test_only = test_modules(&modules);
     let snapshot = focus.as_ref().map(|_| crate::focus::snapshot(&modules));
     // Macros: read from every module of the unit, then expanded in each.
     let (macros, bindings, expansions) =
@@ -518,6 +534,11 @@ fn compile_unit_inner(
         .max(floor);
     let mut resolver = Resolver::with_prelude(filename.clone(), var_base);
     resolver.set_package(ident);
+    // A dependency's tests are never its exports; but should one be named
+    // anyhow, it is known for what it is.
+    for dep in deps {
+        resolver.import_tests(&dep.tests);
+    }
     resolver.set_standalone(deps.is_empty());
     resolver.set_expression_entry(opts.entry_is_expression);
     // Every dependency's types are *known* here: what a `use` can bring, and
@@ -629,6 +650,7 @@ fn compile_unit_inner(
             let here = module_filename(&filename, m.source);
             resolver.set_filename(here.clone());
             resolver.enter_module(&m.path);
+            resolver.set_test_module(test_only.iter().any(|t| m.path.starts_with(t)));
             // The modules under this one qualify by the path from here, as
             // Rust's do: after `mod Core`, `Core.name`, and `Core.Expr.name`
             // for a module `Expr` inside it. A `use … as Core` written here
@@ -645,8 +667,14 @@ fn compile_unit_inner(
                     other => other,
                 };
                 if let ast::Decl::Use(u) = base {
+                    // A `use` in test code may name a test.
+                    let test = test_only.iter().any(|t| m.path.starts_with(t))
+                        || matches!(d.value(), ast::Decl::Attributed(attrs, _)
+                            if attrs.iter().any(rename::is_cfg_test));
+                    resolver.set_in_test_code(test);
                     let (brought, types) =
                         apply_use(&mut resolver, pkg, u, deps, &here, &mut diags);
+                    resolver.set_in_test_code(false);
                     // `@pub use M.Ty.*`: the package's *unqualified* surface,
                     // which is a claim about what a dependent may write bare.
                     // Plain `@pub` only -- an argument only ever narrows it.
@@ -682,6 +710,8 @@ fn compile_unit_inner(
     let order = scc::module_order(typed.iter().map(|m| m.hir.value()), &overloads);
     typed = permute(typed, &order);
     diags.extend(resolver.take_errors());
+    let entropy_handlers = resolver.take_entropy_handlers();
+    let entropy_opt_outs = resolver.take_entropy_opt_outs();
 
     // The entry point, from the root module alone: a `main` in a submodule is
     // an ordinary function that happens to be called `main`. Found before
@@ -986,6 +1016,11 @@ fn compile_unit_inner(
         if gated && !resolver.is_pub_var(*var) && !hidden.contains(var) {
             continue;
         }
+        // A test is never part of what a package exports, whatever it says
+        // of itself: nothing but test code may call one.
+        if resolver.is_test(*var) {
+            continue;
+        }
         exported.insert(*var);
         exports.push(Export {
             name: names.get(var).copied().unwrap_or_default(),
@@ -1001,7 +1036,7 @@ fn compile_unit_inner(
     if gated {
         let dep_scheme_map: HashMap<VarId, Scheme> = dep_schemes.iter().cloned().collect();
         for var in resolver.pub_var_ids() {
-            if exported.contains(&var) {
+            if exported.contains(&var) || resolver.is_test(var) {
                 continue;
             }
             if let Some(scheme) = dep_scheme_map.get(&var) {
@@ -1077,6 +1112,8 @@ fn compile_unit_inner(
             prelude_exports: None,
             package: false,
             compacting: own_compacting,
+            entropy_handlers,
+            entropy_opt_outs,
         },
         diags,
     )
@@ -1177,6 +1214,25 @@ fn declared_mods(module: &ast::Module) -> std::collections::BTreeSet<InternedStr
             }
         })
         .collect()
+}
+
+/// The paths of the modules a parent declares `@cfg(test) mod`: each, and
+/// everything under it, is compiled only by `meadow test`.
+fn test_modules(modules: &[AstModule]) -> Vec<Vec<InternedString>> {
+    let mut out = Vec::new();
+    for m in modules {
+        for d in &m.ast.value().decls {
+            if let ast::Decl::Attributed(attrs, inner) = d.value()
+                && let ast::Decl::Mod(name) = inner.value()
+                && attrs.iter().any(rename::is_cfg_test)
+            {
+                let mut child = m.path.clone();
+                child.push(*name.value());
+                out.push(child);
+            }
+        }
+    }
+    out
 }
 
 /// Record which module each top-level binding lives in.
