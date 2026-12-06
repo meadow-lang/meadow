@@ -118,7 +118,7 @@ impl Evacuation {
         {
             return;
         }
-        let b = &old.blocks[old::block_of(x)];
+        let b = &old.blocks()[old::block_of(x)];
         if b.is_tracked() && b.count_ref() {
             b.record([s]);
         }
@@ -127,7 +127,7 @@ impl Evacuation {
     /// A cycle is beginning: what was not moved in time stays where it is.
     pub fn begin(&mut self, old: &Old) {
         for bi in self.pending.drain(..) {
-            if let Some(b) = old.blocks.get(bi).filter(|b| !b.is_empty()) {
+            if let Some(b) = old.blocks().get(bi).filter(|b| !b.is_empty()) {
                 b.set_state(old::NORMAL);
             }
         }
@@ -138,7 +138,7 @@ impl Evacuation {
     pub fn finish(&mut self, old: &Old) {
         let mut ready = Vec::new();
         for bi in self.tracking.drain(..) {
-            let b = &old.blocks[bi];
+            let b = &old.blocks()[bi];
             if b.is_tracked() {
                 ready.push(bi);
             } else {
@@ -147,11 +147,11 @@ impl Evacuation {
         }
         // Sparsest last, to be taken first.
         let epoch = old.live_epoch();
-        ready.sort_unstable_by_key(|bi| std::cmp::Reverse(old.blocks[*bi].live(epoch)));
+        ready.sort_unstable_by_key(|bi| std::cmp::Reverse(old.blocks()[*bi].live(epoch)));
         self.pending = ready;
         self.tracking = choose(old);
         for bi in &self.tracking {
-            old.blocks[*bi].set_state(old::TRACKED);
+            old.blocks()[*bi].set_state(old::TRACKED);
         }
     }
 
@@ -183,13 +183,13 @@ impl Evacuation {
         let started = Instant::now();
         let epoch = old.live_epoch();
         let mut moving = Moving {
-            bits: vec![0; old.blocks.len().div_ceil(64)],
+            bits: vec![0; old.blocks().len().div_ceil(64)],
             to: Vec::new(),
         };
         let mut copies: Vec<Addr> = Vec::new();
         let (mut slots, mut work) = (0usize, 0usize);
         while let Some(bi) = self.pending.pop() {
-            let b = old.blocks[bi].clone();
+            let b = old.blocks()[bi].clone();
             if !b.is_tracked() {
                 b.set_state(old::NORMAL);
                 continue;
@@ -221,7 +221,7 @@ impl Evacuation {
             let recorded = b.take_recorded();
             work += slots - before + recorded.len();
             for s in recorded {
-                if moving.has(s) || old.blocks[old::block_of(s)].is_empty() {
+                if moving.has(s) || old.blocks()[old::block_of(s)].is_empty() {
                     continue;
                 }
                 let x = old.get(s) as Addr;
@@ -329,7 +329,7 @@ fn choose(old: &Old) -> Vec<usize> {
     }
     let epoch = old.live_epoch();
     let mut sparse: Vec<(u32, usize)> = old
-        .blocks
+        .blocks()
         .iter()
         .enumerate()
         .filter(|(_, b)| !b.is_empty() && b.state() == old::NORMAL && !b.is_large())
