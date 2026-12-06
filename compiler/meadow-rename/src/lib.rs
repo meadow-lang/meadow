@@ -126,8 +126,10 @@ pub struct Resolver {
     ctors_of: HashMap<InternedString, Vec<InternedString>>,
     /// Effects in scope: the name as written -> what it means.
     effects: HashMap<InternedString, Named>,
-    /// Operation name -> the effect it belongs to, by canonical name.
-    effect_ops: HashMap<InternedString, InternedString>,
+    /// Operation name -> every effect the dependencies declare with an
+    /// operation of that name, by canonical name: what a handler clause whose
+    /// operation is not in scope may answer (`clause_effect`).
+    dep_effects: HashMap<InternedString, Vec<InternedString>>,
     /// Operation `VarId` -> `(effect, operation)`. Keyed by id, not name: an
     /// ordinary value can share an operation's name and shadow it in scope —
     /// `Std.State.get` against the prelude's `Vector.get`, say — and the lowerer
@@ -148,7 +150,6 @@ pub struct Resolver {
     base_tycons: HashMap<InternedString, Named>,
     base_ctors: HashMap<InternedString, InternedString>,
     base_effects: HashMap<InternedString, Named>,
-    base_effect_ops: HashMap<InternedString, InternedString>,
     /// The module being declared into, or resolved.
     current: Vec<InternedString>,
     /// Scope length before any module's own items: the prims and the prelude,
@@ -719,8 +720,6 @@ struct ModuleFrame {
     ctors: Vec<(InternedString, InternedString, Vis)>,
     /// Effects declared here: name -> parameter count.
     effects: Vec<(InternedString, usize, Vis)>,
-    /// Effect operations declared here: operation -> its effect.
-    effect_ops: Vec<(InternedString, InternedString, Vis)>,
 }
 
 impl Resolver {
@@ -768,13 +767,12 @@ impl Resolver {
                     (n, Named::One(n, a))
                 })
                 .collect(),
-            effect_ops: HashMap::new(),
+            dep_effects: HashMap::new(),
             effect_op_ids: HashMap::new(),
             frames: HashMap::new(),
             base_tycons: HashMap::new(),
             base_ctors: HashMap::new(),
             base_effects: HashMap::new(),
-            base_effect_ops: HashMap::new(),
             current: Vec::new(),
             base_scope: 0,
             tyvars: Vec::new(),
@@ -1071,7 +1069,6 @@ impl Resolver {
         self.base_tycons = self.tycons.clone();
         self.base_ctors = self.visible_ctors.clone();
         self.base_effects = self.effects.clone();
-        self.base_effect_ops = self.effect_ops.clone();
         self.sealed = true;
     }
 
@@ -1090,7 +1087,6 @@ impl Resolver {
         self.visible_ctors = self.base_ctors.clone();
         self.module_ctors.clear();
         self.effects = self.base_effects.clone();
-        self.effect_ops = self.base_effect_ops.clone();
         let frame = self.frames.get(path).cloned().unwrap_or_default();
         let _ = self.admit(&frame, None);
     }
@@ -1134,11 +1130,6 @@ impl Resolver {
                 let canonical = self.qualify_in(&module, *n);
                 self.effects.insert(*n, Named::One(canonical, *a));
                 brought.push(canonical);
-            }
-        }
-        for (op, eff, v) in &frame.effect_ops {
-            if ok(*v) {
-                self.effect_ops.insert(*op, self.qualify_in(&module, *eff));
             }
         }
         for (n, id, v) in &frame.values {
@@ -1326,11 +1317,6 @@ impl Resolver {
                     brought.push(canonical);
                 }
             }
-            for (op, eff, v) in &frame.effect_ops {
-                if *op == name && note(*v, &mut found, &mut hidden) {
-                    self.effect_ops.insert(*op, self.qualify_in(path, *eff));
-                }
-            }
             self.extra_refs.extend(sites);
             // A constructor is not a module's to hand out by itself; say where
             // it lives rather than calling it undefined.
@@ -1408,6 +1394,62 @@ impl Resolver {
             .rev()
             .find(|(n, _)| &**n == name)
             .map(|(_, id)| *id)
+    }
+
+    /// The effect a handler clause for the operation `opname` answers, by
+    /// canonical name. The operation the name is in scope as, if it is one:
+    /// the module's own, or one it brought in with `use`. Otherwise the one
+    /// effect among those the package's dependencies declare that has an
+    /// operation of that name. Two or more of them is an error rather than a
+    /// guess -- the one meant is brought into scope -- and none is an unknown
+    /// operation; either way the clause answers no effect, and the build
+    /// stops here rather than in the back end.
+    fn clause_effect(&mut self, opname: InternedString, span: Span) -> InternedString {
+        if let Some(&(effect, op)) = self
+            .lookup(opname)
+            .and_then(|id| self.effect_op_ids.get(&id))
+            && op == opname
+        {
+            return effect;
+        }
+        let known = self.dep_effects.get(&opname).cloned().unwrap_or_default();
+        match known.len() {
+            1 => known[0],
+            0 => {
+                self.error(
+                    format!("unknown operation `{opname}`"),
+                    "not an effect operation".to_string(),
+                    span,
+                );
+                InternedString::default()
+            }
+            _ => {
+                // As a person writes the name: its package without the
+                // version the build gave it, `Ax.Ask` for `Ax@0.1.0.Ask`.
+                let mut named: Vec<String> = known
+                    .iter()
+                    .map(|e| match hir::type_package(e) {
+                        Some(p) if p.contains('@') => {
+                            let bare = p.split('@').next().unwrap_or(p);
+                            format!("`{bare}{}`", &e[p.len()..])
+                        }
+                        _ => format!("`{e}`"),
+                    })
+                    .collect();
+                named.sort();
+                let (last, rest) = named.split_last().expect("two or more");
+                self.error(
+                    format!(
+                        "`{opname}` is an operation of more than one effect, {} and {last}: \
+                         bring the one meant into scope with `use`",
+                        rest.join(", ")
+                    ),
+                    "which effect's operation".to_string(),
+                    span,
+                );
+                InternedString::default()
+            }
+        }
     }
 
     fn lookup(&self, name: InternedString) -> Option<VarId> {
@@ -1848,7 +1890,6 @@ impl Resolver {
                         // shadowed here, as any imported name is by one of the
                         // module's own.
                         let already = self.predeclared.contains_key(&(self.current.clone(), op));
-                        self.effect_ops.insert(op, canonical);
                         if already {
                             self.error(
                                 format!("operation `{op}` is already defined"),
@@ -1861,7 +1902,6 @@ impl Resolver {
                         self.decl_spans
                             .entry((self.current.clone(), op))
                             .or_insert(op_field.name.span);
-                        self.frame().effect_ops.push((op, name, vis));
                         self.effect_op_ids.insert(id, (canonical, op));
                     }
                 }
@@ -1993,8 +2033,12 @@ impl Resolver {
                     self.all_types.insert(ed.name, ed.params.len());
                     self.all_effects.insert(ed.name, ed.params.len());
                     for (opname, op, _) in &ed.ops {
-                        // An operation a handler names: which effect it is of.
-                        self.effect_ops.insert(*opname, ed.name);
+                        // An effect a handler clause may answer, where its
+                        // operation is not in scope (`clause_effect`).
+                        let effects = self.dep_effects.entry(*opname).or_default();
+                        if !effects.contains(&ed.name) {
+                            effects.push(ed.name);
+                        }
                         self.effect_op_ids.insert(*op.value(), (ed.name, *opname));
                         // The operation as a value, which a module otherwise
                         // brings with `use` as it does any other.
@@ -4310,14 +4354,7 @@ impl Resolver {
                     .iter()
                     .map(|arm| {
                         let opname = *arm.op.value();
-                        let effect = self.effect_ops.get(&opname).copied().unwrap_or_else(|| {
-                            self.error(
-                                format!("unknown operation `{opname}`"),
-                                "not an effect operation".to_string(),
-                                arm.op.span,
-                            );
-                            InternedString::default()
-                        });
+                        let effect = self.clause_effect(opname, arm.op.span);
                         // The standard library declares `Entropy`, and its
                         // own handlers are what its tests answer with.
                         let in_std = self.package.is_some_and(|p| &*p == "Std");

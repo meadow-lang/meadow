@@ -23,6 +23,7 @@ use Std.Maybe as M
 use Std.Maybe.Maybe.*
 use Std.Result.Result.*
 use Std.Macro (Reflect)
+use Std.Sort (sort)
 
 -- --- types -------------------------------------------------------------------
 
@@ -692,6 +693,48 @@ fun quantifyAll (ar : Arena s) (ts : [Type]) (level : Maybe Int) (q : Quantified
   match sc.ty with
   | Fun _ _ (RowExtend name _ _) -> Just name
   | _ -> None
+
+-- The effects the unit's dependencies declare with an operation `op`, each
+-- by its canonical name and with the binder one such operation has in the
+-- unit: what a handler clause for `op` may answer where no operation of that
+-- name is in scope where the `handle` is written (`Infer.armEffect`, and
+-- `Elab` after it). `ops` is every operation the dependencies export: the
+-- package that exports it, its name, its binder in the unit, and its scheme.
+-- An effect a dependency only exports again is not among them, as it is not
+-- among what the Rust compiler knows of the dependency.
+@pub fun declaredWith (op : String) (ops : [(String, String, Int, Maybe Scheme)])
+    : [(String, Int)] =
+  V.foldl
+    (\acc x ->
+      match x with
+      | (pkg, name, id, sc) ->
+          if name != op then acc
+          else
+            (match M.andThen performedBy sc with
+             | Just canon ->
+                 if declaringPackage canon != pkg or V.any (\y -> fst y == canon) acc then acc
+                 else V.pushBack acc (canon, id)
+             | None -> acc))
+    []
+    ops
+
+-- Why a handler clause for `op` answers none of `found` (`declaredWith`):
+-- none has such an operation, or more than one does and which is meant is
+-- for the program to say, as the Rust compiler says it.
+@pub fun undecided (op : String) (found : [(String, Int)]) : String =
+  if V.isEmpty found then "unknown operation `${op}`"
+  else
+    (let named = sort (V.map fst found) in
+     let n = V.len named in
+     let quoted = V.map (\e -> "`${e}`") named in
+     "`${op}` is an operation of more than one effect, ${S.join ", " (V.take quoted (n - 1))} and ${V.getOr "" quoted (n - 1)}: bring the one meant into scope with `use`")
+
+-- The package an effect's canonical name says declares it: its first
+-- segment, or the standard library for an effect the language itself knows.
+fun declaringPackage (canon : String) : String =
+  match S.indexOf "." canon with
+  | Just at -> stringSlice canon 0 at
+  | None -> "Std"
 
 fun lastIndexOf (needle : String) (hay : String) : Maybe Int =
   let n = stringByteLength needle in

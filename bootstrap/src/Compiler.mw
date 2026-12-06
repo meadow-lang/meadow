@@ -808,8 +808,8 @@ fun checkedOf
           V.concatMap
             (\x ->
               match x with
-              | (m, at, op, answers) ->
-                  if not (answersEntropy op answers) then []
+              | (m, at, _, answers) ->
+                  if answers != entropyEffect then []
                   else
                     (match placedIn r sources m with
                      | Just (file, src) ->
@@ -837,6 +837,17 @@ fun checkedOf
       -- A `@test` named outside test code, and one that is `@pub`: a test
       -- is run by the runner and called by tests, and by nothing else.
       let tests = if not checked then [] else testsMisused testing sources r texts in
+      -- A clause whose effect could not be told is one inference refused
+      -- (`Infer.armChoice`); should one come here without that, it is not
+      -- passed over in silence.
+      let untold =
+        if not checked
+          or not (V.isEmpty done.said)
+          or not
+            (V.any (\x -> match x with | (_, _, _, answers) -> S.isEmpty answers) done.handled) then
+          []
+        else [untoldMessage]
+      in
       let problems =
         if checked then
           V.concat [
@@ -846,6 +857,7 @@ fun checkedOf
             placedSaid,
             unmatched,
             tests,
+            untold,
             if dependency then entropy else []
           ]
         else done.problems
@@ -1398,11 +1410,11 @@ def pubTestMessage : String =
 
 def testShapeMessage : String = "`@test` must be a function of one argument"
 
--- Whether a clause of operation `op` that answers the effect `answers` may
--- answer `Entropy`: it does, or its effect was not found and its operation
--- is spelled as `Entropy`'s.
-fun answersEntropy (op : String) (answers : String) : Bool =
-  answers == entropyEffect or (S.isEmpty answers and op == "secureBytes")
+-- What is said of a unit with a handler clause whose effect inference could
+-- not tell, where inference said nothing of it: whether it answers
+-- `Std.Random.Entropy` cannot be told either, and that is not let pass.
+def untoldMessage : String =
+  "a handler clause answers an effect that could not be told, so whether it handles `Std.Random.Entropy` cannot be said either"
 
 -- Module `m` of a renamed unit: its file, and its source among `sources`.
 fun placedIn (r : Renamed) (sources : [(String, Source)]) (m : Int) : Maybe (String, Source) =

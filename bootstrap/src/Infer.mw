@@ -1436,6 +1436,17 @@ fun handleParts (cx : Cx s) (src : HirArena) out body (arms : [HirHArm]) (ret : 
   let v = stSetRef i.curEffect saved in
   let result = fresh i.ar in
   let armEffects = V.map (\h -> armEffect i src h) arms in
+  -- A clause that answers no effect is said so where its operation is
+  -- written, and the build stops there, before core.
+  let undecidedArms =
+    V.foldl
+      (\w h ->
+        match armChoice i src h with
+        | Err why -> reportAtName cx src (hirHArmOp src h) why
+        | Ok _ -> ())
+      ()
+      arms
+  in
   let handled =
     V.foldl
       (\acc me ->
@@ -1508,34 +1519,40 @@ fun handleParts (cx : Cx s) (src : HirArena) out body (arms : [HirHArm]) (ret : 
         let answers = M.unwrapOr "" (V.getOr None armEffects k) in
         let clause =
           ClauseTys { arg = fst tys, ret = snd tys, result, outside, op = opName, answers }
-        in
-        inferHArm src out { pl | clause = Just clause } h)
+        in inferHArm src out { pl | clause = Just clause } h)
       (V.range 0 (V.len arms))
   in
   let r = M.map (\rt -> inferRet src out { pl | back = Just (bodyTy, result) } rt) ret in
   let y = (if M.isNone ret then unifyAt i result bodyTy else ()) in
   (b, hs, r, result)
 
--- The effect a handler clause answers: its operation's own, which the
--- resolver found where the `handle` is written -- the effect its scheme
--- performs, or failing that the effect its binder is spelled as of -- or
--- else some effect with an operation of that name, the same one every time.
+-- The effect a handler clause answers, by its canonical name, or `None`
+-- where it answers none (`armChoice`).
 fun armEffect (i : Inf s) (a : HirArena) (h : HirHArm) : Maybe String ! { St s | e } =
+  match armChoice i a h with
+  | Ok canon -> Just canon
+  | Err _ -> None
+
+-- The effect a handler clause answers: its operation's own, if the resolver
+-- found an operation of that name where the `handle` is written -- the effect
+-- its scheme performs, however it was brought in and whatever else is
+-- spelled as its effect is (`Types.performedBy`) -- or else the one effect
+-- the unit's dependencies declare with an operation of that name
+-- (`Types.declaredWith`). Two or more of those, or none, is why it answers
+-- none (`Types.undecided`). `Elab` makes the clause of the same effect.
+fun armChoice (i : Inf s) (a : HirArena) (h : HirHArm) : Result String String ! { St s | e } =
   let op = hirNameText a (hirHArmOp a h) in
   let effects = H.toVec (stGetRef i.effects) in
   let having = V.filter (\kv -> V.any (\(o : EffOp) -> o.name == op) (opsOf (snd kv))) effects in
   let ref = hirRefId a (hirHArmOpRef a h) in
-  -- The effect the operation's scheme performs: what it is, however it was
-  -- brought in and whatever else is spelled as its effect is -- and so what
-  -- the back end keys the clause by (`Types.performedBy`).
-  let performed = M.andThen performedBy (schemeOf i ref) in
-  match M.andThen (\p -> V.find (\kv -> fst kv == p) having) performed with
-  | Just kv -> Just (fst kv)
-  | None ->
-      (let owner = opOwner i ref in
-       match V.find (\kv -> Just (spelling (fst kv)) == owner) having with
-       | Just kv -> Just (fst kv)
-       | None -> M.map fst (V.get (sortOn fst having) 0))
+  let performed =
+    if M.isNone (opOwner i ref) then None else M.andThen performedBy (schemeOf i ref)
+  in match M.andThen (\p -> V.find (\kv -> fst kv == p) having) performed with
+     | Just kv -> Ok (fst kv)
+     | None ->
+         (let found = declaredWith op (stGetRef i.depOps) in
+          if V.len found == 1 then Ok (M.unwrapOr "" (M.map fst (V.get found 0)))
+          else Err (undecided op found))
 
 -- The spelled name of the effect an operation's binder belongs to.
 fun opOwner (i : Inf s) (id : Int) : Maybe String =
@@ -2697,6 +2714,21 @@ fun everything (asked : Wants) : Bool =
         ()
         (V.range 0 (V.len r.depItems))
     in
+    -- And their operations, each with the package that exports it.
+    let packages = V.concatMap (\(d : DepExports) -> V.map (\e -> d.name) d.exports) deps in
+    let u2b =
+      stSetRef
+        i.depOps
+        (V.concatMap
+           (\k ->
+             match (V.get r.depItems k, V.get depExports k, V.get packages k) with
+             | (Just (it : Item), Just (ex : Export), Just p) ->
+                 if it.kind == "v" and S.startsWith "op:" it.owner then
+                   [(p, it.name, it.id, ex.scheme)]
+                 else []
+             | _ -> [])
+           (V.range 0 (V.len r.depItems)))
+    in
     let u3 = V.foldl (\w t -> loadTypes i t) () depTypes in
     let m1 = mark "infer.imported" in
     -- The modules, in dependency order.
@@ -3130,6 +3162,7 @@ fun newInf (r : Renamed) : Inf s ! { St s | e } =
     variants = stNewRef H.empty,
     recordFields = stNewRef H.empty,
     effects = stNewRef H.empty,
+    depOps = stNewRef [],
     curEffect = stNewRef RowEmpty,
     annTyvars = stNewRef H.empty,
     aliases = stNewRef H.empty,

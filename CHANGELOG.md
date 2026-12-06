@@ -23,6 +23,20 @@ last release is under _Unreleased_.
   `+` for `+.`, `<` for `<.`, and so on. A program built without `Std` names
   the float primitives (`_primAddF x y`), since there `+` is the integers'
   primitive.
+- A handler clause names its operation, and which effect that is no longer
+  depends on the order of a package's dependencies. If the module has an
+  operation of that name in scope, its own or one it brought in with `use`,
+  the clause is of that operation's effect. If not, it is of the one effect
+  the package's dependencies declare with an operation of that name. Where
+  two or more do, the clause is refused, naming them: "`ask` is an
+  operation of more than one effect, `Ax.Ask` and `Bx.Ask`: bring the one
+  meant into scope with `use`". Where none does, it is an unknown
+  operation. It used to be the last dependency's effect, and MeadowBoot's
+  was the first by name of every effect it knew, the package's own other
+  modules' too, so a module's own `effect Noise { secureBytes : … }` could
+  take a clause for `Std.Random`'s `secureBytes` and let the program draw
+  from the operating system. A program whose clause the two dependencies
+  shared brings the effect it meant into scope: `use Ax (Ask)`.
 
 ### Changed
 
@@ -906,9 +920,10 @@ last release is under _Unreleased_.
   the program. The clause named the effect by the package it came through,
   and the `perform` by the package that declares it. A package that
   exports another's effect now says whose it is. A clause for an operation
-  of an effect its module does not name -- `ask` with only `askTwice`
-  brought in -- answers the effect inference takes for it, as in the Rust
-  compiler, where MeadowBoot wrote a program its back end refused.
+  whose effect its module does not name -- `secureBytes` with only
+  `secureToken` brought in -- went to the back end with no effect at all,
+  which refused the program with "expected a symbol"; it now answers the
+  effect the rule under _Breaking_ gives it, as in the Rust compiler.
 - Glade compiles MeadowBoot's own Cut. It used to refuse it with "no run of
   64 free registers": an array literal of tuples, each made where the array
   is from values computed before it, left a value in every third register, so
