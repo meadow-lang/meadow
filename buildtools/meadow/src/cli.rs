@@ -5,7 +5,7 @@
 mod repl;
 
 use crate::{
-    Backend, Engine, OptLevel, Profile, Resolved, Strictness, aot, artifacts, format, init,
+    Backend, Engine, OptLevel, Profile, Resolved, Strictness, aot, artifacts, init,
     listing::{self, Emit},
     new,
     package::ProfileConfig,
@@ -228,22 +228,10 @@ enum Cmd {
     /// to run it by hand.
     Dap,
     /// Re-indent `.mw` sources in place.
-    Fmt {
-        /// Files or directories to format. Defaults to the current directory.
-        paths: Vec<PathBuf>,
-        /// List the files that would change and exit 1, without writing.
-        #[arg(long)]
-        check: bool,
-        /// Write the result to stdout instead of back to the file.
-        #[arg(long)]
-        stdout: bool,
-        /// How many characters a line may be: what fits is put on one line,
-        /// and what does not is cut at its outermost joint. A string or a
-        /// comment is never cut. `0` only indents: no token leaves its line.
-        /// 100 unless it is given, as rustfmt has it.
-        #[arg(long, value_name = "COLUMNS", default_value_t = meadow_fmt::WIDTH)]
-        width: usize,
-    },
+    ///
+    /// `meadow-fmt`, which `meadowup install meadow-fmt` installs, is this
+    /// command on its own, with the same arguments.
+    Fmt(meadow_fmt::cli::Args),
     /// Create a package: a `Meadow.toml` and a `src/Main.mw` that runs.
     ///
     /// Inside a workspace, the new package is added to its `members`.
@@ -1099,33 +1087,10 @@ fn command(cli: Cli) -> i32 {
                 std::process::exit(1);
             }
         }
-        Some(Cmd::Fmt {
-            paths,
-            check,
-            stdout,
-            width,
-        }) => {
-            let paths = if paths.is_empty() {
-                vec![PathBuf::from(".")]
-            } else {
-                paths
-            };
-            match format::run(&format::Options {
-                paths,
-                check,
-                stdout,
-                width: (width > 0).then_some(width),
-            }) {
-                // `--check` is for CI: a file that needs formatting is a failure.
-                Ok(changed) => {
-                    if check && changed > 0 {
-                        std::process::exit(1);
-                    }
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    std::process::exit(1);
-                }
+        Some(Cmd::Fmt(args)) => {
+            let code = meadow_fmt::cli::run(args);
+            if code != 0 {
+                std::process::exit(code);
             }
         }
         Some(Cmd::Add {

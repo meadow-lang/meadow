@@ -1,6 +1,7 @@
 # Build `meadow` for every supported platform and attach the archives to a
 # GitHub Release, plus `meadowup-*.exe` — the double-clickable Windows
-# installer built from `installer/`.
+# installer built from `installer/` — and `meadow-fmt-<target>`, the
+# formatter on its own.
 #
 # Asset names carry no version, so the installers can use the
 # `/releases/latest/download/...` redirect and never need to know the tag.
@@ -237,6 +238,13 @@ jobs:
           sources=()
           while IFS= read -r f; do sources+=("$f"); done < <(git ls-files '*.mw' | grep -v -e '^bootstrap/tests/lex/' -e '^bootstrap/tests/parse/' -e '^bootstrap/tests/rename/Cfg/')
           MEADOW_HOME="$RUNNER_TEMP/lsp-home" "$bin" lsp --check "${sources[@]}"
+          # `meadow-fmt`, which is `meadow fmt` on its own: the standard
+          # library is formatted, and it says so as `meadow fmt` does.
+          fmt="$(dirname "$bin")/meadow-fmt"
+          [ -f "$fmt.exe" ] && fmt="$fmt.exe"
+          "$fmt" --version
+          "$fmt" --check lib/Std
+          [ "$("$fmt" --check lib/Std)" = "$("$bin" fmt --check lib/Std)" ]
 
       # `meadowup`, the toolchain manager, and on Windows the double-clickable
       # bootstrap beside it. Its own workspace -- it depends on no Meadow crate,
@@ -247,12 +255,15 @@ jobs:
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
 
-      # Two things are published per target. `meadowup-<target>` on its own is
+      # Three things are published per target. `meadowup-<target>` on its own is
       # what a person downloads, and what `meadowup-init.sh` fetches: it is small, and
       # it is the only thing needed to get started. The archive beside it is the
       # whole toolchain, which `meadowup install` pulls -- with meadowup in it
       # too, so an update replaces meadowup along with the build tool and a
       # machine cannot be left holding one too old to update what it manages.
+      # And `meadow-fmt-<target>`, the formatter alone at the top of an
+      # archive of its own, which `meadowup install meadow-fmt` pulls: for a
+      # machine that formats Meadow and builds none, such as a CI job's.
       - name: Package (unix)
         if: matrix.os != 'windows-latest'
         run: |
@@ -260,7 +271,9 @@ jobs:
           mkdir -p "$staging"
           cp "buildtools/target/${{ matrix.target }}/release/meadow" "$staging/"
           cp "installer/target/${{ matrix.target }}/release/meadowup" "$staging/"
+          cp "buildtools/target/${{ matrix.target }}/release/meadow-fmt" "$staging/"
           tar -czf "$GITHUB_WORKSPACE/meadow-${{ matrix.target }}.tar.gz" -C "$staging" meadow meadowup
+          tar -czf "$GITHUB_WORKSPACE/meadow-fmt-${{ matrix.target }}.tar.gz" -C "$staging" meadow-fmt
           cp "$staging/meadowup" "$GITHUB_WORKSPACE/meadowup-${{ matrix.target }}"
 
       - name: Package (windows)
@@ -277,6 +290,10 @@ jobs:
           $arch = '${{ matrix.target }}'.Split('-')[0]
           Copy-Item installer/target/${{ matrix.target }}/release/meadowup.exe `
             "meadowup-$arch.exe"
+          # The formatter on its own, `meadow-fmt.exe` at the archive's top.
+          Compress-Archive `
+            -Path buildtools/target/${{ matrix.target }}/release/meadow-fmt.exe `
+            -DestinationPath meadow-fmt-${{ matrix.target }}.zip
 
       - uses: actions/upload-artifact@v4
         with:
@@ -284,6 +301,8 @@ jobs:
           path: |
             meadow-${{ matrix.target }}.tar.gz
             meadow-${{ matrix.target }}.zip
+            meadow-fmt-${{ matrix.target }}.tar.gz
+            meadow-fmt-${{ matrix.target }}.zip
             meadowup-${{ matrix.target }}
             meadowup-*.exe
           if-no-files-found: error
@@ -328,8 +347,8 @@ jobs:
       date: ${{ inputs.date }}
       commit: ${{ inputs.commit }}
 
-  # What is published, in one artifact: `meadowup` for each target, the
-  # extensions, and for each target its toolchain -- MeadowBoot's archive
+  # What is published, in one artifact: `meadowup` and `meadow-fmt` for each
+  # target, the extensions, and for each target its toolchain -- MeadowBoot's archive
   # where it was built, which replaces the Rust `meadow`'s of the same name,
   # and the Rust `meadow`'s alone where it was not. The names are those every
   # release has had, so that the installers' `/releases/latest/download/...`
@@ -371,6 +390,8 @@ jobs:
             name=$(basename "$a")
             [ -e "toolchains/$name" ] && continue
             case "$name" in
+              # The formatter's own archive, which is no toolchain.
+              meadow-fmt-*) ;;
               meadow-aarch64-pc-windows-msvc.zip | meadow-aarch64-linux-android.tar.gz)
                 echo "$name: the Rust meadow alone" ;;
               *) echo "::warning::$name is the Rust meadow alone: MeadowBoot did not build for it" ;;
