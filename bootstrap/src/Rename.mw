@@ -126,7 +126,10 @@ use Std.Sort (sortOn, sort)
   bools : HashMap String Int,
   traitAssocs : HashMap Int (HashMap String Int),
   vectorEmpty : Int,
-  embeds : HashMap String (Result String String)
+  embeds : HashMap String (Result String String),
+  -- Every effect operation the unit knows, its own and its dependencies',
+  -- by binder: what a handler clause's operation may be (`opsNamed`).
+  ops : HashMap Int Bool
 }
 
 -- The context `rename` carries down: the module's scope, what is bound
@@ -196,6 +199,14 @@ fun lookupValue (env : Env) (name : String) : Maybe Int =
       (match V.get (moduleValues env name) 0 with
        | Just id -> Just id
        | None -> H.lookup name env.scope.base)
+
+-- The operations a handler clause naming `name` is of, if any: each of that
+-- name the module's own declarations and its `use`s bring. An ordinary
+-- value of the name -- a parameter, a `let`, a function -- hides none of
+-- them: a clause names an operation. The base's, the prelude's, are not
+-- among them: they count with the dependencies' (`Infer.armChoice`).
+fun opsNamed (env : Env) (name : String) : [Int] =
+  V.filter (\id -> H.member id env.scope.ops) (M.unwrapOr [] (H.lookup name env.scope.values))
 
 -- The meanings `name` has in the module layer, its own names and its `use`s',
 -- less what is being defined.
@@ -399,7 +410,13 @@ pass! {
          -- inference, and to nobody reading the program.
          HArm {
            op,
-           opRef = hidden out (nameMeta out op) (valueOf env (textOf out op)),
+           opRef =
+             (let found = opsNamed env (textOf out op) in
+              let base =
+                (match H.lookup (textOf out op) env.scope.base with
+                 | Just id -> if H.member id env.scope.ops then id else env.scope.unknown
+                 | None -> env.scope.unknown)
+              in newHirRef out (nameMeta out op) (V.getOr base found 0) found),
            param = p,
            resume = k,
            body = body inner

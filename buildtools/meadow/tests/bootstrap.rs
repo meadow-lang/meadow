@@ -2721,6 +2721,389 @@ fn the_impls_of_two_packages_that_do_not_know_each_other_are_told_apart() {
     );
 }
 
+/// A handler catches an effect whose name came to it through another
+/// package's `@pub use`, in MeadowBoot as in the Rust compiler: `Rx` exports
+/// `Fx`'s `Ask` and `Std.Random`'s `Entropy` again, and `App` handles both by
+/// the names `Rx` gives them. MeadowBoot named the clause's effect by the
+/// package it came through and the `perform` by the package that declares
+/// it, so the two never met: `ask` went unhandled, and `secureToken` drew
+/// fresh bytes from the operating system where the handler would have given
+/// the same four every time.
+///
+/// A clause whose operation is not in scope answers the one effect the
+/// package's dependencies declare with an operation of that name: `tell`,
+/// `Fx`'s, and in `Plain`, which brings in `secureToken` and not `Entropy`,
+/// `secureBytes`, the standard library's. `App`'s modules `Aaa` and `Zzz`
+/// each declare an effect of their own with a `secureBytes` and handle it,
+/// one first by name and one last, so that neither a name's spelling nor
+/// the order of a hash map can pick one effect for another: each handler
+/// catches its own effect and only that. `App` depends on `Fx` too because
+/// the Rust compiler knows the effects only of the packages a unit depends
+/// on itself.
+///
+/// A parameter or a `let` of the operation's name hides nothing from the
+/// clause, which names an operation. The prelude's operations, `exit` among
+/// them, count with the dependencies': one is the clause's where nothing
+/// else has the name, and is no nearer than a dependency's that does. Where
+/// two dependencies each declare an effect with the operation and the
+/// module brings in neither, where it brings in both, or where no
+/// dependency declares one, both compilers refuse the clause, saying why,
+/// rather than pick one or leave it to the back end.
+#[test]
+fn a_handler_catches_an_effect_another_package_exports_again() {
+    let root = meadow_scratch::scratch!("meadowboot-reexported-{}", std::process::id());
+    let package = |name: &str, deps: &str, file: &str, text: &str| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("src")).expect("a package directory");
+        std::fs::write(
+            dir.join("Meadow.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{deps}"),
+        )
+        .expect("a manifest");
+        std::fs::write(dir.join("src").join(file), text).expect("a source file");
+        dir
+    };
+    let module = |dir: &Path, file: &str, text: &str| {
+        std::fs::write(dir.join("src").join(file), text).expect("a module");
+    };
+    package(
+        "Fx",
+        "",
+        "Lib.mw",
+        "@pub effect Ask {\n  ask : Int -> Int,\n}\n\n\
+         @pub effect Tell {\n  tell : Int -> Int,\n}\n\n\
+         @pub fun askTwice (n : Int) : Int ! { Ask | e } = ask n + ask (n + 1)\n\n\
+         @pub fun tellTwice (n : Int) : Int ! { Tell | e } = tell n + tell (n + 1)\n",
+    );
+    package(
+        "Rx",
+        "\n[dependencies]\nFx = { path = \"../Fx\" }\n",
+        "Lib.mw",
+        "@pub use Fx (Ask, Tell, askTwice, tellTwice)\n\
+         @pub use Std.Random (Entropy, secureToken)\n",
+    );
+    let app = package(
+        "App",
+        "\n[dependencies]\nFx = { path = \"../Fx\" }\nRx = { path = \"../Rx\" }\n",
+        "Main.mw",
+        "mod Aaa\nmod Plain\nmod Zzz\n\n\
+         use Rx (Ask, Entropy, askTwice, secureToken, tellTwice)\n\
+         use App.Aaa (decoy)\n\
+         use App.Plain (plain)\n\
+         use App.Zzz (noise)\n\
+         use Std.Test (assertEq)\n\n\
+         fun asked () = handle askTwice 10 with { ask n k -> k (n * 100) }\n\n\
+         fun told () = handle tellTwice 3 with { tell n k -> k (n + 1) }\n\n\
+         fun drawn () = handle secureToken 4 with { secureBytes n k -> k #[1, 2, 3, 4] }\n\n\
+         @test fun asks () = assertEq (asked ()) 2100 \"asked\"\n\n\
+         @test fun tells () = assertEq (told ()) 9 \"told\"\n\n\
+         @test fun draws () = assertEq (drawn ()) \"01020304\" \"drawn\"\n\n\
+         @test fun decoys () = assertEq (decoy ()) 1 \"decoy\"\n\n\
+         @test fun noises () = assertEq (noise ()) 2 \"noise\"\n\n\
+         @test fun plainly () = assertEq (plain ()) \"0506\" \"plain\"\n\n\
+         fun main () =\n  \
+         let u = println (show (asked ())) in\n  \
+         let v = println (show (told ())) in\n  \
+         let w = println (show (decoy ())) in\n  \
+         let x = println (show (noise ())) in\n  \
+         let y = println (plain ()) in\n  \
+         println (drawn ())\n",
+    );
+    module(
+        &app,
+        "Aaa.mw",
+        "@pub effect Entropy {\n  secureBytes : Int -> #[UInt8],\n}\n\n\
+         @pub fun decoy () : Int = \
+         handle arrayLen (secureBytes 2) with { secureBytes n k -> k #[9] }\n",
+    );
+    module(
+        &app,
+        "Zzz.mw",
+        "@pub effect Entropy {\n  secureBytes : Int -> #[UInt8],\n}\n\n\
+         @pub fun noise () : Int = \
+         handle arrayLen (secureBytes 3) with { secureBytes n k -> k #[9, 9] }\n",
+    );
+    module(
+        &app,
+        "Plain.mw",
+        "use Rx (secureToken)\n\n\
+         @pub fun plain () : String = \
+         handle secureToken 2 with { secureBytes n k -> k #[5, 6] }\n",
+    );
+    let path = app.as_os_str();
+    // The program's six lines come last, after what the build says.
+    let last = |s: &str| {
+        let lines: Vec<&str> = s.lines().collect();
+        lines[lines.len().saturating_sub(6)..].join("\n")
+    };
+    let ((rust_code, rust), (boot_code, boot)) =
+        both_say(&["run".as_ref(), "--offline".as_ref(), path]);
+    assert_eq!(
+        (rust_code, last(&rust).as_str()),
+        (Some(0), "2100\n9\n1\n2\n0506\n01020304"),
+        "meadow run:\n{rust}"
+    );
+    assert_eq!(
+        (boot_code, last(&boot)),
+        (rust_code, last(&rust)),
+        "MeadowBoot run:\n{boot}"
+    );
+    let ((rust_code, rust), (boot_code, boot)) =
+        both_say(&["test".as_ref(), "--offline".as_ref(), path]);
+    assert!(
+        rust.contains("test result: ok. 6 passed; 0 failed"),
+        "meadow test:\n{rust}"
+    );
+    assert_eq!(
+        (boot_code, test_report(&boot)),
+        (rust_code, test_report(&rust)),
+        "MeadowBoot test:\n{boot}"
+    );
+
+    // Refused: what each compiler says, on either stream.
+    let refusal = |dir: &Path| {
+        let all = |o: std::process::Output| {
+            (
+                o.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                ),
+            )
+        };
+        let rust = plain_command(meadow())
+            .args(["run", "--offline"])
+            .arg(dir)
+            .output()
+            .expect("meadow runs");
+        let boot = plain_command(meadowboot_exe())
+            .args(["run", "--offline"])
+            .arg(dir)
+            .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
+            .env("MEADOW_HOST", meadow_host())
+            .env_remove("MEADOW")
+            .env_remove("MEADOWBOOT_EXPANSIONS")
+            .output()
+            .expect("MeadowBoot runs");
+        (all(rust), all(boot))
+    };
+    for name in ["Ax", "Bx"] {
+        package(
+            name,
+            "",
+            "Lib.mw",
+            &format!(
+                "@pub effect Ask {{\n  ask : Int -> Int,\n}}\n\n\
+                 @pub fun twice{name} (n : Int) : Int ! {{ Ask | e }} = ask n + ask (n + 1)\n"
+            ),
+        );
+    }
+    let two = package(
+        "Two",
+        "\n[dependencies]\nAx = { path = \"../Ax\" }\nBx = { path = \"../Bx\" }\n",
+        "Main.mw",
+        "use Ax (twiceAx)\n\n\
+         fun main () = println (show (handle twiceAx 1 with { ask n k -> k (n * 10) }))\n",
+    );
+    package(
+        "Px",
+        "",
+        "Lib.mw",
+        "@pub effect Ask {\n  ask : Int -> Int,\n}\n\n\
+         @pub fun askTwice (n : Int) : Int ! { Ask | e } = ask n + ask (n + 1)\n",
+    );
+    package(
+        "Wx",
+        "\n[dependencies]\nPx = { path = \"../Px\" }\n",
+        "Lib.mw",
+        "use Px (Ask, askTwice)\n\n\
+         @pub fun viaW (n : Int) : Int ! { Ask | e } = askTwice n\n",
+    );
+    let far = package(
+        "Far",
+        "\n[dependencies]\nWx = { path = \"../Wx\" }\n",
+        "Main.mw",
+        "use Wx (viaW)\n\n\
+         fun main () = println (show (handle viaW 10 with { ask n k -> k (n * 100) }))\n",
+    );
+    // Both operations in scope, from two `use`s: neither is the clause's.
+    let crowded = package(
+        "Crowded",
+        "\n[dependencies]\nAx = { path = \"../Ax\" }\nBx = { path = \"../Bx\" }\n",
+        "Main.mw",
+        "use Ax (ask, twiceAx)\nuse Bx (ask, twiceBx)\n\n\
+         fun main () = println (show (handle twiceBx 1 with { ask n k -> k (n * 10) }))\n",
+    );
+    // An operation of the module's own beside one it brings in, as two values
+    // of one name are two meanings and neither shadows the other.
+    let own_and_used = package(
+        "OwnOp",
+        "",
+        "Main.mw",
+        "@pub effect Fake {\n  secureBytes : Int -> #[UInt8],\n}\n\n\
+         @pub use Std.Random (Entropy, secureToken)\n\n\
+         fun main () = println (handle secureToken 2 with { secureBytes n k -> k #[5, 6] })\n",
+    );
+    // An ordinary value of the operation's name, a parameter or a `let`,
+    // does not hide the operation from the clause: the package's own, and a
+    // dependency's brought in with `use` where another dependency declares
+    // one of the name too.
+    let own = "@pub effect Ask {\n  ask : Int -> Int,\n}\n\n\
+               fun twice (n : Int) : Int ! { Ask | e } = ask n + ask (n + 1)\n\n";
+    // A dependency's operation of a name the prelude's operations have too.
+    package(
+        "Uy",
+        "",
+        "Lib.mw",
+        "@pub effect Quit {\n  exit : Int -> Int,\n}\n\n\
+         @pub fun quitTwice (n : Int) : Int ! { Quit | e } = exit n + exit (n + 1)\n",
+    );
+    // A clause for it where the module brings in neither, nested in one
+    // where the module brings in the dependency's: the prelude's is no
+    // nearer than the dependency's, and the inner clause is refused rather
+    // than quietly answering `Std.Process`'s.
+    let silent = package(
+        "Silent",
+        "\n[dependencies]\nUy = { path = \"../Uy\" }\n",
+        "Main.mw",
+        "mod Inner\n\nuse Uy (exit)\nuse Silent.Inner (inner)\n\n\
+         fun main () = println (show (handle inner () with { exit n k -> k n }))\n",
+    );
+    module(
+        &silent,
+        "Inner.mw",
+        "use Uy (quitTwice)\n\n\
+         @pub fun inner () : Int = handle quitTwice 1 with { exit n k -> k (n * 10) }\n",
+    );
+    let quits = package(
+        "Quits",
+        "\n[dependencies]\nUy = { path = \"../Uy\" }\n",
+        "Main.mw",
+        "use Uy (quitTwice)\n\n\
+         fun main () = println (show (handle quitTwice 1 with { exit n k -> k (n * 10) }))\n",
+    );
+    // With no dependency's `exit`, the prelude's is the clause's.
+    let prelude_only = package(
+        "PreludeOnly",
+        "",
+        "Main.mw",
+        "fun main () = println (handle (let u = exit 3 in \"went on\") with \
+         { exit n k -> \"caught ${show n}\" })\n",
+    );
+    let ((rust_code, rust), (boot_code, boot)) = both_say(&[
+        "run".as_ref(),
+        "--offline".as_ref(),
+        prelude_only.as_os_str(),
+    ]);
+    let tail = |s: &str| s.lines().last().unwrap_or_default().to_string();
+    assert_eq!(
+        (rust_code, tail(&rust)),
+        (Some(0), "caught 3".to_string()),
+        "meadow run:\n{rust}"
+    );
+    assert_eq!(
+        (boot_code, tail(&boot)),
+        (rust_code, tail(&rust)),
+        "MeadowBoot run:\n{boot}"
+    );
+    let shadowed = [
+        package(
+            "ShadowOwn",
+            "",
+            "Main.mw",
+            &format!(
+                "{own}fun f (ask : Int) = handle twice ask with {{ ask n k -> k (n * 10) }}\n\n\
+                 fun main () = println (show (f 1))\n"
+            ),
+        ),
+        package(
+            "ShadowLet",
+            "",
+            "Main.mw",
+            &format!(
+                "{own}fun main () =\n  let ask = 1 in\n  \
+                 println (show (handle twice ask with {{ ask n k -> k (n * 10) }}))\n"
+            ),
+        ),
+        package(
+            "ShadowDep",
+            "\n[dependencies]\nAx = { path = \"../Ax\" }\nBx = { path = \"../Bx\" }\n",
+            "Main.mw",
+            "use Ax (ask, twiceAx)\n\n\
+             fun f (ask : Int) = handle twiceAx ask with { ask n k -> k (n * 10) }\n\n\
+             fun main () = println (show (f 1))\n",
+        ),
+        // A dependency's `exit`, brought in: the prelude's `Std.Process` one
+        // is not in the way.
+        package(
+            "QuitsUse",
+            "\n[dependencies]\nUy = { path = \"../Uy\" }\n",
+            "Main.mw",
+            "use Uy (exit, quitTwice)\n\n\
+             fun main () = println (show (handle quitTwice 1 with { exit n k -> k (n * 10) }))\n",
+        ),
+    ];
+    for dir in &shadowed {
+        let ((rust_code, rust), (boot_code, boot)) =
+            both_say(&["run".as_ref(), "--offline".as_ref(), dir.as_os_str()]);
+        let tail = |s: &str| s.lines().last().unwrap_or_default().to_string();
+        assert_eq!(
+            (rust_code, tail(&rust)),
+            (Some(0), "30".to_string()),
+            "meadow run:\n{rust}"
+        );
+        assert_eq!(
+            (boot_code, tail(&boot)),
+            (rust_code, tail(&rust)),
+            "MeadowBoot run:\n{boot}"
+        );
+    }
+    for (dir, why) in [
+        (
+            &two,
+            "`ask` is an operation of more than one effect, `Ax.Ask` and `Bx.Ask`: \
+             bring the one meant into scope with `use`",
+        ),
+        (
+            &crowded,
+            "`ask` is an operation of more than one effect in scope, `Ax.Ask` and `Bx.Ask`: \
+             bring in only the one meant",
+        ),
+        (
+            &silent,
+            "`exit` is an operation of more than one effect, `Process` and `Uy.Quit`: \
+             bring the one meant into scope with `use`",
+        ),
+        (
+            &quits,
+            "`exit` is an operation of more than one effect, `Process` and `Uy.Quit`: \
+             bring the one meant into scope with `use`",
+        ),
+        (
+            &own_and_used,
+            "`secureBytes` is an operation of more than one effect in scope, `OwnOp.Fake` and \
+             `Std.Random.Entropy`: bring in only the one meant",
+        ),
+        (&far, "unknown operation `ask`"),
+    ] {
+        let ((rust_ok, rust), (boot_ok, boot)) = refusal(dir);
+        assert!(
+            !rust_ok && rust.contains(why),
+            "meadow, for `{why}`:\n{rust}"
+        );
+        assert!(
+            !boot_ok && boot.contains(why),
+            "MeadowBoot, for `{why}`:\n{boot}"
+        );
+        assert!(
+            !boot.contains("program.cut"),
+            "MeadowBoot's back end:\n{boot}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Functions written once for any number type, used at several: one that
 /// calls itself, one that calls another, one over fractions, and one that
 /// hands a function generic in its number to the standard library.

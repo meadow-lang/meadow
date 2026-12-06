@@ -23,6 +23,39 @@ last release is under _Unreleased_.
   `+` for `+.`, `<` for `<.`, and so on. A program built without `Std` names
   the float primitives (`_primAddF x y`), since there `+` is the integers'
   primitive.
+- A handler clause names its operation, and which effect that is no longer
+  depends on the order of a package's dependencies. If the module has an
+  operation of that name in scope, its own or one it brought in with `use`,
+  the clause is of that operation's effect; a parameter or a `let` of the
+  same name does not hide it. If not, it is of the one effect the package's
+  dependencies declare with an operation of that name. Where two or more
+  do, the clause is refused, naming them: "`ask` is an operation of more
+  than one effect, `Ax.Ask` and `Bx.Ask`: bring the one meant into scope
+  with `use`". So is a clause whose module has operations of that name
+  from two effects in scope, two it brought in or one of its own and one
+  it brought in: as with two values of one name, neither shadows the other,
+  and a clause has no type to choose between them by. A module that
+  declares `effect Fake { secureBytes : … }` and brings in `Std.Random`'s
+  `Entropy` had its own `Fake` take a bare `secureBytes` clause; now the
+  clause is refused. Where nothing in scope and no dependency has an
+  operation of that name, it is an unknown operation. With nothing in
+  scope, the clause used to be of the last dependency's effect, and in
+  MeadowBoot of the first by name of every effect it knew, the package's
+  own other modules' too, so a module's own `effect Noise { secureBytes :
+  … }` could take a clause for `Std.Random`'s `secureBytes` and let the
+  program draw from the operating system. The standard library is one of
+  the dependencies, and its public operations -- `get`, `put`, `throw`,
+  `yield`, `fail`, `exit`, `lookup`, `define`, `now` and `sleep` among
+  them -- are among the candidates, the ones the prelude puts in scope
+  (`exit`, `readToString` and the rest of `Std.Fs`'s) as much as the
+  others: the prelude's do not count as the module's own. So in a package
+  that depends on a library declaring an operation of one of those names,
+  a clause for that name is ambiguous unless its module brings in the
+  operation it means; where no library does, the clause is of the
+  standard library's, as before. A program
+  whose clause two dependencies shared names the operation it meant in a
+  `use`, `use Ax (ask)`, which brings it in from a dependency and from a
+  sibling module alike.
 
 ### Changed
 
@@ -987,6 +1020,20 @@ last release is under _Unreleased_.
   one. Lingua's finder came out performing `Console`, which its pure tests
   were then refused for. Such an export now has the type its own package
   gave it. MeadowBoot is built with Lingua and Cut at their current `master`.
+- MeadowBoot's handlers caught nothing of an effect whose name came through
+  another package's `@pub use`. With `Rx` exporting `Std.Random`'s
+  `Entropy` and `secureToken` again, a `handle` around `secureToken` with a
+  clause for `secureBytes` let the call through to the operating system,
+  so a program that handles `Entropy` to be repeatable drew fresh bytes
+  instead, in `meadow run` and `meadow test` alike; an effect a package
+  declares itself, exported again by another, went unhandled and stopped
+  the program. The clause named the effect by the package it came through,
+  and the `perform` by the package that declares it. A package that
+  exports another's effect now says whose it is. A clause for an operation
+  whose effect its module does not name -- `secureBytes` with only
+  `secureToken` brought in -- went to the back end with no effect at all,
+  which refused the program with "expected a symbol"; it now answers the
+  effect the rule under _Breaking_ gives it, as in the Rust compiler.
 - Glade compiles MeadowBoot's own Cut. It used to refuse it with "no run of
   64 free registers": an array literal of tuples, each made where the array
   is from values computed before it, left a value in every third register, so

@@ -316,6 +316,14 @@ use Sol.*
   variants : StRef s (HashMap String [VariantSig]),
   recordFields : StRef s (HashMap String (HashMap String Scheme)),
   effects : StRef s (HashMap String EffectInfo),
+  -- Every operation the dependencies export: the package that exports it,
+  -- its name, its binder and its scheme -- what a handler clause whose
+  -- operation is not in scope may answer (`Types.declaredWith`).
+  depOps : StRef s [(String, String, Int, Maybe Scheme)],
+  -- The effects with an operation of the name of a handler clause that
+  -- answered none, which was said where it is: `main` performing one of
+  -- them unhandled is that clause's doing, and not said again.
+  undecided : StRef s [String],
   curEffect : StRef s Type,
   annTyvars : StRef s (HashMap String Type),
   aliases : StRef s (HashMap String AliasDef),

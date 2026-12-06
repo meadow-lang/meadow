@@ -80,6 +80,9 @@ pass! {
 record Low s = {
   prims : HashMap Int (String, Int),
   ops : HashMap Int (String, String),
+  -- The operation a handler clause answers where the resolver found none
+  -- of its name (`clauseOps`), by the name.
+  anyOps : HashMap String (String, String),
   ctors : HashMap Int (String, Int),
   fields : HashMap Int [String],
   next : StRef s Int,
@@ -167,16 +170,17 @@ pass! {
         newCoreTermHandle out here body arms (M.map fst ret) (M.map snd ret) typ
     | HArm { op, opRef, param, resume, body } ->
         (let binder = binderOf out cx here param body in
-         let named = M.unwrapOr ("", op) (H.lookup opRef cx.ops) in
-         newCoreClause
-           out
-           here
-           (fst named)
-           (snd named)
-           (fst binder)
-           (tyCorePat param)
-           resume
-           (snd binder))
+         let named =
+           M.unwrapOr (M.unwrapOr ("", op) (H.lookup op cx.anyOps)) (H.lookup opRef cx.ops)
+         in newCoreClause
+              out
+              here
+              (fst named)
+              (snd named)
+              (fst binder)
+              (tyCorePat param)
+              resume
+              (snd binder))
     | Ret { pat, body } -> binderOf out cx here pat body
     | Pat.Wild { typ } -> newCorePatPWild out here typ
     | Pat.Unit { typ } -> newCorePatPLit out here (newCoreLitLUnit out here) typ
@@ -977,7 +981,8 @@ def nowhere : Meta = spanMeta 0 0
   dicts : [Int],
   defaults : [DefaultSig],
   -- What it exports of another unit's: the binder the name has here, and
-  -- the symbol it is.
+  -- the symbol it is -- or, an effect's operation, the effect it is of, as
+  -- core names it.
   aliases : [Entry String],
   -- Each function it writes with its parameters, and each it exports of
   -- another unit's: its symbol, and how many they are.
@@ -1200,19 +1205,35 @@ def nowhere : Meta = spanMeta 0 0
                  deps
              ]
            in
+           -- A dependency's operation is of the effect of the package that
+           -- declares it, as the dependency that exports it said
+           -- (`aliases`), and not of the package it came through: named by
+           -- that one, a handler here was of another effect than the
+           -- `perform`s of the package that declared it, and caught none.
+           let ops =
+             V.foldl
+               (\h x ->
+                 match x with
+                 | ((it : Item), (ex : Export), p) ->
+                     if it.kind == "v" and S.startsWith "op:" it.owner then
+                       H.insert
+                         it.id
+                         (
+                           M.unwrapOr
+                             "${p}/${S.drop it.owner 3}"
+                             (H.lookup "${p}:${show ex.binder}" aliased),
+                           it.name
+                         )
+                         h
+                     else h)
+               (opTable pkg items)
+               theirs
+           in
            let cx =
              Low {
                prims = primTable r,
-               ops =
-                 V.foldl
-                   (\h x ->
-                     match x with
-                     | ((it : Item), _, p) ->
-                         if it.kind == "v" and S.startsWith "op:" it.owner then
-                           H.insert it.id ("${p}/${S.drop it.owner 3}", it.name) h
-                         else h)
-                   (opTable pkg items)
-                   theirs,
+               ops,
+               anyOps = clauseOps ops theirs,
                ctors =
                  V.foldl
                    (\h x ->
@@ -1446,16 +1467,67 @@ def nowhere : Meta = spanMeta 0 0
                        (M.map (\(g : Generalized) -> g.scheme) (H.lookup (snd kv) done.generics))
                  })
                (H.toVec ownDefaults),
-             V.concatMap
-               (\x ->
-                 match x with
-                 | (id, symbol, _) ->
-                     if V.any (\(ex : Export) -> ex.binder == id and ex.kind == "v") r.exports then
-                       [Entry { key = show id, value = symbol }]
-                     else [])
-               externs
+             V.append
+               (V.concatMap
+                  (\x ->
+                    match x with
+                    | (id, symbol, _) ->
+                        if V.any
+                          (\(ex : Export) -> ex.binder == id and ex.kind == "v")
+                          r.exports then [Entry { key = show id, value = symbol }]
+                        else [])
+                  externs)
+               -- And each operation of another unit's that it exports, as the
+               -- effect it is of: what the units after this one name it by.
+               (V.concatMap
+                  (\x ->
+                    match x with
+                    | ((it : Item), _, _) ->
+                        if it.kind == "v"
+                          and S.startsWith "op:" it.owner
+                          and V.any
+                            (\(ex : Export) -> ex.binder == it.id and ex.kind == "v")
+                            r.exports then
+                          M.unwrapOr
+                            []
+                            (M.map
+                               (\named -> [Entry { key = show it.id, value = fst named }])
+                               (H.lookup it.id ops))
+                        else [])
+                  theirs)
            )))
        entryId
+
+-- For each operation's name, the one a handler clause answers where nothing
+-- of that name is in scope where the `handle` is written (`Infer.armChoice`):
+-- that of the one effect the dependencies declare with an operation of that
+-- name (`Types.declaredWith`), by the binder the operation has here. A name
+-- of no such operation, or of two effects' operations, has none: inference
+-- refused the clause already.
+fun clauseOps (ops : HashMap Int (String, String)) (theirs : [(Item, Export, String)])
+    : HashMap String (String, String) =
+  let exported =
+    V.concatMap
+      (\x ->
+        match x with
+        | ((it : Item), (ex : Export), p) ->
+            if it.kind == "v" and S.startsWith "op:" it.owner then [(p, it.name, it.id, ex.scheme)]
+            else [])
+      theirs
+  in V.foldl
+       (\h x ->
+         match x with
+         | (_, name, _, _) ->
+             if M.isSome (H.lookup name h) then h
+             else
+               (let found = declaredWith name exported in
+                if V.len found != 1 then h
+                else
+                  (match M.andThen (\y -> H.lookup (snd y) ops) (V.get found 0) with
+                   | Just named -> H.insert name named h
+                   | None -> h)))
+       H.empty
+       exported
 
 -- The traits a module declares, by their canonical names.
 fun moduleTraits (items : [Item]) (p : BareProgram) : [String] =

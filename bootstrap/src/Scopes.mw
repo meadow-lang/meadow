@@ -779,7 +779,9 @@ record Shared = {
   builtinCtors : [(String, Int)],
   traitAssocs : HashMap Int (HashMap String Int),
   vectorEmpty : Int,
-  ctorFields : HashMap Int [String]
+  ctorFields : HashMap Int [String],
+  -- Every effect operation the unit knows, by binder.
+  ops : HashMap Int Bool
 }
 
 fun lastWins (xs : [(String, a)]) : HashMap String a =
@@ -851,7 +853,8 @@ fun scopeOf (cx : UnitCx) (sh : Shared) (m : ModFrame) : (Scope, [Item], [(Meta,
       bools = sh.bools,
       traitAssocs = sh.traitAssocs,
       vectorEmpty = sh.vectorEmpty,
-      embeds = m.src.embeds
+      embeds = m.src.embeds,
+      ops = sh.ops
     }
   in (scope, used.reexports, used.refs)
 
@@ -1071,7 +1074,12 @@ fun renaming (pkg : String) (isStd : Bool) (sources : [Source]) (deps : [DepExpo
       builtinCtors,
       traitAssocs,
       vectorEmpty = ctorNamed "Vector" "Empty",
-      ctorFields
+      ctorFields,
+      ops =
+        V.foldl
+          (\h (i : Item) -> if S.startsWith "op:" i.owner then H.insert i.id True h else h)
+          H.empty
+          allItems
     }
   in
   -- What a `use` of a module there is not is a use of.

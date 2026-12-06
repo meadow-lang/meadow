@@ -23,6 +23,7 @@ use Std.Maybe as M
 use Std.Maybe.Maybe.*
 use Std.Result.Result.*
 use Std.Macro (Reflect)
+use Std.Sort (sort)
 
 -- --- types -------------------------------------------------------------------
 
@@ -683,6 +684,72 @@ fun quantifyAll (ar : Arena s) (ts : [Type]) (level : Maybe Int) (q : Quantified
   match lastIndexOf "." name with
   | Just at -> stringSlice name (at + 1) (stringByteLength name)
   | None -> name
+
+-- The effect an operation performs, by its canonical name: the one its
+-- scheme's row names, `Std.Random.Entropy` for `secureBytes` however the
+-- operation was brought in. It is the effect a handler clause for that
+-- operation answers, as `Elab` makes the clause.
+@pub fun performedBy (sc : Scheme) : Maybe String =
+  match sc.ty with
+  | Fun _ _ (RowExtend name _ _) -> Just name
+  | _ -> None
+
+-- The effects the unit's dependencies declare with an operation `op`, each
+-- by its canonical name and with the binder one such operation has in the
+-- unit: what a handler clause for `op` may answer where no operation of that
+-- name is in scope where the `handle` is written (`Infer.armEffect`, and
+-- `Elab` after it). `ops` is every operation the dependencies export: the
+-- package that exports it, its name, its binder in the unit, and its scheme.
+-- An effect a dependency only exports again is not among them, as it is not
+-- among what the Rust compiler knows of the dependency.
+@pub fun declaredWith (op : String) (ops : [(String, String, Int, Maybe Scheme)])
+    : [(String, Int)] =
+  V.foldl
+    (\acc x ->
+      match x with
+      | (pkg, name, id, sc) ->
+          if name != op then acc
+          else
+            (match M.andThen performedBy sc with
+             | Just canon ->
+                 if unversioned (declaringPackage canon) != unversioned pkg
+                   or V.any (\y -> fst y == canon) acc then acc
+                 else V.pushBack acc (canon, id)
+             | None -> acc))
+    []
+    ops
+
+-- Why a handler clause for `op` answers none of `found` (`declaredWith`):
+-- none has such an operation, or more than one does and which is meant is
+-- for the program to say, as the Rust compiler says it.
+@pub fun undecided (op : String) (found : [(String, Int)]) : String =
+  if V.isEmpty found then "unknown operation `${op}`"
+  else
+    (let named = sort (V.map fst found) in
+     "`${op}` is an operation of more than one effect, ${listed named}: bring the one meant into scope with `use`")
+
+-- Why a handler clause for `op` answers none of `found`, the effects of the
+-- operations of that name in scope where the `handle` is written: two or
+-- more of them, which the module brought in, and only one is meant.
+@pub fun crowded (op : String) (found : [(String, Int)]) : String =
+  "`${op}` is an operation of more than one effect in scope, ${listed (sort (V.map fst found))}: bring in only the one meant"
+
+-- Effects' names, each in backquotes, the last after `and`.
+fun listed (names : [String]) : String =
+  let n = V.len names in
+  let quoted = V.map (\e -> "`${e}`") names in
+  "${S.join ", " (V.take quoted (n - 1))} and ${V.getOr "" quoted (n - 1)}"
+
+-- The package an effect's canonical name says declares it: its first
+-- segment, or the standard library for an effect the language itself knows.
+fun declaringPackage (canon : String) : String =
+  match S.indexOf "." canon with
+  | Just at -> stringSlice canon 0 at
+  | None -> "Std"
+
+-- A package's name without the version a build may give it, `Ax` for
+-- `Ax@0.1.0`.
+fun unversioned (pkg : String) : String = V.getOr pkg (S.split "@" pkg) 0
 
 fun lastIndexOf (needle : String) (hay : String) : Maybe Int =
   let n = stringByteLength needle in
