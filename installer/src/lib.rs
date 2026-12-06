@@ -751,11 +751,23 @@ pub fn displace(dest: &Path) -> Option<PathBuf> {
 }
 
 /// What `exe --version` says, for reporting what was installed.
+///
+/// A file written a moment ago can be refused as busy (`ETXTBSY`) for a short
+/// while: a process forked elsewhere in this one, between its fork and its
+/// exec, still holds the handle that wrote the file. That passes as soon as
+/// the fork has run what it was forked for, so a busy file is tried again,
+/// a few times, before it is taken to be one that will not run.
 pub fn version_of(exe: &Path) -> Option<String> {
-    let out = std::process::Command::new(exe)
-        .arg("--version")
-        .output()
-        .ok()?;
+    let mut tries = 0;
+    let out = loop {
+        match std::process::Command::new(exe).arg("--version").output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25 * tries));
+            }
+            other => break other.ok()?,
+        }
+    };
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())

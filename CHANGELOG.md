@@ -759,6 +759,13 @@ last release is under _Unreleased_.
 
 ### Fixed
 
+- `meadowup` no longer takes a tool it has just put in place for one that
+  will not run when Linux says the file is busy (`ETXTBSY`). A process
+  forked elsewhere in meadowup can hold the handle that wrote the file
+  until it runs what it was forked for; asking the tool its version now
+  tries a busy file again, for up to about five seconds. This made a test
+  of meadowup putting itself in `bin` fail now and then.
+
 - `meadow` with no command shows its prompt at once. MeadowBoot's prompt
   waited for two things before it wrote its banner. First, a run of
   `meadow infer` on its scratch package, to keep that package's build of
