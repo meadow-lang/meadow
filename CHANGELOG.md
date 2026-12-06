@@ -306,6 +306,19 @@ last release is under _Unreleased_.
 
 ### Added
 
+- `meadow-fmt`, the formatter as a binary of its own: `meadow fmt` and
+  nothing else, for a machine that formats Meadow and builds none of it.
+  `meadow-fmt FILES... [--check] [--stdout] [--width COLUMNS]` takes what
+  `meadow fmt` takes, a directory too, and does what it does, from the same
+  code (`meadow_fmt::cli`): it formats in place, or under `--check` writes
+  nothing, lists what would change and exits 1 if anything would.
+  `meadow-fmt --help` says so. It links the formatter and the lexer it checks
+  its work with, and none of the rest of the compiler: on x86-64 Windows it
+  is under a megabyte, where `meadow` is a hundred. Each release and each
+  nightly publishes it for every target beside `meadow`,
+  as `meadow-fmt-<target>.tar.gz` (`.zip` on Windows) with `meadow-fmt`
+  (`meadow-fmt.exe`) at its top, which is what `meadowup install meadow-fmt`
+  fetches.
 - `Std.Exn.abort (message : String) : a` stops the program where it is
   called: the message goes to standard error and it exits with status 1, as
   at a failed assertion or an index out of bounds, on Glade's VM, JIT and

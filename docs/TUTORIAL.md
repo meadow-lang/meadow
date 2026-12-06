@@ -4441,6 +4441,15 @@ No token is added, dropped or reordered, and `meadow fmt` checks that against th
 compiler's own lexer before it writes a file, so formatting cannot change what a
 program means.
 
+`meadow-fmt` is the same command on its own, for a machine that formats Meadow
+and builds none of it, such as a CI job's. `meadow-fmt src` and
+`meadow-fmt --check src` do what `meadow fmt src` and `meadow fmt --check src`
+do: the same flags, the same files written, the same exit status, from the same
+code. `meadow-fmt --help` lists the flags. Every release, and every nightly,
+publishes it beside `meadow` for each target, as `meadow-fmt-<target>.tar.gz`
+(`.zip` on Windows) with the one binary in it, and `meadowup install meadow-fmt`
+installs it.
+
 The rule is rustfmt's: what fits in the width (100 columns; `--width` sets
 another) is one line, and what does not is cut at its outermost joint first.
 
