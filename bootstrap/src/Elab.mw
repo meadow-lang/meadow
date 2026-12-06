@@ -23,8 +23,8 @@ use MeadowBoot.Infer
 use MeadowBoot.Infer (Typed!)
 use MeadowBoot.Infer (Inferred)
 use MeadowBoot.Solve (
-  Evidence, TraitShape, ImplDef, Entry, Super, Generalized, TypeEnv, VariantSig, EffectInfo, EffOp,
-  firstDictOf, dictsHere, typesHere
+  Evidence, TraitShape, ImplDef, Entry, Super, Generalized, TypeEnv, VariantSig, firstDictOf,
+  dictsHere, typesHere
 )
 use MeadowBoot.Traits (methodKey)
 use MeadowBoot.Core
@@ -1233,7 +1233,7 @@ def nowhere : Meta = spanMeta 0 0
              Low {
                prims = primTable r,
                ops,
-               anyOps = clauseOps ops allTypes done.schemes items theirs,
+               anyOps = clauseOps ops theirs,
                ctors =
                  V.foldl
                    (\h x ->
@@ -1498,57 +1498,36 @@ def nowhere : Meta = spanMeta 0 0
            )))
        entryId
 
--- For each operation's name, the one a handler clause answers where the
--- resolver found none of that name where the `handle` is written -- a clause
--- for an effect the module does not name: of the effect inference takes for
--- it (`Infer.armEffect`), the first by its canonical name of those with an
--- operation of that name, as this unit knows that operation. The effect
--- each of `ops` is of is the one its scheme performs (`performedBy`): the
--- unit's own in `schemes`, and a dependency's in its export.
-fun clauseOps
-    (ops : HashMap Int (String, String))
-    (types : [TypeEnv])
-    (schemes : HashMap Int Scheme)
-    (items : [Item])
-    (theirs : [(Item, Export, String)])
+-- For each operation's name, the one a handler clause answers where nothing
+-- of that name is in scope where the `handle` is written (`Infer.armChoice`):
+-- that of the one effect the dependencies declare with an operation of that
+-- name (`Types.declaredWith`), by the binder the operation has here. A name
+-- of no such operation, or of two effects' operations, has none: inference
+-- refused the clause already.
+fun clauseOps (ops : HashMap Int (String, String)) (theirs : [(Item, Export, String)])
     : HashMap String (String, String) =
-  let effects = V.concatMap (\(t : TypeEnv) -> t.effects) types in
-  let first =
-    \name ->
-      V.foldl
-        (\best (e : Entry EffectInfo) ->
-          if V.any (\(o : EffOp) -> o.name == name) e.value.ops
-            and M.unwrapOr True (M.map (\b -> e.key < b) best) then Just e.key
-          else best)
-        None
-        effects
-  in
-  let isOp = \(it : Item) -> it.kind == "v" and S.startsWith "op:" it.owner in
-  let known =
-    V.append
-      (V.concatMap
-         (\(it : Item) ->
-           if isOp it then [(it.id, M.andThen performedBy (H.lookup it.id schemes))] else [])
-         items)
-      (V.concatMap
-         (\x ->
-           match x with
-           | ((it : Item), (ex : Export), _) ->
-               if isOp it then [(it.id, M.andThen performedBy ex.scheme)] else [])
-         theirs)
+  let exported =
+    V.concatMap
+      (\x ->
+        match x with
+        | ((it : Item), (ex : Export), p) ->
+            if it.kind == "v" and S.startsWith "op:" it.owner then [(p, it.name, it.id, ex.scheme)]
+            else [])
+      theirs
   in V.foldl
        (\h x ->
          match x with
-         | (id, performs) ->
-             (match H.lookup id ops with
-              | Just named ->
-                  if M.isNone (H.lookup (snd named) h)
-                    and M.isSome performs
-                    and first (snd named) == performs then H.insert (snd named) named h
-                  else h
-              | None -> h))
+         | (_, name, _, _) ->
+             if M.isSome (H.lookup name h) then h
+             else
+               (let found = declaredWith name exported in
+                if V.len found != 1 then h
+                else
+                  (match M.andThen (\y -> H.lookup (snd y) ops) (V.get found 0) with
+                   | Just named -> H.insert name named h
+                   | None -> h)))
        H.empty
-       known
+       exported
 
 -- The traits a module declares, by their canonical names.
 fun moduleTraits (items : [Item]) (p : BareProgram) : [String] =
