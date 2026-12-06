@@ -1302,33 +1302,34 @@ fun fetched (s : Session) (wanted : [String]) say =
         let looked =
           if not (Org.ownedHere s.home) then Err (notOwned s, False)
           else lookedUpAll s (V.filter (\x -> not (V.elem x present)) wanted) say
-        in
-        match looked with
-        | Err failed -> Err failed
-        | Ok found ->
-            -- Said once every name is found: an entry that names one
-            -- package that is not there fetches none.
-            let said =
-              V.foldl
-                (\u (d : Dep) ->
-                  say
-                    (Spoken.ToErr
-                       "fetching ${d.name} ${Org.pinShown d.pin} from ${Org.shownUrl d.url}"))
-                ()
-                found
-            in
-            let added = newRef [] in
-            let edit =
-              \text ->
-                (let had = V.map (\(d : Dep) -> d.name) (Org.depsOf text) in
-                 let u =
-                   setRef
-                     added
-                     (V.concatMap (\(d : Dep) -> if V.elem d.name had then [] else [d.name]) found)
-                 in Ok (V.foldl Org.withDep text found))
-            in match changed s edit with
-               | Ok _ -> namedAsUsed s wanted (getRef added)
-               | Err why -> Err (explained wanted why, False)
+        in match looked with
+           | Err failed -> Err failed
+           | Ok found ->
+               -- Said once every name is found: an entry that names one
+               -- package that is not there fetches none.
+               let said =
+                 V.foldl
+                   (\u (d : Dep) ->
+                     say
+                       (Spoken.ToErr
+                          "fetching ${d.name} ${Org.pinShown d.pin} from ${Org.shownUrl d.url}"))
+                   ()
+                   found
+               in
+               let added = newRef [] in
+               let edit =
+                 \text ->
+                   (let had = V.map (\(d : Dep) -> d.name) (Org.depsOf text) in
+                    let u =
+                      setRef
+                        added
+                        (V.concatMap
+                           (\(d : Dep) -> if V.elem d.name had then [] else [d.name])
+                           found)
+                    in Ok (V.foldl Org.withDep text found))
+               in match changed s edit with
+                  | Ok _ -> namedAsUsed s wanted (getRef added)
+                  | Err why -> Err (explained wanted why, False)
 
 -- Each of `wanted`, fetched, is a package of that name: a repository whose
 -- package calls itself something else -- `MeadowTorch` holds `Torch`, and
