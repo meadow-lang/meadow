@@ -266,10 +266,13 @@ fun loadBase (home : String) =
     let built =
       match Org.inTurn home (\() -> unitsBuilt home) with
       | Ok r -> r
-      | Err _ ->
+      | Err why ->
           (let w =
              writeError
-               "meadowboot: another prompt has held ${Org.lockPath home} for half a minute; building the prompt's package without waiting for it\n"
+               (if S.startsWith "the lock " why then
+                  "meadowboot: ${why}; building the prompt's package without it\n"
+                else
+                  "meadowboot: another prompt has held ${Org.lockPath home} for half a minute; building the prompt's package without waiting for it\n")
            in unitsBuilt home)
     in baseAt home
 
@@ -1294,7 +1297,13 @@ fun fetched (s : Session) (wanted : [String]) say =
         -- holding it from another prompt meanwhile; what another prompt
         -- has fetched already is not looked up again.
         let present = V.map (\(d : Dep) -> d.name) (fetchedDeps s) in
-        match lookedUpAll s (V.filter (\x -> not (V.elem x present)) wanted) say with
+        -- Nor is anything looked up -- git run in it -- from a scratch
+        -- package that is not this user's.
+        let looked =
+          if not (Org.ownedHere s.home) then Err (notOwned s, False)
+          else lookedUpAll s (V.filter (\x -> not (V.elem x present)) wanted) say
+        in
+        match looked with
         | Err failed -> Err failed
         | Ok found ->
             -- Said once every name is found: an entry that names one
@@ -1339,6 +1348,9 @@ fun namedAsUsed (s : Session) (wanted : [String]) (added : [String]) =
             "the repository of `${x}` in meadow-lang holds a package with another name, which `use ${x}` cannot name",
             False
           )
+
+fun notOwned (s : Session) : String =
+  "the prompt's scratch package, ${s.home}, is a link or belongs to someone else, so it is not changed"
 
 fun notAName (x : String) : String =
   "`${x}` is not a name a meadow-lang package has: a capital, then letters and digits"
@@ -1406,9 +1418,7 @@ fun explained (wanted : [String]) (why : String) : String =
 fun changed (s : Session) edit =
   let manifest = Path.join s.home "Meadow.toml" in
   let turn =
-    if not (Org.ownedHere s.home) then
-      Err
-        "the prompt's scratch package, ${s.home}, is a link or belongs to someone else, so it is not changed"
+    if not (Org.ownedHere s.home) then Err (notOwned s)
     else
       Org.inTurn s.home (\() ->
         match readToString manifest with
@@ -1516,6 +1526,7 @@ fun updated (s : Session) (rest : String) =
   | Err why -> why
   | Ok _ ->
       if not (Org.fetchOn ()) then "(fetching from meadow-lang is off: `MEADOW_REPL_FETCH=0`)"
+      else if not (Org.ownedHere s.home) then "(${notOwned s})"
       else
         let targets = V.filter (\(d : Dep) -> S.isEmpty name or d.name == name) (fetchedDeps s) in
         if V.isEmpty targets then

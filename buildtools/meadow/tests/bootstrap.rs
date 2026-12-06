@@ -6820,8 +6820,23 @@ fn meadowboot_s_prompt_fetches_what_an_entry_uses_from_meadow_lang() {
     // process is gone -- is taken from it at once.
     let lock = scratch.join(".packages.lock");
     std::fs::create_dir_all(&lock).expect("a lock");
+    // This machine's name as the prompt has it (`Org.hostName`).
     let host = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|h| h.trim().to_string())
+        .or_else(|| {
+            std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .ok()
+                .map(|h| h.trim().to_string())
+        })
+        .or_else(|| {
+            Command::new("uname")
+                .arg("-n")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        })
         .unwrap_or_default();
     std::fs::write(lock.join("owner"), format!("999999999 {host}")).expect("its owner");
     let first = org_git(&org.join("Untagged"), &["rev-parse", "HEAD"]);
