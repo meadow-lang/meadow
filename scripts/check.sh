@@ -94,16 +94,21 @@ fi
 # `--part meadowboot-1` and `--part meadowboot-2` are the MeadowBoot part again,
 # cut in two by test name for two machines more: on a Linux runner it alone
 # was 50 to 95 minutes of the one-leg runs of December 2026, too near the
-# timeout in `ci.yml` for a leg of its own. The first
-# half is the tests of those binaries whose full names (`module::test`)
-# contain one of these words, the second every other test. libtest takes
-# several filters as "any of them" and `--skip` as "none of them", so the two
-# halves are the whole part between them, and no test is in both, whatever the
-# words are; the words only decide how long each half takes. Each half builds
-# MeadowBoot for itself. To even them out again, move a word, or add one: the
-# MeadowBoot tests print their names as they finish, so a CI log says what
-# each took.
-MEADOWBOOT_HALF_1="every_source_ syntax_json:: types_json::"
+# timeout in `ci.yml` for a leg of its own. The first half is the tests of
+# those binaries whose full names (`module::test`) contain one of these words,
+# the second every other test. libtest takes several filters as "any of them"
+# and `--skip` as "none of them", so the two halves are the whole part between
+# them, and no test is in both, whatever the words are; the words only decide
+# how long each half takes. Each half builds MeadowBoot for itself.
+#
+# To even them out again, move a word, or add one: the MeadowBoot tests print
+# their names as they finish, so a CI log says what each took. libtest starts
+# tests in name order, so a long test late in the order (the
+# `types_json::every_source_...` one, 20 minutes) sets a half's length as much
+# as the sum does. With all five `every_source_` differentials in the first
+# half it took 44 minutes and the second 31 (PR #145's first run); two of
+# them, 17 minutes each, are here and three in the second.
+MEADOWBOOT_HALF_1="every_source_infers every_source_renames syntax_json:: types_json::"
 
 # Every target of `buildtools` as cargo sees it -- `cargo metadata`, so a
 # `tests/foo/main.rs` or a `[[test]]` with a path of its own is there too --
