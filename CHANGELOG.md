@@ -871,6 +871,19 @@ last release is under _Unreleased_.
   one. Lingua's finder came out performing `Console`, which its pure tests
   were then refused for. Such an export now has the type its own package
   gave it. MeadowBoot is built with Lingua and Cut at their current `master`.
+- MeadowBoot's handlers caught nothing of an effect whose name came through
+  another package's `@pub use`. With `Rx` exporting `Std.Random`'s
+  `Entropy` and `secureToken` again, a `handle` around `secureToken` with a
+  clause for `secureBytes` let the call through to the operating system,
+  so a program that handles `Entropy` to be repeatable drew fresh bytes
+  instead, in `meadow run` and `meadow test` alike; an effect a package
+  declares itself, exported again by another, went unhandled and stopped
+  the program. The clause named the effect by the package it came through,
+  and the `perform` by the package that declares it. A package that
+  exports another's effect now says whose it is. A clause for an operation
+  of an effect its module does not name -- `ask` with only `askTwice`
+  brought in -- answers the effect inference takes for it, as in the Rust
+  compiler, where MeadowBoot wrote a program its back end refused.
 - Glade compiles MeadowBoot's own Cut. It used to refuse it with "no run of
   64 free registers": an array literal of tuples, each made where the array
   is from values computed before it, left a value in every third register, so

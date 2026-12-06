@@ -2721,6 +2721,110 @@ fn the_impls_of_two_packages_that_do_not_know_each_other_are_told_apart() {
     );
 }
 
+/// A handler catches an effect whose name came to it through another
+/// package's `@pub use`, in MeadowBoot as in the Rust compiler: `Rx` exports
+/// `Fx`'s `Ask` and `Std.Random`'s `Entropy` again, and `App` handles both by
+/// the names `Rx` gives them. MeadowBoot named the clause's effect by the
+/// package it came through and the `perform` by the package that declares
+/// it, so the two never met: `ask` went unhandled, and `secureToken` drew
+/// fresh bytes from the operating system where the handler would have given
+/// the same four every time. `tell` is of an effect `App` does not name at
+/// all, and its clause answers it all the same; for it MeadowBoot wrote a
+/// program its back end refused. `App`'s module `Aaa` declares an `Entropy`
+/// of its own with a `secureBytes` too, and handles it: each handler catches
+/// its own effect's operation and not the other's, though the two are spelled
+/// alike. `App` depends on `Fx` too because the Rust compiler knows the
+/// effects only of the packages a unit depends on itself.
+#[test]
+fn a_handler_catches_an_effect_another_package_exports_again() {
+    let root = meadow_scratch::scratch!("meadowboot-reexported-{}", std::process::id());
+    let package = |name: &str, deps: &str, file: &str, text: &str| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("src")).expect("a package directory");
+        std::fs::write(
+            dir.join("Meadow.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{deps}"),
+        )
+        .expect("a manifest");
+        std::fs::write(dir.join("src").join(file), text).expect("a source file");
+        dir
+    };
+    package(
+        "Fx",
+        "",
+        "Lib.mw",
+        "@pub effect Ask {\n  ask : Int -> Int,\n}\n\n\
+         @pub effect Tell {\n  tell : Int -> Int,\n}\n\n\
+         @pub fun askTwice (n : Int) : Int ! { Ask | e } = ask n + ask (n + 1)\n\n\
+         @pub fun tellTwice (n : Int) : Int ! { Tell | e } = tell n + tell (n + 1)\n",
+    );
+    package(
+        "Rx",
+        "\n[dependencies]\nFx = { path = \"../Fx\" }\n",
+        "Lib.mw",
+        "@pub use Fx (Ask, Tell, askTwice, tellTwice)\n\
+         @pub use Std.Random (Entropy, secureToken)\n",
+    );
+    let app = package(
+        "App",
+        "\n[dependencies]\nFx = { path = \"../Fx\" }\nRx = { path = \"../Rx\" }\n",
+        "Main.mw",
+        "mod Aaa\n\n\
+         use Rx (Ask, Entropy, askTwice, secureToken, tellTwice)\n\
+         use App.Aaa (decoy)\n\
+         use Std.Test (assertEq)\n\n\
+         fun asked () = handle askTwice 10 with { ask n k -> k (n * 100) }\n\n\
+         fun told () = handle tellTwice 3 with { tell n k -> k (n + 1) }\n\n\
+         fun drawn () = handle secureToken 4 with { secureBytes n k -> k #[1, 2, 3, 4] }\n\n\
+         @test fun asks () = assertEq (asked ()) 2100 \"asked\"\n\n\
+         @test fun tells () = assertEq (told ()) 9 \"told\"\n\n\
+         @test fun draws () = assertEq (drawn ()) \"01020304\" \"drawn\"\n\n\
+         @test fun decoys () = assertEq (decoy ()) 1 \"decoy\"\n\n\
+         fun main () =\n  \
+         let u = println (show (asked ())) in\n  \
+         let v = println (show (told ())) in\n  \
+         let w = println (show (decoy ())) in\n  \
+         println (drawn ())\n",
+    );
+    std::fs::write(
+        app.join("src").join("Aaa.mw"),
+        "@pub effect Entropy {\n  secureBytes : Int -> #[UInt8],\n}\n\n\
+         @pub fun decoy () : Int = \
+         handle arrayLen (secureBytes 2) with { secureBytes n k -> k #[9] }\n",
+    )
+    .expect("a module");
+    let path = app.as_os_str();
+    // The program's four lines come last, after what the build says.
+    let last = |s: &str| {
+        let lines: Vec<&str> = s.lines().collect();
+        lines[lines.len().saturating_sub(4)..].join("\n")
+    };
+    let ((rust_code, rust), (boot_code, boot)) =
+        both_say(&["run".as_ref(), "--offline".as_ref(), path]);
+    assert_eq!(
+        (rust_code, last(&rust).as_str()),
+        (Some(0), "2100\n9\n1\n01020304"),
+        "meadow run:\n{rust}"
+    );
+    assert_eq!(
+        (boot_code, last(&boot)),
+        (rust_code, last(&rust)),
+        "MeadowBoot run:\n{boot}"
+    );
+    let ((rust_code, rust), (boot_code, boot)) =
+        both_say(&["test".as_ref(), "--offline".as_ref(), path]);
+    assert!(
+        rust.contains("test result: ok. 4 passed; 0 failed"),
+        "meadow test:\n{rust}"
+    );
+    assert_eq!(
+        (boot_code, test_report(&boot)),
+        (rust_code, test_report(&rust)),
+        "MeadowBoot test:\n{boot}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Functions written once for any number type, used at several: one that
 /// calls itself, one that calls another, one over fractions, and one that
 /// hands a function generic in its number to the standard library.
