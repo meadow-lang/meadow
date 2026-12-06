@@ -283,6 +283,7 @@ meadow link pkg.mbc -o pkg      # ...or compile one into an executable
 meadow link --emit asm pkg.mbc  # ...or into the text of its native code
 meadow fmt src                  # format .mw sources in place
 meadow fmt --check src          # ...or just report, and exit 1 if any differ
+meadow-fmt --check src          # the same, from the formatter installed on its own
 meadow test                     # run the package's `@test` functions
 meadow test . parse             # ...only those whose name contains "parse"
 meadow test . Parser.parse --exact  # ...or exactly one
@@ -443,6 +444,15 @@ the same however it was typed, and formatting what is formatted changes nothing.
 No token is added, dropped or reordered, and `meadow fmt` checks that against the
 compiler's own lexer before it writes a file, so formatting cannot change what a
 program means.
+
+`meadow-fmt` is the same command on its own, for a machine that formats Meadow
+and builds none of it, such as a CI job's. `meadow-fmt src` and
+`meadow-fmt --check src` do what `meadow fmt src` and `meadow fmt --check src`
+do: the same flags, the same files written, the same exit status, from the same
+code. `meadow-fmt --help` lists the flags. Every release, and every nightly,
+publishes it beside `meadow` for each target, as `meadow-fmt-<target>.tar.gz`
+(`.zip` on Windows) with the one binary in it, and `meadowup install meadow-fmt`
+installs it.
 
 The rule is rustfmt's: what fits in the width (100 columns; `--width` sets
 another) is one line, and what does not is cut at its outermost joint first.
@@ -776,7 +786,7 @@ The tree is six independent Cargo workspaces:
 | `eval/`       | the CEK machine — the specification of what a program means                                                                                                                                                                                                                                                          |
 | `glade/`      | Glade, the default runtime: a register bytecode VM, its JIT and native code generator, green threads, and a low-pause generational collector (a copying nursery, and an Immix old generation marked concurrently and evacuated a block at a time). It loads an image and knows nothing about the IR that produced it |
 | `silo/`       | Silo, the runtime a program compiled by LLVM links against: its heap, counted by reference, its primitives, and its scheduler -- see `docs/SILO.md`                                                                                                                                                                  |
-| `buildtools/` | the tools you point at Meadow source: `meadow` (build system, CLI and REPL — the binary) and `meadow-fmt` (the formatter)                                                                                                                                                                                            |
+| `buildtools/` | the tools you point at Meadow source: `meadow` (build system, CLI and REPL — the binary) and `meadow-fmt` (the formatter, and `meadow fmt` as a binary of its own)                                                                                                                                                   |
 | `installer/`  | `meadowup`, which installs and updates the toolchain                                                                                                                                                                                                                                                                 |
 
 ```

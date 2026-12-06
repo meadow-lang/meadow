@@ -97,6 +97,11 @@ fun statusIn (code : String) (word : String) (msg : String) : String ! { Process
 @pub fun warningLine (msg : String) : String ! { Process | e } =
   "${paint (colourOn 2) "1;33" "warning:"} ${msg}\n"
 
+-- `note: …`, `note:` in bold cyan, for standard error: what a build goes on
+-- past without its being wrong, but that whoever builds should know.
+@pub fun noteLine (msg : String) : String ! { Process | e } =
+  "${paint (colourOn 2) "1;36" "note:"} ${msg}\n"
+
 -- `error: invalid value 'V' for 'FLAG': why`, as the command line's parser
 -- said it: the value yellow and the flag bold, as clap's styles have them.
 @pub fun invalidValue (value : String) (flag : String) (why : String) : String ! { Process | e } =

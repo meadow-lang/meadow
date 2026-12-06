@@ -12,6 +12,8 @@ meadow-find = { path = "meadow-find" }
 meadow-lsp = { path = "meadow-lsp" }
 meadow = { path = "meadow" }
 meadow-compiler = { path = "../compiler/meadow-compiler" }
+meadow-lexer = { path = "../compiler/meadow-lexer" }
+meadow-source = { path = "../compiler/meadow-source" }
 meadow-eval = { path = "../eval" }
 meadow-glade = { path = "../glade" }
 meadow-seq = { path = "../compiler/meadow-seq" }

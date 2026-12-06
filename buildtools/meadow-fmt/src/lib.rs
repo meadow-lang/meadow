@@ -45,7 +45,9 @@
 //!
 //! which no rule this small could reproduce and which is much worse flattened.
 
+pub mod cli;
 mod doc;
+pub mod files;
 mod pretty;
 
 /// One level of indentation.

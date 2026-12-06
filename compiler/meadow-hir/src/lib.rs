@@ -841,6 +841,116 @@ pub struct Candidate {
 /// that one back.
 pub type Overloads = std::collections::HashMap<NodeId, Vec<Candidate>>;
 
+/// Every variable `decl` mentions -- each `Expr::Var` in its bodies, its
+/// methods' and its defaults', however the name was written: bare,
+/// qualified, through a module's alias, as an operator, or by a macro.
+/// What every reference to a declaration becomes, and so the one place to
+/// ask who names it.
+pub fn for_each_mention(decl: &LDecl, f: &mut dyn FnMut(&Ident)) {
+    match decl.value() {
+        Decl::Bind(b) => bind_mentions(b, f),
+        Decl::Impl(i) => i.methods.iter().for_each(|(_, m)| bind_mentions(m, f)),
+        Decl::Trait(t) => {
+            for m in &t.methods {
+                if let Some(DefaultMethod { body: Some(b), .. }) = &m.default {
+                    bind_mentions(b, f);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn bind_mentions(b: &Bind, f: &mut dyn FnMut(&Ident)) {
+    match b {
+        Bind::Pat(p, e) => {
+            pat_mentions(p, f);
+            expr_mentions(e, f);
+        }
+        Bind::Fun(_, ps, _, e) => {
+            ps.iter().for_each(|p| pat_mentions(p, f));
+            expr_mentions(e, f);
+        }
+        Bind::Error => {}
+    }
+}
+
+fn expr_mentions(e: &LExpr, f: &mut dyn FnMut(&Ident)) {
+    match e.value() {
+        Expr::Var(v) => f(v),
+        Expr::Lam(ps, body) => {
+            ps.iter().for_each(|p| pat_mentions(p, f));
+            expr_mentions(body, f);
+        }
+        Expr::App(g, args) => {
+            expr_mentions(g, f);
+            args.iter().for_each(|a| expr_mentions(a, f));
+        }
+        Expr::Let(binds, body) => {
+            binds.iter().for_each(|b| bind_mentions(b, f));
+            expr_mentions(body, f);
+        }
+        Expr::If(c, t, e2) => {
+            expr_mentions(c, f);
+            expr_mentions(t, f);
+            expr_mentions(e2, f);
+        }
+        Expr::Match(scrut, arms) => {
+            expr_mentions(scrut, f);
+            for (p, g, b) in arms {
+                pat_mentions(p, f);
+                if let Some(g) = g {
+                    expr_mentions(g, f);
+                }
+                expr_mentions(b, f);
+            }
+        }
+        Expr::Tuple(xs) | Expr::Array(xs) | Expr::List(xs) | Expr::Cons(_, xs) => {
+            xs.iter().for_each(|x| expr_mentions(x, f))
+        }
+        Expr::Record(fields, base) => {
+            fields.iter().for_each(|(_, x)| expr_mentions(x, f));
+            if let Some(b) = base {
+                expr_mentions(b, f);
+            }
+        }
+        Expr::Field(o, _) => expr_mentions(o, f),
+        Expr::Update(base, fields) => {
+            expr_mentions(base, f);
+            fields.iter().for_each(|(_, x)| expr_mentions(x, f));
+        }
+        Expr::Handle(body, arms, ret) => {
+            expr_mentions(body, f);
+            for arm in arms {
+                pat_mentions(&arm.param, f);
+                expr_mentions(&arm.body, f);
+            }
+            if let Some((p, b)) = ret {
+                pat_mentions(p, f);
+                expr_mentions(b, f);
+            }
+        }
+        Expr::Lit(_) | Expr::Unit | Expr::Error => {}
+    }
+}
+
+fn pat_mentions(p: &LPat, f: &mut dyn FnMut(&Ident)) {
+    match p.value() {
+        Pat::Cons(_, args) => args.iter().for_each(|a| pat_mentions(a, f)),
+        Pat::Ann(inner, _) => pat_mentions(inner, f),
+        Pat::As(_, sub) => pat_mentions(sub, f),
+        Pat::Tuple(ps) | Pat::Array(ps) | Pat::List(ps) => {
+            ps.iter().for_each(|x| pat_mentions(x, f))
+        }
+        Pat::Record(fields, _) => fields.iter().for_each(|(_, x)| pat_mentions(x, f)),
+        Pat::View(g, sub) => {
+            expr_mentions(g, f);
+            pat_mentions(sub, f);
+        }
+        Pat::Wildcard | Pat::Unit | Pat::Var(_) | Pat::Lit(_) | Pat::Error => {}
+    }
+}
+
 /// Replace each overloaded name with the candidate inference chose for it.
 pub fn apply_resolutions(module: &mut LModule, chosen: &std::collections::HashMap<NodeId, Alt>) {
     if chosen.is_empty() {
