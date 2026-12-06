@@ -14,7 +14,8 @@
 //!
 //! The bar is drawn only on a terminal. Anywhere else -- a pipe, a CI log --
 //! it would be a screenful of carriage returns, so the finished line is written
-//! once instead. Colour follows the same rule, and `NO_COLOR` turns it off.
+//! once instead. Colour is decided as `meadow`'s REPL decides it: see
+//! [`crate::colour`], where `NO_COLOR` and a dumb terminal turn it off.
 
 use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
@@ -24,14 +25,9 @@ pub fn interactive() -> bool {
     std::io::stderr().is_terminal()
 }
 
-/// Whether to colour what is written.
-///
-/// Not on a Windows console that may predate ANSI escapes, unless it is
-/// Windows Terminal, which says so in `WT_SESSION`.
+/// Whether to colour what is written: see [`crate::colour`].
 fn colour() -> bool {
-    interactive()
-        && std::env::var_os("NO_COLOR").is_none()
-        && (!cfg!(windows) || std::env::var_os("WT_SESSION").is_some())
+    crate::colour::stderr()
 }
 
 fn label(word: &str, code: &str) -> String {

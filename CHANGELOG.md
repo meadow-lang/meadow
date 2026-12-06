@@ -59,6 +59,10 @@ last release is under _Unreleased_.
 
 ### Changed
 
+- `meadowup` decides colour as `meadow`'s REPL does: `NO_COLOR` turns it
+  off, `CLICOLOR_FORCE` on, and otherwise a terminal is coloured unless
+  `TERM` is `dumb` or `CLICOLOR` is `0`. A Windows console is coloured where
+  it takes escapes, rather than only in Windows Terminal.
 - `Std.Json` refuses a vertical tab and a form feed between tokens, which it
   took for white space: `"\f[1]"` parsed, and is now `Err`. RFC 8259's white
   space is a space, a tab, a line feed and a carriage return; see _Fixed_.
@@ -305,6 +309,29 @@ last release is under _Unreleased_.
   and a port must be from 1 to 65535.
 
 ### Added
+
+- `meadowup` lists every tool it ships in one table, `meadowup::lang::TOOLS`:
+  `meadow`, `meadowup`, `meadow-fmt`, `idyll` and `idyll-fmt`, each with its
+  repository, its asset's name and its binaries. Each is installed, updated,
+  made the default, removed and pinned to a version on its own
+  (`meadowup install meadow-fmt 0.5.0`, `meadowup install meadowup 0.5.0`). A
+  tool no release publishes yet, as `meadow-fmt` and `idyll-fmt` are not,
+  is said to be not yet available rather than failing part way.
+- `meadowup install bundle [stable|nightly|<version>]` installs every
+  language and tool at once, each tool from its language's release so that
+  the two are one build, and passes over a tool not published yet. A version
+  is Meadow's; Idyll follows its channel, and its `requires` brings the
+  meadow it needs. The VS Code extensions are not in it.
+  `meadowup-init.sh --bundle [stable|nightly]` installs it from the start,
+  with a meadowup of this release or later: the script checks, and with an
+  older one, as the 0.4.0 release's is, says to take the nightly's
+  (`--version nightly --bundle`).
+- `meadowup tui` lists every tool and the bundle, marks the newest stable
+  release recommended and the newest nightly latest, and is coloured as
+  GHCup colours its list: a bar across the top, the selected line
+  highlighted, green for installed, yellow for recommended, cyan for latest,
+  dim for not installed, and the keys picked out at its foot. `b` installs
+  the bundle. Where it cannot draw, it prints the list as plain text.
 
 - `meadow-fmt`, the formatter as a binary of its own: `meadow fmt` and
   nothing else, for a machine that formats Meadow and builds none of it.
