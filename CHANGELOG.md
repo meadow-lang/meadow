@@ -206,6 +206,71 @@ last release is under _Unreleased_.
   to the parser. It has no `:theme`, and an entry that answers nothing
   writes nothing, where it used to write an empty line.
 
+- `Std.Http` takes no more of a message than its limits allow, on either
+  side. The server read a request's body whole before its handler was
+  called, and nothing bounded that body, so a client could make it hold
+  gigabytes; the client read a response's the same way. A server answers a
+  head (the request line and the headers) over 64 KiB with `431` and a body
+  over 1 MiB with `413`, and closes the connection; a `Content-Length` over
+  the limit is refused before any of the body is read, and chunks as soon
+  as they pass it, their size lines counted with them. The client takes a
+  head of up to 64 KiB and a body of up to 32 MiB. Both wait 30 seconds at
+  most for a read or a write, so a peer that stops sending does not hold a
+  connection for good, and a server gives a whole head no longer than that
+  from when it starts waiting for it, so a client sending a byte at a time
+  does not either. A request that stops coming part way is answered `408`;
+  a kept connection left idle past the timeout is closed without a word,
+  where it got a `400` it had not asked for. A body has no deadline of its
+  own, only each read's, and nor has the client's exchange as a whole: run
+  it under `Std.Thread.timeout` to bound it. A read asks for at most
+  64 KiB, since the runtime makes room for what is asked before the read
+  waits, and a connection waiting on a body held a megabyte. `serveWith`,
+  `requestWith` and their kin take other limits (see _Added_).
+
+- `Std.Http` answers `400`, and closes the connection, where a request's
+  framing could be read two ways: `Content-Length` together with
+  `Transfer-Encoding`, two different lengths, a length that is not plain
+  digits (`-5` was taken) or has too many to be a number, a chunk's size
+  line that is not hexadecimal digits and an extension (a bare line feed in
+  one let a request be read as two), a chunk not ended by its line break, a
+  header or trailer line without a colon or with a space before it, a line
+  folded onto the one before, a value with a control character in it, an
+  HTTP/1.1 request without exactly one `Host`, a chunked HTTP/1.0 one. A
+  proxy in front that read such a request the other way could be made to
+  pass a second request hidden in the first one's body. A
+  `Transfer-Encoding` other than `chunked` is answered `501`, and a version
+  other than HTTP/1.0 and HTTP/1.1 `505`. `Connection` is read as a list,
+  so `keep-alive, close` closes. The client reads a response as strictly,
+  refuses a chunked HTTP/1.0 one, and wants `HTTP/1.x` and a status from 100
+  to 599 on its status line; it passes over a `1xx` before the response, and
+  reads no body after a `HEAD`, a `204` or a `304`, where a `HEAD` used to
+  fail as closed mid-body. What it quotes of a server in an error is cut to
+  64 characters, with control characters and those that turn the direction
+  of text shown as `?`.
+
+- `Std.Http` refuses to send a header whose name is not a token or whose
+  value holds a control character other than a tab, and a status outside
+  200 to 599 (a `1xx` says another answer is coming), rather than mending
+  them. A handler that put what a client
+  sent into a header could otherwise add headers, or a whole second
+  response, of the client's choosing. `writeResponse` writes nothing and
+  returns an `Err`; the server logs why and answers `500` instead. No
+  encoding of a line break in a header's value is read back the same by
+  every recipient, so refusing is the one safe answer. A response's framing
+  is the server's to say: a handler's `Content-Length`, `Transfer-Encoding`
+  and hop-by-hop headers (`Connection`, `Keep-Alive`, `TE`, `Trailer`,
+  `Upgrade`, `Proxy-*` and what `Connection` names) are dropped, the length
+  is the body's, and a handler's `Connection: close` closes the connection.
+  So a handler can answer with what `Http.get` gave it. A `HEAD` response, a
+  `1xx`, a `204` and a `304` go without a body, the last three without a
+  length. `Http.request` refuses a `Content-Length`, a `Transfer-Encoding`,
+  a hop-by-hop header or two `Host`s among the caller's headers, a method
+  that is not a token and a target with a space or a control character,
+  before it connects; a caller's `Host` or `User-Agent` is sent in place of
+  the client's own, if it is a host. The client's own `Host` leaves out the
+  port only where it is the scheme's. A URL's fragment is no longer sent,
+  and a port must be from 1 to 65535.
+
 ### Added
 
 - `Std.Exn.abort (message : String) : a` stops the program where it is
@@ -565,6 +630,17 @@ last release is under _Unreleased_.
   declares for `Std.Net`'s constructors. A program that declares neither,
   such as Cut from another front end, keeps its sockets open as before.
 
+- `Std.Http.Limits`, the most one side takes of a message's head and body
+  and how long it waits for a read or a write. `defaultLimits` (64 KiB,
+  1 MiB, 30 s) is what `serve`, `serveOn`, `serveOne` and `serveTls` keep
+  using, and `defaultClientLimits` (64 KiB, 32 MiB, 30 s) what `request`,
+  `get` and `post` do. `serveWith`, `serveOnWith`, `serveOneWith`,
+  `serveTlsWith` and `requestWith` take the limits first:
+
+  ```meadow
+  Http.serveWith { Http.defaultLimits | maxBody = 16777216 } "0.0.0.0" 8080 hello
+  ```
+
 ### Fixed
 
 - A program built for Silo no longer crashes after a handler's clause drops
@@ -611,6 +687,15 @@ last release is under _Unreleased_.
   under one, and accepted. Both refuse them now, and the scanner says so
   where it meets one, at once: `at offset N: unexpected vertical tab: JSON's
   white space is a space, a tab, a line feed or a carriage return`.
+
+- `Std.Http` reads a message in time in step with its length. It grew what
+  it had read by copying it whole for every piece that came, in the head,
+  in a body of a length, in each chunk of a chunked one and in a body read to
+  the end of the stream, and sliced off what was left after each chunk; a
+  body of 100000 one-byte chunks took 14 seconds where one of 20000 took
+  0.6. Pieces are kept as they come and joined at the end, and a reader
+  keeps its place in what it has rather than copying the rest: the same
+  bodies take 0.34 seconds and 0.07.
 
 - A procedural macro may not perform `Net`, as it already could not
   perform `Fs` or `Process`. It could open sockets while a build ran: a
