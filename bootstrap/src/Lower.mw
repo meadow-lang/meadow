@@ -2343,17 +2343,16 @@ fun holesIn (s : GTree) : [Int] =
 
 -- --- `@cfg` -------------------------------------------------------------------
 
--- The children a module's grouped tree declares `@cfg(test) mod`, by name:
--- the test-only modules, which only `meadow test` compiles. Read from the
--- tree, since a build that is not a test's has left the declarations out of
--- the module's syntax.
-@pub fun testModsOf (tree : Green Grouped) : [String] =
+-- The children a module's grouped tree declares with `mod`, by name, each
+-- with whether it is `@cfg(test) mod`: read from the tree, which has every
+-- declaration whatever this build's `@cfg`s left of the module's syntax.
+@pub fun declaredModsOf (tree : Green Grouped) : [(String, Bool)] =
   V.concatMap
     (\d ->
       match M.andThen firstNode (childOf NodeItem d) with
       | Just i ->
-          if R.kindOf i == NodeModDecl and V.any cfgTestAttr (childrenOf NodeAttr d) then
-            [(firstName (must NodeSeg i)).text]
+          if R.kindOf i == NodeModDecl then
+            [((firstName (must NodeSeg i)).text, V.any cfgTestAttr (childrenOf NodeAttr d))]
           else []
       | None -> [])
     (childrenOf NodeDecl (R.root tree))

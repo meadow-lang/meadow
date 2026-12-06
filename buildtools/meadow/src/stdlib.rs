@@ -642,6 +642,7 @@ fn bundle(name: InternedString, subs: Vec<CompiledPackage>) -> CompiledPackage {
         // The standard library declares `Entropy`, and handles it only in
         // what its tests are answered with: nothing of it is said.
         entropy_handlers: Vec::new(),
+        entropy_opt_outs: Vec::new(),
     }
 }
 

@@ -356,10 +356,10 @@ use Sol.*
   at : StRef s (Int, Int),
   errorsAt : StRef s [(Int, Int)],
   -- Every handler clause, where it is -- the module, and the byte its
-  -- operation's name starts at -- with the effect it answers, by its
-  -- canonical name: what says a handler of `Std.Random.Entropy`, however a
-  -- `use` named it.
-  handled : StRef s [(Int, Int, String)],
+  -- operation's name starts at -- with its operation's name and the effect
+  -- it answers, by its canonical name ("" where none was found): what says a
+  -- handler of `Std.Random.Entropy`, however a `use` named it.
+  handled : StRef s [(Int, Int, String, String)],
   runSt : Int,
   stLevels : StRef s [Int],
   entries : [Int],

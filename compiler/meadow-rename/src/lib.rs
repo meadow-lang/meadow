@@ -233,6 +233,17 @@ pub struct Resolver {
     /// Every clause that answers `Std.Random.Entropy` where nothing allows
     /// it: the file, and the operation's name -- see [`ENTROPY`].
     entropy_handlers: Vec<(String, Span)>,
+    /// Whether the declaration being resolved is test code: a `@test`, a
+    /// declaration under `@cfg(test)`, or one in a test-only module. Only
+    /// test code may name a `@test`.
+    in_test_code: bool,
+    /// The unit's `@test` functions, found before any body is resolved so that
+    /// a mention of one before its declaration is caught too.
+    test_ids: std::collections::HashSet<VarId>,
+    /// The names of the declarations that say `@handlesEntropy`, each with
+    /// its file and where the attribute is: what a build that has this
+    /// package as a dependency tells the package it builds.
+    entropy_opt_outs: Vec<(String, Span, String)>,
     errors: Vec<Diagnostic>,
 }
 
@@ -249,30 +260,86 @@ pub struct Resolver {
 /// `@handlesEntropy` on the declaration says it is meant.
 pub const ENTROPY: &str = "Std.Random.Entropy";
 
-/// What is said of a handler of [`ENTROPY`] outside a test, in both front
-/// ends.
+/// What is said of a handler of [`ENTROPY`] outside a test in the package
+/// being built, in both front ends.
 pub const ENTROPY_MESSAGE: &str = "this handles `Std.Random.Entropy` outside a test, so every \
      secure byte asked for under it is what the handler answers: say `@handlesEntropy` on the \
      declaration if that is meant";
 
-/// What is said of a handler of [`ENTROPY`] at `span` of `file`.
-pub fn entropy_diagnostic(file: &str, span: Span) -> Diagnostic {
+/// What is said of one in a dependency, `pkg`, in both front ends: its author
+/// is the only one who can change it.
+pub fn entropy_dependency_message(pkg: &str) -> String {
+    format!(
+        "the dependency `{pkg}` handles `Std.Random.Entropy` outside a test, so every secure \
+         byte asked for under it is what its handler answers: only `{pkg}`'s author can change \
+         that, or say it is meant with `@handlesEntropy`"
+    )
+}
+
+/// What a build tells the package it builds of a declaration `decl` of the
+/// dependency `pkg` that says `@handlesEntropy`, in both front ends: a
+/// dependency that means to answer secure bytes itself may, but never
+/// without whoever builds on it being told.
+pub fn entropy_opt_out_note(pkg: &str, decl: &str) -> String {
+    format!(
+        "the dependency `{pkg}` says `@handlesEntropy` on `{decl}`: what a handler of \
+         `Std.Random.Entropy` there answers is what every secure byte asked for under it is"
+    )
+}
+
+/// What is said of a mention of the `@test` `name` outside test code, in
+/// both front ends.
+pub fn test_mention_message(name: &str) -> String {
+    format!(
+        "`{name}` is a `@test`, which only test code may name: another `@test`, a declaration \
+         under `@cfg(test)`, or a module declared `@cfg(test) mod`"
+    )
+}
+
+/// What is said of `@pub` on a `@test`, in both front ends.
+pub const PUB_TEST_MESSAGE: &str =
+    "a `@test` cannot be `@pub`: nothing outside its package may call a test";
+
+/// What is said of a handler of [`ENTROPY`] at `span` of `file`: as the
+/// package being built's own, or, given its name, a dependency's.
+pub fn entropy_diagnostic(file: &str, span: Span, dependency: Option<&str>) -> Diagnostic {
     Diagnostic::new(
-        ENTROPY_MESSAGE.to_string(),
+        match dependency {
+            Some(pkg) => entropy_dependency_message(pkg),
+            None => ENTROPY_MESSAGE.to_string(),
+        },
         file.to_string(),
         ("handled here".to_string(), span),
         vec![],
     )
 }
 
-/// Whether `attrs` let a declaration handle [`ENTROPY`]: `@test`,
-/// `@cfg(test)` -- what only a test build has -- or `@handlesEntropy`.
-fn allows_entropy(attrs: &[ast::Attr]) -> bool {
-    attrs.iter().any(|a| match &**a.name.value() {
-        "test" | "handlesEntropy" => true,
-        "cfg" => is_cfg_test(a),
-        _ => false,
-    })
+/// Whether `attrs` make a declaration test code: `@test`, or `@cfg(test)`,
+/// what only a test build has. A `@test` is that in any build, since nothing
+/// but test code may name one.
+fn is_test_code(attrs: &[ast::Attr]) -> bool {
+    attrs
+        .iter()
+        .any(|a| &**a.name.value() == "test" || is_cfg_test(a))
+}
+
+/// The `@handlesEntropy` among `attrs`, if there is one.
+fn handles_entropy(attrs: &[ast::Attr]) -> Option<&ast::Attr> {
+    attrs.iter().find(|a| &**a.name.value() == "handlesEntropy")
+}
+
+/// What a declaration is called where a note names it: a function's or a
+/// value's name, `impl Trait`, or the name of what it declares.
+fn decl_name(d: &ast::Decl) -> String {
+    match d {
+        ast::Decl::Bind(ast::Bind::Fun(name, ..)) => name.value().to_string(),
+        ast::Decl::Bind(ast::Bind::Pat(p, _)) => match p.value() {
+            ast::Pat::Var(n) => n.value().to_string(),
+            _ => "a pattern binding".to_string(),
+        },
+        ast::Decl::Impl(i) => format!("impl {}", i.tr.value()),
+        _ => "a declaration".to_string(),
+    }
 }
 
 /// Whether `a` is `@cfg(test)`: what is compiled only by `meadow test`.
@@ -727,6 +794,9 @@ impl Resolver {
             test_module: false,
             entropy_allowed: false,
             entropy_handlers: Vec::new(),
+            in_test_code: false,
+            test_ids: std::collections::HashSet::new(),
+            entropy_opt_outs: Vec::new(),
             errors: Vec::new(),
         }
     }
@@ -1530,6 +1600,7 @@ impl Resolver {
         span: Span,
     ) -> Option<hir::LExpr> {
         let id = self.qualifiers.get(&q)?.get(&name).copied()?;
+        self.test_mention(id, span);
         let v = self.node(id, span);
         Some(self.node(hir::Expr::Var(v), span))
     }
@@ -1583,6 +1654,21 @@ impl Resolver {
         std::mem::take(&mut self.entropy_handlers)
     }
 
+    /// Every declaration resolved so far that says `@handlesEntropy`: its
+    /// file, where the attribute is, and what it is called.
+    pub fn take_entropy_opt_outs(&mut self) -> Vec<(String, Span, String)> {
+        std::mem::take(&mut self.entropy_opt_outs)
+    }
+
+    /// A mention of `id` at `span`: an error where it is a `@test` and what
+    /// mentions it is not test code.
+    fn test_mention(&mut self, id: VarId, span: Span) {
+        if self.test_ids.contains(&id) && !self.in_test_code {
+            let name = self.names.get(&id).copied().unwrap_or_default();
+            self.error(test_mention_message(&name), "named here".to_string(), span);
+        }
+    }
+
     // --- declaration pre-pass ------------------------------------------------
 
     /// Pre-bind the top-level names of a module so definitions (in this module or a
@@ -1631,7 +1717,10 @@ impl Resolver {
             if let ast::Decl::Bind(b) = base.value() {
                 match b {
                     ast::Bind::Fun(name, ..) => {
-                        self.predeclare_unique(name);
+                        let id = self.predeclare_unique(name);
+                        if has_test(attrs) {
+                            self.test_ids.insert(id);
+                        }
                     }
                     ast::Bind::Pat(pat, _) => self.predeclare_pat(pat),
                 }
@@ -2562,16 +2651,33 @@ impl Resolver {
         // ever the other half of one (see `meadow_parser`). So `@pub` written
         // in front of `fun f : T` reaches the clauses under it, which is where
         // it means something.
-        let allowed = std::mem::replace(
-            &mut self.entropy_allowed,
-            self.test_module || allows_entropy(attrs),
-        );
+        let test = self.test_module || is_test_code(attrs);
+        let opt_out = handles_entropy(attrs);
+        if let Some(a) = opt_out {
+            self.entropy_opt_outs.push((
+                self.filename.clone(),
+                a.name.span,
+                decl_name(base.value()),
+            ));
+        }
+        let allowed = std::mem::replace(&mut self.entropy_allowed, test || opt_out.is_some());
+        let in_test = std::mem::replace(&mut self.in_test_code, test);
         let hir = self.resolve_bare_decl(base);
         self.entropy_allowed = allowed;
+        self.in_test_code = in_test;
         if vis == Vis::Exported {
             self.mark_pub(&hir);
         }
         if has_test(attrs) {
+            if vis == Vis::Exported
+                && let Some(a) = attrs.iter().find(|a| &**a.name.value() == "pub")
+            {
+                self.error(
+                    PUB_TEST_MESSAGE.to_string(),
+                    "a test".to_string(),
+                    a.name.span,
+                );
+            }
             self.mark_test(&hir, base.span);
         }
         if has_macro(attrs) {
@@ -3893,6 +3999,9 @@ impl Resolver {
             ast::Expr::Var(name) => {
                 let ids = self.lookup_all(*name.value());
                 if let Some(&first) = ids.first() {
+                    for &id in &ids {
+                        self.test_mention(id, name.span);
+                    }
                     let v = self.node(first, name.span);
                     if ids.len() > 1 {
                         self.overload(v.id, ids.into_iter().map(hir::Alt::Value).collect());

@@ -650,13 +650,14 @@ type Evs = [Evidence]
 data Mode = Local | Top | Member [(Int, Type)]
 
 -- A handler clause's: what its operation takes and answers, what the whole
--- `handle` answers, and what escapes it; and the effect it answers, by its
--- canonical name ("" where none is known).
+-- `handle` answers, and what escapes it; and its operation's name and the
+-- effect it answers, by its canonical name ("" where none is known).
 record ClauseTys = {
   arg : Type,
   ret : Type,
   result : Type,
   outside : Type,
+  op : String,
   answers : String
 }
 
@@ -826,17 +827,18 @@ pass! {
                   ret = fresh cx.i.ar,
                   result = fresh cx.i.ar,
                   outside = freshEffect cx.i.ar,
+                  op = "",
                   answers = ""
                 })
                cx.clause
            in
-           -- The clause starts at its operation's name, where it is said to be.
+           -- The clause starts at its operation's name, where it is said to
+           -- be. Kept whether or not its effect was found, so that what reads
+           -- them can refuse what it cannot tell apart.
            let h =
-             (if S.isEmpty tys.answers then ()
-              else
-                stSetRef
-                  cx.i.handled
-                  (V.pushBack (stGetRef cx.i.handled) (cx.here.m, metaStart here, tys.answers)))
+             stSetRef
+               cx.i.handled
+               (V.pushBack (stGetRef cx.i.handled) (cx.here.m, metaStart here, tys.op, tys.answers))
            in
            let p = param (binding cx) in
            let u = unifyAt cx.i (typInferringPat p) tys.arg in
@@ -1504,7 +1506,9 @@ fun handleParts (cx : Cx s) (src : HirArena) out body (arms : [HirHArm]) (ret : 
            | None -> (fresh i.ar, fresh i.ar))
         in
         let answers = M.unwrapOr "" (V.getOr None armEffects k) in
-        let clause = ClauseTys { arg = fst tys, ret = snd tys, result, outside, answers } in
+        let clause =
+          ClauseTys { arg = fst tys, ret = snd tys, result, outside, op = opName, answers }
+        in
         inferHArm src out { pl | clause = Just clause } h)
       (V.range 0 (V.len arms))
   in
@@ -2615,8 +2619,9 @@ fun inferImpl
   -- what is of no one place).
   saidAt : [(Int, Int)],
   -- Every handler clause: its module, the byte its operation's name starts
-  -- at, and the effect it answers, by its canonical name.
-  handled : [(Int, Int, String)],
+  -- at, its operation's name, and the effect it answers, by its canonical
+  -- name ("" where none was found).
+  handled : [(Int, Int, String, String)],
   -- What each binding of the unit that was generalized came to -- every one
   -- at the top, and each `let` that was -- as `meadow build --types` writes
   -- it: what the language server shows of one.

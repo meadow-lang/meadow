@@ -339,7 +339,14 @@ fun under (dir : String) : [String] ! { Fs | e } =
       named
   in match (found, std) with
      | (Err why, _) -> Err why
-     | (Ok ds, Just s) -> Ok (if absolute dir == s then ds else V.pushBack ds s)
+     | (Ok ds, Just s) ->
+         if absolute dir == s then Ok ds
+         -- The standard library is known by its name -- what it is let do,
+         -- and is not asked about -- so no other package may take it, as the
+         -- Rust compiler lets none.
+         else if packageName text == "Std" then
+           Err "${dir}: `Std` is the standard library's name, and no other package may have it"
+         else Ok (V.pushBack ds s)
      | (Ok ds, None) -> Ok ds
 
 -- Where the standard library's sources are: where `MEADOWBOOT_STD` says, or
@@ -792,6 +799,22 @@ fun boolOf (v : String) : Maybe Bool =
               else Just text)
          | Err _ -> up (Path.parent d))
   in up (Just root)
+
+-- The workspace the package at `dir` is a member of: the nearest directory
+-- at or above it whose manifest has a `[workspace]`, unless that leaves it
+-- out.
+@pub fun workspaceOf (dir : String) : Maybe String ! { Fs, Process | e } =
+  let rec up d =
+    match d with
+    | None -> None
+    | Just x ->
+        (match readToString (Path.join x "Meadow.toml") with
+         | Ok text ->
+             (if not (declaresWorkspace text) then up (Path.parent x)
+              else if leftOut (absolute x) (absolute dir) text then None
+              else Just (absolute x))
+         | Err _ -> up (Path.parent x))
+  in up (Just dir)
 
 fun declaresWorkspace (text : String) : Bool =
   V.any

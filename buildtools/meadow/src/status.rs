@@ -131,6 +131,12 @@ pub fn warning(msg: impl AsRef<str>) {
     above_bar(&format!("{} {}", label("warning:", "33"), msg.as_ref()));
 }
 
+/// `note: …`, in bold cyan: what the build goes on past without it being
+/// wrong, but that the person building should know.
+pub fn notice(msg: impl AsRef<str>) {
+    above_bar(&format!("{} {}", label("note:", "36"), msg.as_ref()));
+}
+
 /// `error: …`, in bold red. Said whether or not narration is on: an error is
 /// never narration.
 pub fn error(msg: impl AsRef<str>) {

@@ -4499,27 +4499,109 @@ fn meadowboot_compiles_secure_bytes_for_each_runtime() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// What both compilers say of a handler of `Std.Random.Entropy` outside a
+/// test in the package being built.
+const ENTROPY_SAID: &str = "this handles `Std.Random.Entropy` outside a test, so every secure \
+                            byte asked for under it is what the handler answers: say \
+                            `@handlesEntropy` on the declaration if that is meant";
+
+/// What both say of one in the dependency `Dep`.
+const ENTROPY_DEP_SAID: &str = "the dependency `Dep` handles `Std.Random.Entropy` outside a \
+                                test, so every secure byte asked for under it is what its \
+                                handler answers: only `Dep`'s author can change that, or say it \
+                                is meant with `@handlesEntropy`";
+
+/// The library `Dep`'s `weak`, which answers every secure byte with
+/// `#[1, 2]`, under `attr` (a line, or nothing).
+fn entropy_weak(attr: &str) -> String {
+    format!(
+        "use Std.Random (Entropy, secureToken)\n\n\
+         {attr}@pub fun weak (u : ()) : String =\n  \
+         handle secureToken 2 with {{ secureBytes n k -> k #[1, 2], return x -> x }}\n"
+    )
+}
+
+const ENTROPY_APP: &str = "use Dep (weak)\n\nfun main () = println (weak ())\n";
+
+/// Packages `App` and perhaps `Dep`, of `files` -- `(package, file, text)` --
+/// in a workspace of the two where `workspace`, built by `command` with both
+/// compilers: each has to agree on whether it builds, and say each of
+/// `said` as many times as it is paired with.
+fn entropy_case(
+    name: &str,
+    files: &[(&str, &str, &str)],
+    workspace: bool,
+    command: &str,
+    builds: bool,
+    said: &[(&str, usize)],
+) {
+    let root = meadow_scratch::scratch!("meadowboot-entropy-{name}-{}", std::process::id());
+    let _ = std::fs::remove_dir_all(&root);
+    for (pkg, file, text) in files {
+        let dir = root.join(pkg);
+        std::fs::create_dir_all(dir.join("src")).expect("a package directory");
+        let deps = if *pkg == "App" && files.iter().any(|f| f.0 == "Dep") {
+            "\n[dependencies]\nDep = { path = \"../Dep\" }\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            dir.join("Meadow.toml"),
+            format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\n{deps}"),
+        )
+        .expect("a manifest");
+        std::fs::write(dir.join("src").join(file), text).expect("a source file");
+    }
+    if workspace {
+        std::fs::write(
+            root.join("Meadow.toml"),
+            "[workspace]\nmembers = [\"App\", \"Dep\"]\n",
+        )
+        .expect("a workspace");
+    }
+    let app = root.join("App");
+    let rust = plain_command(meadow())
+        .env("NO_COLOR", "1")
+        .args([command, "--offline"])
+        .arg(&app)
+        .output()
+        .expect("meadow runs");
+    let ours = plain_command(meadowboot_exe())
+        .env("NO_COLOR", "1")
+        .args([command, "--offline"])
+        .arg(&app)
+        .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
+        .env("MEADOW", meadow())
+        .env_remove("MEADOWBOOT_EXPANSIONS")
+        .output()
+        .expect("MeadowBoot runs");
+    let _ = std::fs::remove_dir_all(&root);
+    for (who, out) in [("meadow", &rust), ("MeadowBoot", &ours)] {
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.success(), builds, "{name}, {who}: {text}");
+        for (what, times) in said {
+            assert_eq!(
+                text.matches(what).count(),
+                *times,
+                "{name}, {who}, {what}: {text}"
+            );
+        }
+    }
+}
+
 /// A handler of `Std.Random.Entropy` outside a test, said by MeadowBoot as
 /// the Rust compiler says it, in the same words: a warning in the package
-/// built, an error in a dependency, nothing where `@handlesEntropy` says it
-/// is meant, in test-only code, or of an effect of another name whose
-/// operation is also called `secureBytes`. Each package is built by both
-/// compilers, which have to agree on whether it builds and on how many
-/// handlers they name. (`tests/entropy_handlers.rs` has more of the Rust
-/// compiler's.)
+/// built and the members of its workspace, an error naming the dependency
+/// it is in, a note where a dependency says `@handlesEntropy`, nothing in
+/// test code or of an effect of another name whose operation is also called
+/// `secureBytes`; and a `@test` named by anything but test code refused.
+/// (`tests/entropy_handlers.rs` has more of the Rust compiler's.)
 #[test]
 fn a_handler_of_entropy_is_said_by_meadowboot_as_by_meadow() {
-    const SAID: &str = "this handles `Std.Random.Entropy` outside a test, so every secure \
-                        byte asked for under it is what the handler answers: say \
-                        `@handlesEntropy` on the declaration if that is meant";
-    let weak = |attr: &str| {
-        format!(
-            "use Std.Random (Entropy, secureToken)\n\n\
-             {attr}@pub fun weak (u : ()) : String =\n  \
-             handle secureToken 2 with {{ secureBytes n k -> k #[1, 2], return x -> x }}\n"
-        )
-    };
-    let app = "use Dep (weak)\n\nfun main () = println (weak ())\n";
     let own = "use Std.Random (Entropy, secureToken)\n\n\
                fun token () : String =\n  \
                handle secureToken 2 with { secureBytes n k -> k #[3, 4], return x -> x }\n\n\
@@ -4538,90 +4620,128 @@ fn a_handler_of_entropy_is_said_by_meadowboot_as_by_meadow() {
                  fun eight (u : ()) : String =\n  \
                  handle secureToken 1 with { secureBytes n k -> k #[8], return x -> x }\n\n\
                  @test fun fromTests () = assertEq (eight ()) \"08\" \"eight\"\n";
-    let meant = weak("@handlesEntropy\n");
-    let plain = weak("");
-    // What is built, how, whether it builds, and how many handlers are named.
-    let cases: [(&str, Vec<(&str, &str, &str)>, &str, bool, usize); 5] = [
-        ("root", vec![("App", "Main.mw", own)], "build", true, 1),
-        (
-            "dependency",
-            vec![("Dep", "Lib.mw", &plain), ("App", "Main.mw", app)],
-            "build",
-            false,
-            1,
-        ),
-        (
-            "meant",
-            vec![("Dep", "Lib.mw", &meant), ("App", "Main.mw", app)],
-            "build",
-            true,
-            0,
-        ),
-        (
-            "fake",
-            vec![("Dep", "Lib.mw", fake), ("App", "Main.mw", app)],
-            "build",
-            true,
-            0,
-        ),
-        (
-            "tested",
-            vec![("App", "Main.mw", tested), ("App", "Tests.mw", tests)],
-            "test",
-            true,
-            0,
-        ),
-    ];
-    for (name, files, command, builds, named) in cases {
-        let root = meadow_scratch::scratch!("meadowboot-entropy-{name}-{}", std::process::id());
-        let _ = std::fs::remove_dir_all(&root);
-        for (pkg, file, text) in &files {
-            let dir = root.join(pkg);
-            std::fs::create_dir_all(dir.join("src")).expect("a package directory");
-            let deps = if *pkg == "App" && files.iter().any(|f| f.0 == "Dep") {
-                "\n[dependencies]\nDep = { path = \"../Dep\" }\n"
-            } else {
-                ""
-            };
-            std::fs::write(
-                dir.join("Meadow.toml"),
-                format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\n{deps}"),
-            )
-            .expect("a manifest");
-            std::fs::write(dir.join("src").join(file), text).expect("a source file");
-        }
-        let app = root.join("App");
-        let rust = plain_command(meadow())
-            .env("NO_COLOR", "1")
-            .args([command, "--offline"])
-            .arg(&app)
-            .output()
-            .expect("meadow runs");
-        let ours = plain_command(meadowboot_exe())
-            .env("NO_COLOR", "1")
-            .args([command, "--offline"])
-            .arg(&app)
-            .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
-            .env("MEADOW", meadow())
-            .env_remove("MEADOWBOOT_EXPANSIONS")
-            .output()
-            .expect("MeadowBoot runs");
-        let _ = std::fs::remove_dir_all(&root);
-        for (who, out) in [("meadow", &rust), ("MeadowBoot", &ours)] {
-            let said = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert_eq!(out.status.success(), builds, "{name}, {who}: {said}");
-            assert_eq!(said.matches(SAID).count(), named, "{name}, {who}: {said}");
-            // A build that goes on past one said a warning; one that stopped
-            // is the error, said as each compiler says why it stopped.
-            if named > 0 && builds {
-                assert!(said.contains("arning"), "{name}, {who}: {said}");
-            }
-        }
-    }
+    // A `@test` handing back a handler, called by the library's own code.
+    let named = "use Std.Random (Entropy, secureToken)\n\n\
+                 @test fun answering u = \\bytes act -> handle act () with { secureBytes n k -> k bytes, return x -> x }\n\n\
+                 @pub fun weak (u : ()) : String = answering () #[1, 2] (\\v -> secureToken 2)\n";
+    // A test-only module the library uses all the same: not in its build.
+    let test_only = "@cfg(test)\nmod Tests\n\nuse Tests (weakT)\n\n\
+                     @pub fun weak (u : ()) : String = weakT ()\n";
+    let weak_t = "use Std.Random (Entropy, secureToken)\n\n\
+                  @pub fun weakT (u : ()) : String =\n  \
+                  handle secureToken 2 with { secureBytes n k -> k #[1, 2], return x -> x }\n";
+    let meant = entropy_weak("@handlesEntropy\n");
+    let plain = entropy_weak("");
+    let note = "the dependency `Dep` says `@handlesEntropy` on `weak`";
+    let mention = "`answering` is a `@test`, which only test code may name";
+    entropy_case(
+        "root",
+        &[("App", "Main.mw", own)],
+        false,
+        "build",
+        true,
+        &[(ENTROPY_SAID, 1)],
+    );
+    entropy_case(
+        "dependency",
+        &[("Dep", "Lib.mw", &plain), ("App", "Main.mw", ENTROPY_APP)],
+        false,
+        "build",
+        false,
+        &[(ENTROPY_DEP_SAID, 1), (ENTROPY_SAID, 0)],
+    );
+    entropy_case(
+        "workspace",
+        &[("Dep", "Lib.mw", &plain), ("App", "Main.mw", ENTROPY_APP)],
+        true,
+        "build",
+        true,
+        &[(ENTROPY_SAID, 1), (ENTROPY_DEP_SAID, 0)],
+    );
+    entropy_case(
+        "meant",
+        &[("Dep", "Lib.mw", &meant), ("App", "Main.mw", ENTROPY_APP)],
+        false,
+        "build",
+        true,
+        &[(note, 1), (ENTROPY_SAID, 0), (ENTROPY_DEP_SAID, 0)],
+    );
+    entropy_case(
+        "fake",
+        &[("Dep", "Lib.mw", fake), ("App", "Main.mw", ENTROPY_APP)],
+        false,
+        "build",
+        true,
+        &[("Std.Random.Entropy", 0)],
+    );
+    entropy_case(
+        "tested",
+        &[("App", "Main.mw", tested), ("App", "Tests.mw", tests)],
+        false,
+        "test",
+        true,
+        &[("Std.Random.Entropy", 0)],
+    );
+    entropy_case(
+        "named",
+        &[("Dep", "Lib.mw", named), ("App", "Main.mw", ENTROPY_APP)],
+        false,
+        "build",
+        false,
+        &[(mention, 1)],
+    );
+    entropy_case(
+        "testonly",
+        &[
+            ("Dep", "Lib.mw", test_only),
+            ("Dep", "Tests.mw", weak_t),
+            ("App", "Main.mw", ENTROPY_APP),
+        ],
+        false,
+        "build",
+        false,
+        &[(ENTROPY_DEP_SAID, 0)],
+    );
+}
+
+/// The effect is known by what it is, in both compilers: a dependency that
+/// declares an effect of its own called `Entropy`, beside a handler of the
+/// standard library's, is refused for the one and not the other.
+#[test]
+#[ignore = "MeadowBoot names a clause's effect by its spelling until the `reexport-handler` change gives the check the effect Elab answers it as"]
+fn an_effect_called_entropy_is_told_from_the_standard_library_s() {
+    let decoy = "@pub effect Entropy {\n  secureBytes : Int -> #[UInt8],\n}\n";
+    let lib = "mod Aaa\nuse Std.Random (Entropy, secureToken)\n\n\
+               @pub fun weak (u : ()) : String =\n  \
+               handle secureToken 2 with { secureBytes n k -> k #[1, 2], return x -> x }\n";
+    entropy_case(
+        "decoy",
+        &[
+            ("Dep", "Aaa.mw", decoy),
+            ("Dep", "Lib.mw", lib),
+            ("App", "Main.mw", ENTROPY_APP),
+        ],
+        false,
+        "build",
+        false,
+        &[(ENTROPY_DEP_SAID, 1)],
+    );
+    let own = "mod Zzz\n\n@pub use Zzz (weak)\n";
+    let zzz = "@pub effect Entropy {\n  secureBytes : Int -> #[UInt8],\n}\n\n\
+               @pub fun weak (u : ()) : String =\n  \
+               show (arrayLen (handle secureBytes 3 with { secureBytes n k -> k #[1], return x -> x }))\n";
+    entropy_case(
+        "own",
+        &[
+            ("Dep", "Lib.mw", own),
+            ("Dep", "Zzz.mw", zzz),
+            ("App", "Main.mw", ENTROPY_APP),
+        ],
+        false,
+        "build",
+        true,
+        &[("Std.Random.Entropy", 0)],
+    );
 }
 
 /// `Std.Exn.abort` compiled by MeadowBoot: the program stops where it is

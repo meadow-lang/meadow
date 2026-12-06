@@ -183,6 +183,11 @@ pub struct CompiledPackage {
     /// a dependency. A build read back from the cache says them again.
     #[serde(default)]
     pub entropy_handlers: Vec<(String, crate::span::Span)>,
+    /// Each declaration that says `@handlesEntropy`: its file, where the
+    /// attribute is, and what the declaration is called. A build that has
+    /// this package as a dependency tells the package it builds of each.
+    #[serde(default)]
+    pub entropy_opt_outs: Vec<(String, crate::span::Span, String)>,
 }
 
 /// A `@test` function, and the module it is declared in.
@@ -695,6 +700,7 @@ fn compile_unit_inner(
     typed = permute(typed, &order);
     diags.extend(resolver.take_errors());
     let entropy_handlers = resolver.take_entropy_handlers();
+    let entropy_opt_outs = resolver.take_entropy_opt_outs();
 
     // The entry point, from the root module alone: a `main` in a submodule is
     // an ordinary function that happens to be called `main`. Found before
@@ -1091,6 +1097,7 @@ fn compile_unit_inner(
             package: false,
             compacting: own_compacting,
             entropy_handlers,
+            entropy_opt_outs,
         },
         diags,
     )

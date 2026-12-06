@@ -1,8 +1,10 @@
 //! A handler of `Std.Random.Entropy` outside a test: a warning in the
-//! package being built, an error in a package it depends on, nothing where
-//! `@handlesEntropy` says it is meant or where it is test-only code, and
-//! nothing for an effect of another name whose operation is also called
-//! `secureBytes`.
+//! package being built (and the members of its workspace), an error in a
+//! package it depends on, a note to the package being built where a
+//! dependency says `@handlesEntropy`, nothing where its own code says it or
+//! where it is test code, and nothing for an effect of another name whose
+//! operation is also called `secureBytes`. And a `@test`, which may handle
+//! it, is named by nothing but test code.
 //!
 //! MeadowBoot says the same of the same packages: `bootstrap.rs` holds the
 //! two compilers to each other.
@@ -13,6 +15,11 @@ use std::path::{Path, PathBuf};
 const SAID: &str = "this handles `Std.Random.Entropy` outside a test, so every secure byte \
                     asked for under it is what the handler answers: say `@handlesEntropy` \
                     on the declaration if that is meant";
+
+/// What both compilers say of one in the dependency `Dep`.
+const DEP_SAID: &str = "the dependency `Dep` handles `Std.Random.Entropy` outside a test, so \
+                        every secure byte asked for under it is what its handler answers: only \
+                        `Dep`'s author can change that, or say it is meant with `@handlesEntropy`";
 
 /// Packages in a scratch directory of their own, gone when it is dropped:
 /// each `(name, dependencies, files)`, the files under `src`.
@@ -103,13 +110,13 @@ fn a_handler_of_entropy_in_a_dependency_is_an_error() {
     let app = package_dir(&root, "App");
     let (ok, err) = meadow("build", &app);
     assert!(!ok, "the build went on: {err}");
-    assert!(err.contains("Error:") && err.contains(SAID), "{err}");
+    assert!(err.contains("Error:") && err.contains(DEP_SAID), "{err}");
     assert!(err.contains("Lib.mw"), "said where: {err}");
     // And again once the dependency is in the incremental cache: what it
     // handles was kept with it, and is said again.
     let (again, err) = meadow("build", &app);
     assert!(!again, "the second build went on: {err}");
-    assert!(err.contains(SAID), "{err}");
+    assert!(err.contains(DEP_SAID), "{err}");
     // Built by itself, the same package is the one being built: a warning.
     let (alone, err) = meadow("build", &package_dir(&root, "Dep"));
     assert!(alone, "the library alone did not build: {err}");
@@ -136,13 +143,27 @@ fn handles_entropy_says_it_is_meant() {
             ),
         ],
     );
-    let (ok, err) = meadow("build", &package_dir(&root, "App"));
+    let app = package_dir(&root, "App");
+    let (ok, err) = meadow("build", &app);
     assert!(ok, "{err}");
-    assert!(!err.contains("Entropy"), "{err}");
+    // The package's own says nothing; the dependency's is told, every
+    // build, cached or not.
+    let note = "note: the dependency `Dep` says `@handlesEntropy` on `weak`";
+    assert_eq!(err.matches(note).count(), 1, "{err}");
+    assert!(!err.contains("replayed"), "{err}");
+    assert!(
+        !err.contains("Warning:") && !err.contains("Error:"),
+        "{err}"
+    );
+    let (ok, err) = meadow("build", &app);
+    assert!(ok, "{err}");
+    assert_eq!(err.matches(note).count(), 1, "cached: {err}");
 }
 
 /// A `@test`, a declaration under `@cfg(test)`, and everything in a module
-/// declared `@cfg(test) mod` may handle it, as may a dependency's `@test`.
+/// declared `@cfg(test) mod` may handle it, as may a dependency's `@test`:
+/// nothing but test code may name a `@test`
+/// (`a_test_is_named_only_by_test_code`), so no code of the program runs it.
 #[test]
 fn a_test_may_handle_entropy() {
     let root = packages(
@@ -192,6 +213,100 @@ fn a_test_may_handle_entropy() {
     let (ok, err) = meadow("build", &app);
     assert!(ok, "{err}");
     assert!(!err.contains("Entropy"), "{err}");
+}
+
+/// A `@test` is test code wherever it is, and so may handle `Entropy`; what
+/// makes that safe is that nothing else may name it, here or in another
+/// package -- or a dependency could hand its caller a handler a `@test`
+/// wrote.
+#[test]
+fn a_test_is_named_only_by_test_code() {
+    let mention = "`answering` is a `@test`, which only test code may name";
+    let root = packages(
+        "named",
+        &[
+            (
+                "Dep",
+                &[],
+                &[(
+                    "Lib.mw",
+                    "use Std.Random (Entropy, secureToken)\n\n\
+                     @test fun answering u = \\bytes act -> handle act () with { secureBytes n k -> k bytes, return x -> x }\n\n\
+                     @pub fun weak (u : ()) : String = answering () #[1, 2] (\\v -> secureToken 2)\n",
+                )],
+            ),
+            ("App", &["Dep"], &[("Main.mw", APP)]),
+        ],
+    );
+    let (ok, err) = meadow("build", &package_dir(&root, "App"));
+    assert!(!ok, "the build went on: {err}");
+    assert!(err.contains(mention), "{err}");
+    // Nor from another package: a `@test` is never `@pub`.
+    let root = packages(
+        "public",
+        &[
+            (
+                "Dep",
+                &[],
+                &[(
+                    "Lib.mw",
+                    "use Std.Random (Entropy, secureToken)\n\n\
+                     @pub @test fun weak (u : ()) : String =\n  \
+                     handle secureToken 2 with { secureBytes n k -> k #[1, 2], return x -> x }\n",
+                )],
+            ),
+            ("App", &["Dep"], &[("Main.mw", APP)]),
+        ],
+    );
+    let (ok, err) = meadow("build", &package_dir(&root, "App"));
+    assert!(!ok, "the build went on: {err}");
+    assert!(
+        err.contains("a `@test` cannot be `@pub`: nothing outside its package may call a test"),
+        "{err}"
+    );
+    // A test, or code only a test build has, may name one.
+    let root = packages(
+        "fine",
+        &[(
+            "App",
+            &[],
+            &[(
+                "Main.mw",
+                "use Std.Random (Entropy, secureToken)\nuse Std.Test (assertEq)\n\n\
+                 @test fun answering u = \\bytes act -> handle act () with { secureBytes n k -> k bytes, return x -> x }\n\n\
+                 @cfg(test)\n\
+                 fun two (u : ()) : String = answering () #[2] (\\v -> secureToken 1)\n\n\
+                 @test fun usesIt () = assertEq (answering () #[1] (\\v -> secureToken 1)) \"01\" \"one\"\n\n\
+                 @test fun usesTwo () = assertEq (two ()) \"02\" \"two\"\n\n\
+                 fun main () = println \"main\"\n",
+            )],
+        )],
+    );
+    let (ok, err) = meadow("test", &package_dir(&root, "App"));
+    assert!(ok, "{err}");
+    assert!(!err.contains("Entropy") && !err.contains("@test"), "{err}");
+}
+
+/// A member of the workspace of the package being built is code its author
+/// has in hand: its handler is a warning, as the package's own is.
+#[test]
+fn a_member_of_the_workspace_built_is_warned_of() {
+    let root = packages(
+        "workspace",
+        &[
+            ("Dep", &[], &[("Lib.mw", &weak_lib(""))]),
+            ("App", &["Dep"], &[("Main.mw", APP)]),
+        ],
+    );
+    std::fs::write(
+        root.join("Meadow.toml"),
+        "[workspace]\nmembers = [\"App\", \"Dep\"]\n",
+    )
+    .unwrap();
+    let (ok, err) = meadow("build", &package_dir(&root, "App"));
+    assert!(ok, "{err}");
+    assert!(err.contains("Warning:") && err.contains(SAID), "{err}");
+    assert!(!err.contains(DEP_SAID), "{err}");
 }
 
 /// The effect is known by what it is: an effect of the package's own with an
