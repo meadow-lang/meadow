@@ -34,7 +34,7 @@
 use crate::ctx::Ctx;
 use crate::heap::{self, Word};
 use meadow_rt::desc;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -422,10 +422,11 @@ fn scan_from(snap: &Snapshot, v: Word, from: usize, gray: &mut Vec<Word>) {
         } else {
             ((load(v, 2 + i / 16) >> (4 * (i % 16))) & 15) as i64
         };
-        // A frame built as a closure carries its reuse token as an `Int`:
-        // see "Tokens" in the design.
-        let follow = d == desc::REF || d == desc::ANY || (kind == heap::CLOSURE && d == desc::INT);
-        if !follow {
+        // An `Int` is not followed, a closure's either: no closure carries
+        // a reuse token, since a frame built as one gives its token back
+        // first (`meadow_llvm::emit`'s `materialize`; "Tokens" in the
+        // design).
+        if d != desc::REF && d != desc::ANY {
             continue;
         }
         let x = load(v, first + i);
@@ -616,9 +617,6 @@ struct Sweep {
     step: Step,
     /// The garbage found so far: unmarked blocks of the snapshot.
     doomed: Vec<Word>,
-    /// Of those, the reuse tokens only garbage frames hold: freed as memory,
-    /// their fields long gone.
-    tokens: HashSet<Word>,
     /// Garbage freed, its memory held until the sweep is through: an address
     /// one garbage block names is not handed out while another may name it.
     held: Vec<(*mut Word, usize)>,
@@ -745,7 +743,7 @@ pub extern "C" fn meadow_satb_reuse(c: *mut Ctx, token: Word) {
     ) {
         for i in 0..heap::len(token).min(heap::CLASSES) {
             let d = heap::field_desc(token, i);
-            if d == desc::REF || d == desc::ANY || (kind == heap::CLOSURE && d == desc::INT) {
+            if d == desc::REF || d == desc::ANY {
                 let x = heap::field(token, i);
                 if heap::is_block(x) {
                     h.trace.satb.push(x);
@@ -1079,7 +1077,6 @@ fn finish(c: *mut Ctx) {
             large: 0,
         },
         doomed: Vec::new(),
-        tokens: HashSet::new(),
         held,
         kept: 0,
     }));
@@ -1124,14 +1121,6 @@ fn sweep(c: *mut Ctx, words: usize, blocks: usize) -> bool {
                         continue;
                     }
                     s.doomed.push(v);
-                    if heap::kind(v) == heap::CLOSURE {
-                        for i in 0..heap::len(v) {
-                            let x = heap::field(v, i);
-                            if heap::field_desc(v, i) == desc::INT && snap.unmarked(x) {
-                                s.tokens.insert(x);
-                            }
-                        }
-                    }
                 }
                 word += 1;
                 left -= 1;
@@ -1180,23 +1169,14 @@ fn sweep(c: *mut Ctx, words: usize, blocks: usize) -> bool {
 /// up its references to what is live -- the rest of its garbage goes with it
 /// in this sweep -- and hold its memory until the sweep is through.
 fn free_garbage(c: *mut Ctx, snap: &Snapshot, v: Word) {
-    // Safety: the running thread's heap, borrowed for this test alone.
-    let token = unsafe {
-        match &(*c).heap.trace.phase {
-            Phase::Sweeping(s) => s.tokens.contains(&v),
-            _ => false,
-        }
-    };
     let words = heap::size(v);
-    if !token {
-        heap::finalize(v);
-        let kind = heap::kind(v);
-        if kind != heap::STRING && kind != heap::BIGINT {
-            for i in 0..heap::len(v) {
-                let x = heap::field(v, i);
-                if heap::field_desc(v, i) == desc::REF && heap::is_block(x) && !snap.unmarked(x) {
-                    heap::erase(x, desc::REF);
-                }
+    heap::finalize(v);
+    let kind = heap::kind(v);
+    if kind != heap::STRING && kind != heap::BIGINT {
+        for i in 0..heap::len(v) {
+            let x = heap::field(v, i);
+            if heap::field_desc(v, i) == desc::REF && heap::is_block(x) && !snap.unmarked(x) {
+                heap::erase(x, desc::REF);
             }
         }
     }

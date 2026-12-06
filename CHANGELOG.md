@@ -26,6 +26,10 @@ last release is under _Unreleased_.
 
 ### Changed
 
+- `Std.Json` refuses a vertical tab and a form feed between tokens, which it
+  took for white space: `"\f[1]"` parsed, and is now `Err`. RFC 8259's white
+  space is a space, a tab, a line feed and a carriage return; see _Fixed_.
+
 - `meadow` is MeadowBoot, the compiler written in Meadow, on Linux, macOS and
   x86-64 Windows. It is what the language is to be built with, and it has
   passed the same differential tests as the Rust compiler, built itself to
@@ -638,6 +642,51 @@ last release is under _Unreleased_.
   ```
 
 ### Fixed
+
+- A program built for Silo no longer crashes after a handler's clause drops
+  its continuation when a reuse token was riding in the continuation of a
+  `handle`. A Trellis server stacking `recover` and `logRequests` (or
+  `timing`) around a router segfaulted right after it answered a request
+  whose handler raised, and refused every connection after. The block a
+  `match` took apart was kept as a reuse token for a constructor built after
+  a `handle` -- `Answered (halting h req)`, the router's -- so the token went
+  into the `handle`'s continuation, which `meadow_enter` holds as an object.
+  A clause that never resumes drops that object, and erasing it gave up what
+  it held but could not see the token among them, an uncounted block whose
+  fields were gone. The trace a thread runs as it ends then swept the token
+  as garbage and gave up its fields again, which had long been freed: a
+  write through a freed block, a crash or a corrupted heap depending on what
+  had reused it, and why some stacks seemed to be spared. A frame built as
+  an object now gives its token back as it is built, and carries none. It
+  showed in what MeadowBoot builds, where `halting`'s `handle` is inlined
+  into the route; a `handle` written in place does the same in a debug
+  build by `meadow-rust`.
+
+- `Std.Json` renders a value, and reads text, nested to any depth in the
+  room the value takes. `render` was a call per level of nesting, and on
+  Silo two million levels overflowed a thread's stack of 256 MiB; it keeps
+  what is still to write in a list of its own now. The scanner `parse` tries
+  first is a loop with the arrays and objects it is inside in a list, too.
+  Text that is not JSON was handed to the grammar, which goes down a level a
+  few calls at a time, so half a million unclosed `[` overflowed the stack
+  where Glade answered `Err`. Text the scanner stops on whose brackets,
+  counted outside strings over the whole text, nest more than 10,000 deep
+  is refused there, `at offset N: not JSON, and nested more than 10000
+  deep, where only JSON is read`, and the grammar still explains what is
+  wrong with anything shallower. `renderIndented` is a loop too, and writes
+  each line's indent as a piece of its own: each level joined the text of
+  the levels inside it, so its time grew with the depth times the text, and
+  a value two thousand deep took half a minute. Letting go of a deep value
+  was already a step at a time.
+
+- `Std.Json` takes only RFC 8259's white space -- a space, a tab, a line
+  feed and a carriage return. The grammar took a vertical tab and a form
+  feed as well (`Std.Char.isSpace`), and the scanner, which does not, handed
+  text with one to the grammar: a megabyte with one vertical tab in it was
+  parsed a character at a time, over five seconds where the scanner takes
+  under one, and accepted. Both refuse them now, and the scanner says so
+  where it meets one, at once: `at offset N: unexpected vertical tab: JSON's
+  white space is a space, a tab, a line feed or a carriage return`.
 
 - `Std.Http` reads a message in time in step with its length. It grew what
   it had read by copying it whole for every piece that came, in the head,

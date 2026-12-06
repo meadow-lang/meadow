@@ -2021,6 +2021,72 @@ fn a_program_with_threads_gives_abandoned_frames_up() {
     assert_eq!(run_o1("abandoned_threaded_o1", &src), "-200");
 }
 
+/// `Yes`'s block, taken apart, is a reuse token for `Answered`, built after
+/// the `handle` -- so the token went into the `handle`'s continuation, which
+/// `meadow_enter` holds as an object. When `raise` was answered by a clause
+/// that never resumes, that object was erased without being entered, and the
+/// token in it was never freed: a block whose field, the tuple, had long
+/// been freed. A trace -- at a thread's end, or the leak check's at exit --
+/// then swept it as garbage and gave the freed tuple up again, and a Trellis
+/// server built for Silo crashed after answering a request whose handler
+/// raised under `recover`.
+const TOKEN_IN_HANDLE: &str = "effect Halt { halt : Int -> () }
+     data Fit = No | Yes (Int, Int)
+     use Fit.*
+     data Outcome = Missed | Answered Int
+     use Outcome.*
+     fun fit (n : Int) : Fit = if n > 100 then No else Yes (n, n + 1)
+     fun route (req : Int) : Outcome ! { Raise | e } =
+       match fit req with
+       | No -> Missed
+       | Yes (got, _) -> Answered (handle raise (req + got) with { halt r k -> r })
+     fun once (i : Int) = catching (\\() -> match route i with | Missed -> 0 | Answered x -> x)
+";
+
+/// Run `src` as [`run_mode`] does, at both levels -- a debug build's `O1`
+/// is where the token went into the continuation -- traced under the poison,
+/// and with trial deletion, where nothing sweeps what is left; and check that
+/// it answers `want` and leaves nothing.
+#[track_caller]
+fn token_given_back(name: &str, src: &str, want: &str) {
+    use meadow_core::OptLevel::{O1, O2};
+    for (opt, level) in [(O1, "o1"), (O2, "o2")] {
+        // Poisoned, a freed block given up again faults where it is followed.
+        let (got, stderr) = run_mode_at(
+            &format!("{name}_{level}"),
+            src,
+            Cycles::Tracing,
+            &[("MEADOW_SILO_POISON", "ptr")],
+            opt,
+        );
+        assert_eq!(got, want, "{level}");
+        poison_clean(&stderr);
+        assert_eq!(live_at_exit(&stderr), 0, "{level}: {stderr}");
+        let (got, stderr) = run_mode_at(&format!("{name}_{level}"), src, Cycles::Trial, &[], opt);
+        assert_eq!(got, want, "{level}");
+        assert_eq!(live_at_exit(&stderr), 0, "{level}: {stderr}");
+    }
+}
+
+#[test]
+fn a_handle_continuation_dropped_unentered_gives_its_reuse_token_back() {
+    let src = format!("{HOLDING}{TOKEN_IN_HANDLE}def result = loop 50 0");
+    token_given_back("token_in_handle", &src, "-2550");
+}
+
+#[test]
+fn a_thread_that_dropped_a_handle_continuation_ends_cleanly() {
+    // The trace a thread's end runs is what swept the token, as it was for
+    // each connection of the server.
+    let src = format!(
+        "{HOLDING}{TOKEN_IN_HANDLE}def result =\n\
+         \x20 let t = threadSpawn (\\() -> loop 50 0) in\n\
+         \x20 let here = loop 50 0 in\n\
+         \x20 here + threadAwait t"
+    );
+    token_given_back("token_in_handle_threaded", &src, "-5100");
+}
+
 // --- calls wider than the registers --------------------------------------------
 //
 // Arguments past the tenth go through a spill area: once a fixed 256 words,
@@ -2145,8 +2211,20 @@ use meadow_llvm::Cycles;
 /// threads, and not checked for leaks: the callers say what they expect.
 #[track_caller]
 fn run_mode(name: &str, src: &str, how: Cycles, env: &[(&str, &str)]) -> (String, String) {
+    run_mode_at(name, src, how, env, meadow_core::OptLevel::O2)
+}
+
+/// [`run_mode`], lowered at `opt`.
+#[track_caller]
+fn run_mode_at(
+    name: &str,
+    src: &str,
+    how: Cycles,
+    env: &[(&str, &str)],
+    opt: meadow_core::OptLevel,
+) -> (String, String) {
     let prog = program(src);
-    let lowered = meadow_seq::lower_program(&prog, meadow_core::OptLevel::O2);
+    let lowered = meadow_seq::lower_program(&prog, opt);
     assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
     let units = meadow_llvm::with_cycles(how, || {
         meadow_llvm::compile_split(&lowered.program, usize::MAX, meadow_llvm::CallConv::host())
