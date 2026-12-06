@@ -1,8 +1,27 @@
 [package]
 name = "meadow-fmt"
+description = "Meadow's source formatter: the library behind `meadow fmt`, and `meadow-fmt`, the same command on its own."
 version.workspace = true
 edition.workspace = true
 
 [lib]
 name = "meadow_fmt"
 path = "src/lib.rs"
+
+# `meadow fmt` on its own, published by every release beside `meadow`
+# (`.github/workflows/release.yml`) for `meadowup install meadow-fmt`.
+[[bin]]
+name = "meadow-fmt"
+path = "src/main.rs"
+
+# The lexer, and not the compiler: a file whose lines are cut is checked to
+# lex to the same tokens it did (`files.rs`), and that is all the formatter
+# needs of the front end. It keeps the binary a small fraction of `meadow`.
+[dependencies]
+meadow-lexer.workspace = true
+meadow-source.workspace = true
+clap = { version = "4.6.1", features = ["derive"] }
+
+[dev-dependencies]
+# Scratch directories that are removed when a test is over, failed or not.
+meadow-scratch.workspace = true
