@@ -473,6 +473,30 @@ fn entropy_is_known_by_what_it_is_not_how_it_is_spelled() {
     assert!(!err.contains("Lib.mw"), "{err}");
 }
 
+/// A dependency that declares an operation `secureBytes` of its own and
+/// brings in the standard library's too: a clause of it could be either, and
+/// is refused -- never taken for the one that is not `Entropy`.
+#[test]
+fn a_clause_of_an_operation_two_effects_have_is_refused() {
+    let dep = "use Std.Random (Entropy, secureToken)\n\n\
+     effect Fake {\n  secureBytes : Int -> #[UInt8],\n}\n\n\
+     @pub fun weak (u : ()) : String =\n  \
+     handle secureToken 2 with { secureBytes n k -> k #[1, 2], return x -> x }\n";
+    let root = packages(
+        "crowded",
+        &[
+            ("Dep", &[], &[("Lib.mw", dep)]),
+            ("App", &["Dep"], &[("Main.mw", APP)]),
+        ],
+    );
+    let (ok, err) = meadow("build", &package_dir(&root, "App"));
+    assert!(!ok, "the build went on: {err}");
+    assert!(
+        err.contains("`secureBytes` is an operation of more than one effect in scope"),
+        "{err}"
+    );
+}
+
 /// The standard library declares `Entropy` and handles it for its own
 /// tests: building anything with it says nothing of that.
 #[test]

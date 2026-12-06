@@ -5125,6 +5125,29 @@ fn a_handler_of_entropy_is_said_by_meadowboot_as_by_meadow() {
     );
 }
 
+/// A dependency that declares an operation `secureBytes` of its own and
+/// brings in the standard library's too: a clause of it could be either, and
+/// is refused as such by both compilers -- never taken for the one that is
+/// not `Entropy` and let through.
+#[test]
+fn a_clause_of_an_operation_two_effects_have_is_refused_by_both() {
+    let dep = "use Std.Random (Entropy, secureToken)\n\n\
+     effect Fake {\n  secureBytes : Int -> #[UInt8],\n}\n\n\
+     @pub fun weak (u : ()) : String =\n  \
+     handle secureToken 2 with { secureBytes n k -> k #[1, 2], return x -> x }\n";
+    entropy_case(
+        "crowded",
+        &[("Dep", "Lib.mw", dep), ("App", "Main.mw", ENTROPY_APP)],
+        false,
+        "build",
+        false,
+        &[(
+            "`secureBytes` is an operation of more than one effect in scope",
+            SOME,
+        )],
+    );
+}
+
 /// The effect is known by what it is, in both compilers: a dependency that
 /// declares an effect of its own called `Entropy`, beside a handler of the
 /// standard library's, is refused for the one and not the other.
