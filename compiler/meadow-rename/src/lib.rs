@@ -1420,11 +1420,11 @@ impl Resolver {
 
     /// The effect a handler clause for the operation `opname` answers, by
     /// canonical name. The effect of the operation of that name in scope, if
-    /// there is one: the module's own, or one it brought in with `use` -- or,
-    /// failing those, one the prelude brings. An ordinary value of the name,
-    /// a parameter or a `let`, hides none of them: a clause names an
-    /// operation. Otherwise the one effect among those the package's
-    /// dependencies declare that has an operation of that name. Two or more
+    /// there is one: the module's own, or one it brought in with `use`. An
+    /// ordinary value of the name, a parameter or a `let`, hides none of
+    /// them: a clause names an operation. Otherwise the one effect among
+    /// those the package's dependencies declare that has an operation of
+    /// that name, the prelude's operations among them. Two or more
     /// effects at either step is an error rather than a guess, and none at
     /// all an unknown operation; either way the clause answers no effect,
     /// and the build stops here rather than in the back end.
@@ -1443,10 +1443,10 @@ impl Resolver {
             }
             found
         };
-        let mut found = in_scope(&self.scope[base..]);
-        if found.is_empty() {
-            found = in_scope(&self.scope[..base]);
-        }
+        let found = in_scope(&self.scope[base..]);
+        // The prelude's operations count with the dependencies', not with
+        // what the module names itself.
+        let prelude = in_scope(&self.scope[..base]);
         match found.len() {
             1 => return found[0],
             0 => {}
@@ -1463,7 +1463,12 @@ impl Resolver {
                 return InternedString::default();
             }
         }
-        let known = self.dep_effects.get(&opname).cloned().unwrap_or_default();
+        let mut known = self.dep_effects.get(&opname).cloned().unwrap_or_default();
+        for effect in prelude {
+            if !known.contains(&effect) {
+                known.push(effect);
+            }
+        }
         match known.len() {
             1 => known[0],
             0 => {

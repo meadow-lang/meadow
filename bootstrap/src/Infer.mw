@@ -1443,7 +1443,14 @@ fun handleParts (cx : Cx s) (src : HirArena) out body (arms : [HirHArm]) (ret : 
       (\w h ->
         match armChoice i src h with
         | Err why ->
-            (let u = stSetRef i.undecided True in reportAtName cx src (hirHArmOp src h) why)
+            (let opName = hirNameText src (hirHArmOp src h) in
+             let meant =
+               V.filter
+                 (\kv -> V.any (\(o : EffOp) -> o.name == opName) (opsOf (snd kv)))
+                 (H.toVec (stGetRef i.effects))
+             in
+             let u = stSetRef i.undecided (V.append (stGetRef i.undecided) (V.map fst meant)) in
+             reportAtName cx src (hirHArmOp src h) why)
         | Ok _ -> ())
       ()
       arms
@@ -1545,11 +1552,10 @@ fun armChoice (i : Inf s) (a : HirArena) (h : HirHArm) : Result String String ! 
   let op = hirNameText a (hirHArmOp a h) in
   let effects = H.toVec (stGetRef i.effects) in
   let having = V.filter (\kv -> V.any (\(o : EffOp) -> o.name == op) (opsOf (snd kv))) effects in
-  let ref = hirRefId a (hirHArmOpRef a h) in
   -- Every operation of the name in scope (`Rename.opsNamed`), and the
-  -- effects they are of: one of them is the clause's, two are too many.
-  let alts = hirRefAlts a (hirHArmOpRef a h) in
-  let refs = if V.isEmpty alts then [ref] else alts in
+  -- effects they are of: one of them is the clause's, two are too many. The
+  -- prelude's count with the dependencies', which they are among.
+  let refs = hirRefAlts a (hirHArmOpRef a h) in
   let performing =
     \r -> if M.isNone (opOwner i r) then None else M.andThen performedBy (schemeOf i r)
   in
@@ -3106,9 +3112,10 @@ fun fits (i : Inf s) (a : Type) (b : Type) : Bool ! { St s | e } =
 -- Whether `main` performs nothing but what the runtime answers; what nobody
 -- would answer is said.
 fun unanswered (i : Inf s) (eff : Type) : Bool ! { St s | e } =
-  let names = V.filter (\l -> not (V.elem l runtimeEffects)) (V.map fst (labelsOf eff)) in
-  if V.isEmpty names then True
-  else if stGetRef i.undecided then False
+  let all = V.filter (\l -> not (V.elem l runtimeEffects)) (V.map fst (labelsOf eff)) in
+  let names = V.filter (\l -> not (V.elem l (stGetRef i.undecided))) all in
+  if V.isEmpty all then True
+  else if V.isEmpty names then False
   else
     (let r =
        report
@@ -3178,7 +3185,7 @@ fun newInf (r : Renamed) : Inf s ! { St s | e } =
     recordFields = stNewRef H.empty,
     effects = stNewRef H.empty,
     depOps = stNewRef [],
-    undecided = stNewRef False,
+    undecided = stNewRef [],
     curEffect = stNewRef RowEmpty,
     annTyvars = stNewRef H.empty,
     aliases = stNewRef H.empty,

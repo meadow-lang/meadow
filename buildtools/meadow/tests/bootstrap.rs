@@ -2742,11 +2742,13 @@ fn the_impls_of_two_packages_that_do_not_know_each_other_are_told_apart() {
 /// on itself.
 ///
 /// A parameter or a `let` of the operation's name hides nothing from the
-/// clause, which names an operation. Where two dependencies each declare an
-/// effect with the operation and the module brings in neither, where it
-/// brings in both, or where no dependency declares one, both compilers
-/// refuse the clause, saying why, rather than pick one or leave it to the
-/// back end.
+/// clause, which names an operation. The prelude's operations, `exit` among
+/// them, count with the dependencies': one is the clause's where nothing
+/// else has the name, and is no nearer than a dependency's that does. Where
+/// two dependencies each declare an effect with the operation and the
+/// module brings in neither, where it brings in both, or where no
+/// dependency declares one, both compilers refuse the clause, saying why,
+/// rather than pick one or leave it to the back end.
 #[test]
 fn a_handler_catches_an_effect_another_package_exports_again() {
     let root = meadow_scratch::scratch!("meadowboot-reexported-{}", std::process::id());
@@ -2949,6 +2951,62 @@ fn a_handler_catches_an_effect_another_package_exports_again() {
     // one of the name too.
     let own = "@pub effect Ask {\n  ask : Int -> Int,\n}\n\n\
                fun twice (n : Int) : Int ! { Ask | e } = ask n + ask (n + 1)\n\n";
+    // A dependency's operation of a name the prelude's operations have too.
+    package(
+        "Uy",
+        "",
+        "Lib.mw",
+        "@pub effect Quit {\n  exit : Int -> Int,\n}\n\n\
+         @pub fun quitTwice (n : Int) : Int ! { Quit | e } = exit n + exit (n + 1)\n",
+    );
+    // A clause for it where the module brings in neither, nested in one
+    // where the module brings in the dependency's: the prelude's is no
+    // nearer than the dependency's, and the inner clause is refused rather
+    // than quietly answering `Std.Process`'s.
+    let silent = package(
+        "Silent",
+        "\n[dependencies]\nUy = { path = \"../Uy\" }\n",
+        "Main.mw",
+        "mod Inner\n\nuse Uy (exit)\nuse Silent.Inner (inner)\n\n\
+         fun main () = println (show (handle inner () with { exit n k -> k n }))\n",
+    );
+    module(
+        &silent,
+        "Inner.mw",
+        "use Uy (quitTwice)\n\n\
+         @pub fun inner () : Int = handle quitTwice 1 with { exit n k -> k (n * 10) }\n",
+    );
+    let quits = package(
+        "Quits",
+        "\n[dependencies]\nUy = { path = \"../Uy\" }\n",
+        "Main.mw",
+        "use Uy (quitTwice)\n\n\
+         fun main () = println (show (handle quitTwice 1 with { exit n k -> k (n * 10) }))\n",
+    );
+    // With no dependency's `exit`, the prelude's is the clause's.
+    let prelude_only = package(
+        "PreludeOnly",
+        "",
+        "Main.mw",
+        "fun main () = println (handle (let u = exit 3 in \"went on\") with \
+         { exit n k -> \"caught ${show n}\" })\n",
+    );
+    let ((rust_code, rust), (boot_code, boot)) = both_say(&[
+        "run".as_ref(),
+        "--offline".as_ref(),
+        prelude_only.as_os_str(),
+    ]);
+    let tail = |s: &str| s.lines().last().unwrap_or_default().to_string();
+    assert_eq!(
+        (rust_code, tail(&rust)),
+        (Some(0), "caught 3".to_string()),
+        "meadow run:\n{rust}"
+    );
+    assert_eq!(
+        (boot_code, tail(&boot)),
+        (rust_code, tail(&rust)),
+        "MeadowBoot run:\n{boot}"
+    );
     let shadowed = [
         package(
             "ShadowOwn",
@@ -2976,6 +3034,15 @@ fn a_handler_catches_an_effect_another_package_exports_again() {
              fun f (ask : Int) = handle twiceAx ask with { ask n k -> k (n * 10) }\n\n\
              fun main () = println (show (f 1))\n",
         ),
+        // A dependency's `exit`, brought in: the prelude's `Std.Process` one
+        // is not in the way.
+        package(
+            "QuitsUse",
+            "\n[dependencies]\nUy = { path = \"../Uy\" }\n",
+            "Main.mw",
+            "use Uy (exit, quitTwice)\n\n\
+             fun main () = println (show (handle quitTwice 1 with { exit n k -> k (n * 10) }))\n",
+        ),
     ];
     for dir in &shadowed {
         let ((rust_code, rust), (boot_code, boot)) =
@@ -3002,6 +3069,16 @@ fn a_handler_catches_an_effect_another_package_exports_again() {
             &crowded,
             "`ask` is an operation of more than one effect in scope, `Ax.Ask` and `Bx.Ask`: \
              bring in only the one meant",
+        ),
+        (
+            &silent,
+            "`exit` is an operation of more than one effect, `Process` and `Uy.Quit`: \
+             bring the one meant into scope with `use`",
+        ),
+        (
+            &quits,
+            "`exit` is an operation of more than one effect, `Process` and `Uy.Quit`: \
+             bring the one meant into scope with `use`",
         ),
         (
             &own_and_used,
