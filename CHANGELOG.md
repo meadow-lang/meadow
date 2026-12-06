@@ -322,7 +322,11 @@ last release is under _Unreleased_.
   repository that is not a Meadow package, and an unreachable network are
   each reported, and the session goes on. `MEADOW_REPL_FETCH=0` turns
   fetching off. Fetched code is compiled and its macros run, which is why
-  only that organisation is trusted. Two REPLs that share the scratch
+  only that organisation is looked in; a fetched package's own dependencies
+  come from whatever URLs its manifest names, with the user's git
+  credentials, trusted because the organisation vouches for its packages.
+  Git is never allowed to ask for a password or a passphrase, and gives up
+  on a stalled transfer. Two REPLs that share the scratch
   package take turns changing it, its manifest is written whole, and
   `Meadow.lock` is now written whole by every build. On Unix, a scratch
   package that is a link, or that another user owns, is refused.

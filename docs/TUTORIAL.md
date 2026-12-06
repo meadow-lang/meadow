@@ -194,8 +194,12 @@ only into its scratch package, wherever it is started.
 
 Fetching a package means compiling its code, and a package's macros run while
 it compiles. That is why only the organisation that maintains Meadow is
-trusted this way. `MEADOW_REPL_FETCH=0` turns fetching off; the REPL then
-says that a package is missing rather than fetching it.
+trusted this way. The packages a fetched package depends on are another
+matter: they come from whatever URLs its `Meadow.toml` names, fetched with
+your git credentials as any build's dependencies are, and are trusted
+because the organisation vouches for the packages it publishes, not because
+the REPL checks where they are. `MEADOW_REPL_FETCH=0` turns fetching off;
+the REPL then says that a package is missing rather than fetching it.
 
 Tab completes names, and knows whether the cursor wants a value, a type or a `use`
 path. For multi-line entries, an unfinished line (open bracket, dangling operator,

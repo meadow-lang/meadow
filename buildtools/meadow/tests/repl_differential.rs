@@ -881,6 +881,9 @@ fn meadowboot_s_prompt_answers_as_meadow_repl_answers() {
             .env("TEMP", &tmp)
             .env("TMP", &tmp)
             .env("TMPDIR", &tmp)
+            // No session fetches a package: a `use` of one that is not
+            // there is the compiler's to answer, as it is the Rust prompt's.
+            .env("MEADOW_REPL_FETCH", "0")
             .env_remove("MEADOWBOOT_EXPANSIONS");
         let boot = printed(c, &input, &scratch.join(name).join("meadowboot"));
         let (Some(rust), Some(boot)) = (rust, boot) else {

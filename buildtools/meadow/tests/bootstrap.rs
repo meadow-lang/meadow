@@ -6366,7 +6366,9 @@ impl ColdPrompt {
             .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
             .env("MEADOW", meadow())
             .env_remove("MEADOWBOOT_EXPANSIONS")
-            .env_remove("MEADOW_REPL_FETCH")
+            // Nothing is fetched unless a test asks: a `use` of a package
+            // that is not there must never reach the network.
+            .env("MEADOW_REPL_FETCH", "0")
             .env_remove("MEADOWBOOT_TEST_ORG_DIR")
             .env("TEMP", tmp)
             .env("TMP", tmp)
@@ -6411,6 +6413,31 @@ impl ColdPrompt {
         let _ = self.child.kill();
         let _ = self.child.wait();
         panic!("{why}\noutput: {:?}", String::from_utf8_lossy(&self.said));
+    }
+
+    /// `line` typed, the input left open for more.
+    fn type_line(&mut self, line: &[u8]) {
+        use std::io::Write;
+        let written = match self.child.stdin.as_mut() {
+            Some(stdin) => stdin.write_all(line).and_then(|()| stdin.flush()),
+            None => Ok(()),
+        };
+        if let Err(e) = written {
+            self.fail(format!("the input was not taken: {e}"));
+        }
+    }
+
+    /// What it writes, up to the first `needle` in it.
+    fn wait_for(&mut self, needle: &str) {
+        while !String::from_utf8_lossy(&self.said).contains(needle) {
+            let left = self
+                .deadline
+                .saturating_duration_since(std::time::Instant::now());
+            match self.out.recv_timeout(left) {
+                Ok(bytes) => self.said.extend(bytes),
+                Err(_) => self.fail(format!("no {needle:?}")),
+            }
+        }
     }
 
     /// What it writes, up to the banner's last line, which names `:help`.
@@ -6647,6 +6674,24 @@ fn meadowboot_s_prompt_fetches_what_an_entry_uses_from_meadow_lang() {
     );
     org_repo(
         &org,
+        "Broken",
+        &[
+            ("Meadow.toml", &org_manifest("Broken", "")),
+            ("src/Lib.mw", "@pub def broken : Int = \"not a number\"\n"),
+        ],
+        Some("v0.1.0"),
+    );
+    org_repo(
+        &org,
+        "Renamed",
+        &[
+            ("Meadow.toml", &org_manifest("Other", "")),
+            ("src/Lib.mw", "@pub def other : Int = 1\n"),
+        ],
+        Some("v0.1.0"),
+    );
+    org_repo(
+        &org,
         "NotAPackage",
         &[("README.md", "nothing to build\n")],
         None,
@@ -6655,6 +6700,7 @@ fn meadowboot_s_prompt_fetches_what_an_entry_uses_from_meadow_lang() {
     let prompt = |cwd: &Path, extra: &[(&str, &std::ffi::OsStr)], typed: &str| {
         let mut env: Vec<(&str, &std::ffi::OsStr)> = vec![
             ("MEADOW_HOME", home.as_os_str()),
+            ("MEADOW_REPL_FETCH", std::ffi::OsStr::new("1")),
             ("MEADOWBOOT_TEST_ORG_DIR", org.as_os_str()),
         ];
         env.extend_from_slice(extra);
@@ -6691,14 +6737,46 @@ fn meadowboot_s_prompt_fetches_what_an_entry_uses_from_meadow_lang() {
     assert!(lock.contains("name = \"Greet\""), "{lock}");
     let fetched = manifest();
 
+    // Two prompts at once: one started before the other fetched a package
+    // uses what that one fetched, without fetching it again, and leaves it
+    // where it is.
+    let both = vec![
+        ("MEADOW_HOME", home.as_os_str()),
+        ("MEADOWBOOT_TEST_ORG_DIR", org.as_os_str()),
+        ("MEADOW_REPL_FETCH", std::ffi::OsStr::new("1")),
+    ];
+    let mut first_prompt = ColdPrompt::started_in(&tmp, &tmp, &both);
+    first_prompt.type_line(b"1 + 1\n");
+    first_prompt.wait_for("= 2");
+    let (_, err) = prompt(&tmp, &[], "use Greet\n:q\n");
+    assert!(err.contains("fetching Greet 0.1.0"), "{err:?}");
+    assert!(manifest().contains("Greet = {"), "{}", manifest());
+    let (ended, out, err) = first_prompt.typed(b"use Greet\ngreet \"b\"\n:deps\n:drop Greet\n:q\n");
+    assert!(ended.success(), "{ended:?}\n{out}\n{err}");
+    assert!(out.contains("hello, b"), "{out:?}\n{err:?}");
+    assert!(!err.contains("fetching Greet"), "{err:?}");
+    assert!(!err.contains("another name"), "{err:?}");
+    assert!(out.contains("(dropped Greet)"), "{out:?}");
+    assert_eq!(manifest(), fetched);
+
     // What is no package, or no package's name, is said so; nothing is
     // written; and the prompt goes on.
     let (out, err) = prompt(
         &tmp,
         &[],
-        "use Nope\nuse Bad'\nuse NotAPackage\n1 + 1\n:drop ../Evil\n:update Greet\n:q\n",
+        "use Nope\nuse Nope\nuse Bad'\nuse NotAPackage\nuse Broken\nuse Renamed\n1 + 1\n\
+         :drop ../Evil\n:update Greet\n:q\n",
     );
     assert!(err.contains("no package `Nope` in meadow-lang"), "{err:?}");
+    // A name found missing is not looked for again in the session.
+    assert!(
+        err.contains("looked for earlier in this session"),
+        "{err:?}"
+    );
+    // A package that does not build, and one that is named otherwise than
+    // its repository, are taken out again.
+    assert!(err.contains("the packages did not build"), "{err:?}");
+    assert!(err.contains("holds a package with another name"), "{err:?}");
     // A name the lexer takes for a module's, but no package has.
     assert!(err.contains("`Bad'` is not a name"), "{err:?}");
     assert!(
@@ -6738,8 +6816,22 @@ fn meadowboot_s_prompt_fetches_what_an_entry_uses_from_meadow_lang() {
     );
 
     // A repository with no release is pinned at its commit.
+    // A lock left by a prompt that ended without giving it back -- its
+    // process is gone -- is taken from it at once.
+    let lock = scratch.join(".packages.lock");
+    std::fs::create_dir_all(&lock).expect("a lock");
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default();
+    std::fs::write(lock.join("owner"), format!("999999999 {host}")).expect("its owner");
     let first = org_git(&org.join("Untagged"), &["rev-parse", "HEAD"]);
+    let waited = std::time::Instant::now();
     let (out, err) = prompt(&tmp, &[], "use Untagged\nanswer\n:q\n");
+    assert!(
+        waited.elapsed() < std::time::Duration::from_secs(25),
+        "a dead prompt's lock was waited for"
+    );
+    assert!(!lock.exists(), "the lock was not given back");
     assert!(
         err.contains(&format!("fetching Untagged {} from", &first[..9])),
         "{err:?}"

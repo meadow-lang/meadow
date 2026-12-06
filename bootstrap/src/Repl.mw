@@ -164,6 +164,8 @@ record Library = {
   library : Ref (Maybe (Maybe Library)),
   host : Ref (Maybe (Maybe Host)),
   kept : Ref [Kept],
+  -- The packages looked for in meadow-lang this session and not there.
+  missing : Ref [String],
   uses : Ref [String],
   engine : Ref String,
   timing : Ref Bool,
@@ -208,6 +210,7 @@ record Library = {
     library = newRef None,
     host = newRef None,
     kept = newRef [],
+    missing = newRef [],
     uses = newRef [],
     engine = newRef "jit",
     timing = newRef False,
@@ -263,7 +266,11 @@ fun loadBase (home : String) =
     let built =
       match Org.inTurn home (\() -> unitsBuilt home) with
       | Ok r -> r
-      | Err _ -> unitsBuilt home
+      | Err _ ->
+          (let w =
+             writeError
+               "meadowboot: another prompt has held ${Org.lockPath home} for half a minute; building the prompt's package without waiting for it\n"
+           in unitsBuilt home)
     in baseAt home
 
 -- The package at `home` and what it depends on built by `units`.
@@ -758,7 +765,7 @@ fun handled (s : Session) (input : String) (mode : Mode) (timed : Bool) say =
               (match fetched s wanted say with
                | Ok _ ->
                    (enteredUnit (cfgFor s) dir (V.concat [[std], depsNow s, before]) files, False)
-               | Err why -> (let w = say (Spoken.ToErr why) in (first, True)))
+               | Err (why, also) -> (let w = say (Spoken.ToErr why) in (first, not also)))
           in
           let shift = if isExpr then stringByteLength itPrefix else 0 in
           let wrong =
@@ -1275,61 +1282,100 @@ fun usedPackages (input : String) : [String] =
 -- each on a line of its own.
 fun fetched (s : Session) (wanted : [String]) say =
   match V.find (\x -> not (Org.validName x)) wanted with
-  | Just bad -> Err (notAName bad)
+  | Just bad -> Err (notAName bad, False)
   | None ->
       if not (Org.fetchOn ()) then
-        Err
-          "no package `${S.join "`, `" wanted}` in the prompt, and fetching from meadow-lang is off (`MEADOW_REPL_FETCH=0`)"
+        Err (
+          "no package `${S.join "`, `" wanted}` in the prompt, and fetching from meadow-lang is off (`MEADOW_REPL_FETCH=0`)",
+          False
+        )
       else
-        (match changed s (\text -> fetchedInto text wanted say) with
-         | Ok _ -> namedAsUsed s wanted
-         | Err why -> Err (explained wanted why))
+        -- Looked up before the scratch package is changed, and without
+        -- holding it from another prompt meanwhile; what another prompt
+        -- has fetched already is not looked up again.
+        let present = V.map (\(d : Dep) -> d.name) (fetchedDeps s) in
+        match lookedUpAll s (V.filter (\x -> not (V.elem x present)) wanted) say with
+        | Err failed -> Err failed
+        | Ok found ->
+            let added = newRef [] in
+            let edit =
+              \text ->
+                (let had = V.map (\(d : Dep) -> d.name) (Org.depsOf text) in
+                 let u =
+                   setRef
+                     added
+                     (V.concatMap (\(d : Dep) -> if V.elem d.name had then [] else [d.name]) found)
+                 in Ok (V.foldl Org.withDep text found))
+            in match changed s edit with
+               | Ok _ -> namedAsUsed s wanted (getRef added)
+               | Err why -> Err (explained wanted why, False)
 
 -- Each of `wanted`, fetched, is a package of that name: a repository whose
--- package calls itself something else -- `MeadowTorch` holds `Torch` -- is
--- one `use` cannot name, and is taken out again.
-fun namedAsUsed (s : Session) (wanted : [String]) =
+-- package calls itself something else -- `MeadowTorch` holds `Torch`, and
+-- GitHub answers for `SEMVER` with `Semver` -- is one `use` cannot name,
+-- and is taken out again, where this prompt put it in: what another
+-- prompt fetched is its own.
+fun namedAsUsed (s : Session) (wanted : [String]) (added : [String]) =
   let have = V.map (\(i : Interface) -> i.package) (depsNow s) in
   match V.find (\x -> not (V.elem x have)) wanted with
   | None -> Ok ()
   | Just x ->
-      let out = changed s (\text -> Ok (Org.withoutDep text x)) in
-      Err
-        "the repository of `${x}` in meadow-lang holds a package with another name, which `use ${x}` cannot name"
+      let out = if V.elem x added then changed s (\text -> Ok (Org.withoutDep text x)) else Ok () in
+      match V.find (\h -> S.toLower h == S.toLower x) have with
+      | Just h -> Err ("no package `${x}` in meadow-lang, but there is `${h}`: `use ${h}`", False)
+      | None ->
+          Err (
+            "the repository of `${x}` in meadow-lang holds a package with another name, which `use ${x}` cannot name",
+            False
+          )
 
 fun notAName (x : String) : String =
   "`${x}` is not a name a meadow-lang package has: a capital, then letters and digits"
 
--- The manifest `text` with each of `wanted` in it, pinned at its newest
--- release, or at its default branch's commit; or why one cannot be.
-fun fetchedInto (text : String) (wanted : [String]) say =
+-- What looking a package up found: what to pin it at; that there is no
+-- such package; or that the organisation could not be reached.
+data Lookup = Pinned Pin | Absent String | Unreached String
+
+-- Each of `names` looked up in meadow-lang, and said as it is found: what
+-- to pin each at, or why one cannot be -- with whether what the compiler
+-- said of the entry is to be said too, as it is where the network could
+-- not be reached and the name may only be mistyped. A name found missing
+-- is not looked for again in the session.
+fun lookedUpAll (s : Session) (names : [String]) say =
   V.foldl
     (\acc x ->
       match acc with
-      | Err why -> Err why
-      | Ok t ->
-          match Org.urlOf x with
-          | Err why -> Err why
-          | Ok url ->
-              match lookedUp x url with
-              | Err why -> Err why
-              | Ok pin ->
-                  let w =
-                    say (Spoken.ToErr "fetching ${x} ${Org.pinShown pin} from ${Org.shownUrl url}")
-                  in Ok (Org.withDep t (Dep { name = x, url, pin })))
-    (Ok text)
-    wanted
+      | Err failed -> Err failed
+      | Ok found ->
+          if V.elem x (getRef s.missing) then
+            Err ("no package `${x}` in meadow-lang (looked for earlier in this session)", False)
+          else
+            match Org.urlOf x with
+            | Err why -> Err (why, False)
+            | Ok url ->
+                match lookedUp x url with
+                | Lookup.Absent why ->
+                    (let u = setRef s.missing (V.pushBack (getRef s.missing) x) in Err (why, False))
+                | Lookup.Unreached why -> Err (why, True)
+                | Lookup.Pinned pin ->
+                    let w =
+                      say
+                        (Spoken.ToErr "fetching ${x} ${Org.pinShown pin} from ${Org.shownUrl url}")
+                    in Ok (V.pushBack found (Dep { name = x, url, pin })))
+    (Ok [])
+    names
 
 -- What package `x`, whose repository would be at `url`, is to be pinned at.
 fun lookedUp (x : String) (url : String) =
   match Org.remoteOf url with
   | Remote.Missing ->
-      Err "no package `${x}` in meadow-lang: there is no repository ${Org.shownUrl url}"
-  | Remote.Unreachable why -> Err "could not reach ${siteOf url} to look for `${x}`: ${why}"
+      Lookup.Absent "no package `${x}` in meadow-lang: there is no repository ${Org.shownUrl url}"
+  | Remote.Unreachable why ->
+      Lookup.Unreached "could not reach ${siteOf url} to look for `${x}`: ${why}"
   | Remote.Found refs ->
       (match Org.pinFor refs with
-       | Just pin -> Ok pin
-       | None -> Err "no package `${x}` in meadow-lang: ${Org.shownUrl url} is empty")
+       | Just pin -> Lookup.Pinned pin
+       | None -> Lookup.Absent "no package `${x}` in meadow-lang: ${Org.shownUrl url} is empty")
 
 -- The host a repository's URL is on, as the prompt says it.
 fun siteOf (url : String) : String =
@@ -1353,25 +1399,38 @@ fun explained (wanted : [String]) (why : String) : String =
 fun changed (s : Session) edit =
   let manifest = Path.join s.home "Meadow.toml" in
   let turn =
-    Org.inTurn s.home (\() ->
-      match readToString manifest with
-      | Err why -> Err "the prompt's manifest could not be read: ${why}"
-      | Ok old ->
-          match edit (Org.namedRepl old) with
-          | Err why -> Err why
-          | Ok new ->
-              if new == old then Ok ()
-              else
-                match Org.writeWhole manifest new with
-                | Err why -> Err "the prompt's manifest could not be written: ${why}"
-                | Ok _ ->
-                    match settled s with
-                    | Ok _ -> Ok ()
-                    | Err why ->
-                        (let back = Org.writeWhole manifest old in
-                         let again = settled s in
-                         Err why))
+    if not (Org.ownedHere s.home) then
+      Err
+        "the prompt's scratch package, ${s.home}, is a link or belongs to someone else, so it is not changed"
+    else
+      Org.inTurn s.home (\() ->
+        match readToString manifest with
+        | Err why -> Err "the prompt's manifest could not be read: ${why}"
+        | Ok old ->
+            match edit (Org.namedRepl old) with
+            | Err why -> Err why
+            | Ok new ->
+                -- Nothing to change; but another prompt may have changed it
+                -- since this one read what it is built with, and then the
+                -- package is built for this one too.
+                if new == old then (if builtWith s new then Ok () else settled s)
+                else
+                  match Org.writeWhole manifest new with
+                  | Err why -> Err "the prompt's manifest could not be written: ${why}"
+                  | Ok _ ->
+                      match settled s with
+                      | Ok _ -> Ok ()
+                      | Err why ->
+                          (let back = Org.writeWhole manifest old in
+                           let again = settled s in
+                           Err why))
   in match turn with | Ok r -> r | Err why -> Err why
+
+-- Whether what this prompt read of its package's build has every
+-- dependency the manifest `text` names.
+fun builtWith (s : Session) (text : String) =
+  let have = V.map (\(i : Interface) -> i.package) (depsNow s) in
+  V.all (\(d : Dep) -> V.elem d.name have) (Org.depsOf text)
 
 -- The prompt's package resolved -- what it depends on fetched, and
 -- `Meadow.lock` written, by the dependency machinery every build uses --
@@ -1388,11 +1447,25 @@ fun settled (s : Session) =
 
 -- The package at `home` resolved by the back end's `__resolve`, in a run of
 -- this program of its own, so that what it says while fetching does not
--- reach the prompt: what it could not resolve is the last thing it says.
+-- reach the prompt, and with git told never to ask for anything nor to
+-- wait on a stalled transfer (`Org.quietGit`): what it could not resolve is
+-- what it says at the margin, its progress being indented.
 fun resolvedAt (home : String) =
-  match Proc.run (Proc.currentExe ()) ["__resolve", "--as", "dis", home] with
-  | Err why -> Err "the packages could not be resolved: ${why}"
-  | Ok (code, out, err) -> if code == 0 then Ok () else Err (lastLines (out ++ "\n" ++ err) 1)
+  let command =
+    V.foldl
+      (\cmd e -> Proc.withEnv e cmd)
+      (Proc.command (Proc.currentExe ()) |> Proc.withArgs ["__resolve", "--as", "dis", home])
+      Org.quietGit
+  in match Proc.spawn command with
+     | Err why -> Err "the packages could not be resolved: ${why}"
+     | Ok (code, out, err) ->
+         if code == 0 then Ok ()
+         else
+           (let said =
+              V.filter
+                (\l -> not (S.isEmpty (S.trim l)) and not (S.startsWith " " l))
+                (S.lines (out ++ "\n" ++ err))
+            in Err (S.join "\n" (V.drop said (max 0 (V.len said - 8)))))
 
 -- The last `n` lines of `text` with anything on them.
 fun lastLines (text : String) (n : Int) : String =
@@ -1496,7 +1569,11 @@ fun lookedUpAgain (d : Dep) =
       if url != d.url then
         Err
           "${d.name} is not from meadow-lang (it is from ${Org.shownUrl d.url}), and is left as it is"
-      else lookedUp d.name url
+      else
+        match lookedUp d.name url with
+        | Lookup.Pinned pin -> Ok pin
+        | Lookup.Absent why -> Err why
+        | Lookup.Unreached why -> Err why
 
 fun samePin (a : Pin) (b : Pin) : Bool =
   match (a, b) with
