@@ -199,7 +199,14 @@ impl Lock {
         if std::fs::read_to_string(&path).is_ok_and(|had| had == text) {
             return Ok(());
         }
-        std::fs::write(path, text)
+        // Written beside it and then put in its place, so that a build reading
+        // it meanwhile -- another prompt sharing the REPL's scratch package,
+        // say -- reads the old lock or the new one, never half of either.
+        let tmp = dir.join(format!("{FILE}.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, &path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
     }
 }
 
