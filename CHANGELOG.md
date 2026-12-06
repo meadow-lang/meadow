@@ -46,9 +46,13 @@ last release is under _Unreleased_.
   program draw from the operating system. The standard library is one of
   the dependencies, and its public operations -- `get`, `put`, `throw`,
   `yield`, `fail`, `exit`, `lookup`, `define`, `now` and `sleep` among
-  them -- are among the candidates: in a package that depends on a library
-  declaring an operation of one of those names, a clause for that name is
-  ambiguous unless its module brings in the operation it means. A program
+  them -- are among the candidates, the ones the prelude puts in scope
+  (`exit`, `readToString` and the rest of `Std.Fs`'s) as much as the
+  others: the prelude's do not count as the module's own. So in a package
+  that depends on a library declaring an operation of one of those names,
+  a clause for that name is ambiguous unless its module brings in the
+  operation it means; where no library does, the clause is of the
+  standard library's, as before. A program
   whose clause two dependencies shared names the operation it meant in a
   `use`, `use Ax (ask)`, which brings it in from a dependency and from a
   sibling module alike.

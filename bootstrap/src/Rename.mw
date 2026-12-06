@@ -200,19 +200,13 @@ fun lookupValue (env : Env) (name : String) : Maybe Int =
        | Just id -> Just id
        | None -> H.lookup name env.scope.base)
 
--- The operations a handler clause naming `name` may be of: each of that
--- name the module's own declarations and its `use`s bring, or else the
--- base's. An ordinary value of the name -- a parameter, a `let`, a
--- function -- hides none of them: a clause names an operation.
+-- The operations a handler clause naming `name` is of, if any: each of that
+-- name the module's own declarations and its `use`s bring. An ordinary
+-- value of the name -- a parameter, a `let`, a function -- hides none of
+-- them: a clause names an operation. The base's, the prelude's, are not
+-- among them: they count with the dependencies' (`Infer.armChoice`).
 fun opsNamed (env : Env) (name : String) : [Int] =
-  let plain = if isMarked name then unmarked name else name in
-  let isOp = \id -> H.member id env.scope.ops in
-  let own = V.filter isOp (M.unwrapOr [] (H.lookup plain env.scope.values)) in
-  if not (V.isEmpty own) then own
-  else
-    (match H.lookup plain env.scope.base with
-     | Just id -> if isOp id then [id] else []
-     | None -> [])
+  V.filter (\id -> H.member id env.scope.ops) (M.unwrapOr [] (H.lookup name env.scope.values))
 
 -- The meanings `name` has in the module layer, its own names and its `use`s',
 -- less what is being defined.
@@ -418,11 +412,11 @@ pass! {
            op,
            opRef =
              (let found = opsNamed env (textOf out op) in
-              newHirRef
-                out
-                (nameMeta out op)
-                (V.getOr env.scope.unknown found 0)
-                (if V.len found > 1 then found else [])),
+              let base =
+                (match H.lookup (textOf out op) env.scope.base with
+                 | Just id -> if H.member id env.scope.ops then id else env.scope.unknown
+                 | None -> env.scope.unknown)
+              in newHirRef out (nameMeta out op) (V.getOr base found 0) found),
            param = p,
            resume = k,
            body = body inner
