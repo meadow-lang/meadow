@@ -310,6 +310,33 @@ last release is under _Unreleased_.
 
 ### Added
 
+- The REPL can `use` any package of the meadow-lang organisation on GitHub
+  without a project: the first time an entry names a package it does not
+  have, as in `use Semver`, it looks the repository up with
+  `git ls-remote`, says `fetching Semver 0.2.1 from
+  github.com/meadow-lang/Semver`, pins the newest release (or, with no
+  release, the default branch's commit) in its scratch package's
+  `Meadow.toml`, resolves it and what it depends on through the usual
+  dependency machinery, and runs the entry. What was fetched stays pinned in
+  that package's `Meadow.toml` and `Meadow.lock`, so later sessions reuse it
+  offline. `:deps` lists the packages, `:update [P]` moves them to their
+  newest release, and `:drop P` takes one out; both of those forget the
+  entries typed so far. Only meadow-lang is looked in, and only for a name
+  made of a capital and then letters and digits. A missing package, a
+  repository that is not a Meadow package, and an unreachable network are
+  each reported, and the session goes on. `MEADOW_REPL_FETCH=0` turns
+  fetching off. Fetched code is compiled and its macros run, which is why
+  only that organisation is looked in; a fetched package's own dependencies
+  come from whatever URLs its manifest names, with the user's git
+  credentials, trusted because the organisation vouches for its packages.
+  Git is never allowed to ask for a password, and gives up on a stalled
+  transfer; the lookup in meadow-lang also runs ssh in batch mode, while
+  the dependencies are fetched with the user's own ssh setup, as any
+  build fetches them. Two REPLs that share the scratch
+  package take turns changing it, its manifest is written whole, and
+  `Meadow.lock` is now written whole by every build. On Unix, a scratch
+  package that is a link, or that another user owns, is refused.
+
 - `meadowup` lists every tool it ships in one table, `meadowup::lang::TOOLS`:
   `meadow`, `meadowup`, `meadow-fmt`, `idyll` and `idyll-fmt`, each with its
   repository, its asset's name and its binaries. Each is installed, updated,
