@@ -676,6 +676,25 @@ last release is under _Unreleased_.
 
 ### Fixed
 
+- Glade in a debug build of `meadow` no longer slows down in step with what
+  a program keeps alive. Each time native code handed an instruction to the
+  interpreter, a debug check walked the old generation's whole block table,
+  so a program that keeps adding to what it holds ran in quadratic time:
+  reading a chunked body of 200000 one-byte chunks took 1.6 seconds where
+  100000 took 0.4, and 400000 took 7.5. How far it got depended on how many
+  blocks the collector had let the old generation reach, which is more on a
+  busy machine. This is what now and then failed `Std.Http`'s test that
+  reading takes time in step with length, under MeadowBoot in CI, which
+  reported 2163 ms for 100000 chunks against 93 ms for 20000. The check is
+  gone, since an entry is only ever written from its own block, and the
+  same bodies take 0.6, 0.3 and 1.2 seconds. Whether the old generation is
+  empty, which every allocation asks, is now a count rather than a walk of
+  the table. The test itself now compares sizes ten times apart, where
+  linear reading takes ten times as long and quadratic a hundred. It reads
+  both sizes in turn over five rounds and keeps the least of each, so noise
+  would have to stretch every round's larger read fourfold to look
+  quadratic.
+
 - A program built for Silo no longer crashes after a handler's clause drops
   its continuation when a reuse token was riding in the continuation of a
   `handle`. A Trellis server stacking `recover` and `logRequests` (or
