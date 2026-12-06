@@ -17,10 +17,11 @@ const SAYS: &str = "\n#MEADOWUP-FAKE-SAYS#";
 /// last [`SAYS`] in its own file, compiled once for every test: a copy with
 /// `SAYS` and a version written on its end is a meadowup that runs and says
 /// that version, as a release's would. Executables run with bytes added to
-/// their end, on every system.
-fn runnable() -> &'static Path {
-    static EXE: std::sync::OnceLock<(Scratch, PathBuf)> = std::sync::OnceLock::new();
-    &EXE.get_or_init(|| {
+/// their end, on every system. Its bytes are kept, and the directory it was
+/// built in taken away.
+fn runnable() -> &'static [u8] {
+    static EXE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
         let dir = scratch_dir("meadowup-runnable").unwrap();
         let source = dir.join("says.rs");
         let program = [
@@ -60,15 +61,14 @@ fn runnable() -> &'static Path {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        (dir, exe)
+        std::fs::read(&exe).unwrap()
     })
-    .1
 }
 
 /// A meadowup that runs and says `said` of its version, at `path`; `build`
 /// makes its bytes its own, as two nightlies of one version differ.
 pub(crate) fn fake_meadowup(path: &Path, said: &str, build: &str) {
-    let mut bytes = std::fs::read(runnable()).unwrap();
+    let mut bytes = runnable().to_vec();
     bytes.extend_from_slice(format!("{SAYS}{said}\n{build}").as_bytes());
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, bytes).unwrap();

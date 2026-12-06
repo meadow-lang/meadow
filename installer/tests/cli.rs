@@ -653,27 +653,31 @@ fn a_dumb_terminal_and_no_color_get_no_escapes_and_clicolor_force_does() {
 
 /// What the init script does, given `args`: its `curl` and `uname`
 /// stand-ins say this is x86-64 Linux, and the meadowup it "downloads"
-/// writes down its arguments and, asked for `help`, says `help` -- one that
-/// knows the bundle, or not (`knows_bundle`). The arguments meadowup was
-/// run with, or what the script said as it failed.
+/// is `meadowup`. The arguments meadowup was run with, or what the script
+/// said as it failed.
 #[cfg(unix)]
-fn init_with(args: &[&str], knows_bundle: bool) -> Result<Vec<String>, String> {
+fn init_with(args: &[&str], meadowup: Fake) -> Result<Vec<String>, String> {
     use std::os::unix::fs::PermissionsExt;
     let dir = meadowup::scratch_dir("meadowup-init-args").unwrap();
     let fake = dir.join("bin");
     std::fs::create_dir_all(&fake).unwrap();
-    let help = if knows_bundle {
-        "  install bundle"
-    } else {
-        "  install      put the latest Meadow on this machine"
+    let help = match meadowup {
+        Fake::KnowsBundle => "  install bundle",
+        Fake::FromBefore => "  install      put the latest Meadow on this machine",
+        Fake::Broken => "",
     };
-    let meadowup = [
-        "#!/bin/sh".to_string(),
-        format!("if [ \"$1\" = help ]; then echo '{help}'; exit 0; fi"),
-        "for a in \"$@\"; do echo \"$a\"; done > \"$OUT/args\"".to_string(),
-        String::new(),
-    ]
-    .join("\n");
+    let meadowup = match meadowup {
+        // An error page saved in its place: no program at all.
+        Fake::Broken => "<html>rate limited</html>\n".to_string(),
+        _ => [
+            "#!/bin/sh".to_string(),
+            format!("if [ \"$1\" = help ]; then echo '{help}'; exit 0; fi"),
+            "[ \"$1\" = --version ] && { echo 'meadowup 0.5.0'; exit 0; }".to_string(),
+            "for a in \"$@\"; do echo \"$a\"; done > \"$OUT/args\"".to_string(),
+            String::new(),
+        ]
+        .join("\n"),
+    };
     let curl = [
         "#!/bin/sh",
         "while [ $# -gt 0 ]; do",
@@ -721,10 +725,21 @@ fn init_with(args: &[&str], knows_bundle: bool) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// The meadowup the init script's stand-in `curl` hands it.
+#[cfg(unix)]
+enum Fake {
+    /// One that knows the bundle.
+    KnowsBundle,
+    /// One from before the bundle, as 0.4.0's is.
+    FromBefore,
+    /// Not a program that runs.
+    Broken,
+}
+
 #[cfg(unix)]
 #[test]
 fn the_init_script_installs_the_bundle_when_asked() {
-    let run = |args: &[&str]| init_with(args, true).unwrap();
+    let run = |args: &[&str]| init_with(args, Fake::KnowsBundle).unwrap();
     assert_eq!(run(&[]), ["install"]);
     assert_eq!(run(&["--bundle"]), ["install", "bundle"]);
     assert_eq!(
@@ -740,12 +755,33 @@ fn the_init_script_installs_the_bundle_when_asked() {
 #[cfg(unix)]
 #[test]
 fn the_init_script_refuses_the_bundle_with_a_meadowup_from_before_it() {
-    let said = init_with(&["--bundle"], false).unwrap_err();
+    let said = init_with(&["--bundle"], Fake::FromBefore).unwrap_err();
     assert!(
         said.contains("--bundle needs meadowup 0.5.0 or later"),
         "{said}"
     );
     assert!(said.contains("--version nightly --bundle"), "{said}");
     // Without --bundle, the older meadowup is run as it always was.
-    assert_eq!(init_with(&[], false).unwrap(), ["install"]);
+    assert_eq!(init_with(&[], Fake::FromBefore).unwrap(), ["install"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_init_script_says_when_the_meadowup_it_downloaded_does_not_run() {
+    for args in [&[][..], &["--bundle"]] {
+        let said = init_with(args, Fake::Broken).unwrap_err();
+        assert!(said.contains("does not run here"), "{said}");
+        assert!(!said.contains("0.5.0 or later"), "{said}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_init_script_refuses_a_bundles_channel_with_a_version() {
+    let said = init_with(
+        &["--bundle", "nightly", "--version", "v0.5.0"],
+        Fake::KnowsBundle,
+    )
+    .unwrap_err();
+    assert!(said.contains("give one of them"), "{said}");
 }

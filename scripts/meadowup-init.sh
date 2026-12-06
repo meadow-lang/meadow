@@ -36,6 +36,13 @@ WHAT=""
 
 main() {
     parse_args "$@"
+    # A bundle's channel and a release's tag both say which to install.
+    case "$WHAT" in
+        "bundle "*)
+            [ "$VERSION" = "latest" ] \
+                || err "--${WHAT} and --version $VERSION both say which release: give one of them"
+            ;;
+    esac
 
     target="$(detect_target)"
     asset="meadowup-$target"
@@ -56,6 +63,16 @@ main() {
        To build from source instead, clone the repository and run
        scripts/install.sh from it."
     chmod 755 "$tmp/meadowup"
+
+    # One that does not run at all -- cut short, built for another machine,
+    # or in a temporary directory that may not run programs -- is said to be
+    # that, before anything is asked of it.
+    if ! "$tmp/meadowup" --version >/dev/null 2>&1; then
+        err "the meadowup downloaded for $target does not run here.
+       The download may be cut short or for another machine, or $tmp
+       may be where programs are not allowed to run (mounted noexec):
+       set TMPDIR to a directory where they are, and run this again."
+    fi
 
     # A meadowup from before the bundle -- every release up to 0.4.0 -- would
     # read `install bundle` as a release tagged `bundle`. Its help says
@@ -110,7 +127,8 @@ Downloads meadowup and runs `meadowup install`, which installs Meadow.
                        meadow-fmt, idyll and idyll-fmt, each tool from its
                        language's release, and those not yet published
                        passed over. CHANNEL is stable (the default) or
-                       nightly; with --version, that is Meadow's release.
+                       nightly; or, in its place and not with it,
+                       --version names Meadow's release.
                        Needs meadowup 0.5.0 or later: until a stable
                        release has it, --version nightly --bundle
     --no-modify-path   do not touch your shell profiles

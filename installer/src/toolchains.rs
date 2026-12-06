@@ -681,8 +681,11 @@ pub const FIRST_WITH_TOOLCHAINS: &str = "0.5.0";
 /// What the meadowup `file` says of its version, `meadowup <version>`, run
 /// as it would be from `bin` -- copied under that name, for on Windows a
 /// program runs by the name it has -- or why it would not say so.
-fn meadowup_said(file: &Path) -> Result<String, String> {
-    let dir = crate::scratch_dir("meadowup-check")?;
+fn meadowup_said(home: &Path, file: &Path) -> Result<String, String> {
+    // In the home's scratch, where downloads go, not the system's temporary
+    // directory, which may forbid running what is in it: a `/tmp` mounted
+    // `noexec`, `%TEMP%` under AppLocker.
+    let dir = crate::scratch_in(home, "meadowup-check")?;
     let copy = dir.join(crate::up_name());
     std::fs::copy(file, &copy).map_err(|e| format!("could not copy it to run it: {e}"))?;
     toolchain::make_runnable(&copy);
@@ -1009,7 +1012,7 @@ impl<'a> Manager<'a> {
                 .download(me.repo(), &release.tag, &asset, &mut |d| {
                     say(Note::Download(d))
                 })?;
-        let said = meadowup_said(&file).map_err(|why| {
+        let said = meadowup_said(&self.home, &file).map_err(|why| {
             format!(
                 "{asset} of the {} release is not a meadowup that runs here ({why}), so it \
                  was not put in place, and the meadowup in bin is as it was",
