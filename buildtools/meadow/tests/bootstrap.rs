@@ -6732,17 +6732,33 @@ struct ColdPrompt {
 
 impl ColdPrompt {
     fn start(dir: &Path) -> ColdPrompt {
-        use std::process::Stdio;
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir).expect("a directory");
-        let mut child = plain_command(meadowboot_exe())
-            .current_dir(dir)
+        Self::started_in(dir, dir, &[])
+    }
+
+    /// The prompt started in `cwd`, its scratch directory `tmp` -- which is
+    /// left as it is, with whatever an earlier prompt built there -- and
+    /// `env` set besides.
+    fn started_in(tmp: &Path, cwd: &Path, env: &[(&str, &std::ffi::OsStr)]) -> ColdPrompt {
+        use std::process::Stdio;
+        let mut command = plain_command(meadowboot_exe());
+        command
+            .current_dir(cwd)
             .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
             .env("MEADOW", meadow())
             .env_remove("MEADOWBOOT_EXPANSIONS")
-            .env("TEMP", dir)
-            .env("TMP", dir)
-            .env("TMPDIR", dir)
+            // Nothing is fetched unless a test asks: a `use` of a package
+            // that is not there must never reach the network.
+            .env("MEADOW_REPL_FETCH", "0")
+            .env_remove("MEADOWBOOT_TEST_ORG_DIR")
+            .env("TEMP", tmp)
+            .env("TMP", tmp)
+            .env("TMPDIR", tmp);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -6779,6 +6795,31 @@ impl ColdPrompt {
         let _ = self.child.kill();
         let _ = self.child.wait();
         panic!("{why}\noutput: {:?}", String::from_utf8_lossy(&self.said));
+    }
+
+    /// `line` typed, the input left open for more.
+    fn type_line(&mut self, line: &[u8]) {
+        use std::io::Write;
+        let written = match self.child.stdin.as_mut() {
+            Some(stdin) => stdin.write_all(line).and_then(|()| stdin.flush()),
+            None => Ok(()),
+        };
+        if let Err(e) = written {
+            self.fail(format!("the input was not taken: {e}"));
+        }
+    }
+
+    /// What it writes, up to the first `needle` in it.
+    fn wait_for(&mut self, needle: &str) {
+        while !String::from_utf8_lossy(&self.said).contains(needle) {
+            let left = self
+                .deadline
+                .saturating_duration_since(std::time::Instant::now());
+            match self.out.recv_timeout(left) {
+                Ok(bytes) => self.said.extend(bytes),
+                Err(_) => self.fail(format!("no {needle:?}")),
+            }
+        }
     }
 
     /// What it writes, up to the banner's last line, which names `:help`.
@@ -6890,6 +6931,372 @@ fn meadowboot_s_prompt_finishes_its_library_s_build_when_it_ends_early() {
         "{err:?}"
     );
     assert!(prompt_std_built(&dir), "the build was not kept\n{err}");
+}
+
+/// `git` run in `dir` on `args`, as nobody in particular, with nothing of
+/// the developer's configuration that could sign or hook a commit.
+fn org_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=meadow",
+            "-c",
+            "user.email=meadow@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "init.defaultBranch=master",
+            "-c",
+            "core.hooksPath=",
+        ])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?} in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A repository `name` under the stand-in organisation `org`, holding
+/// `files`, committed -- and tagged `tag`, where there is one.
+fn org_repo(org: &Path, name: &str, files: &[(&str, &str)], tag: Option<&str>) {
+    let dir = org.join(name);
+    std::fs::create_dir_all(&dir).expect("a repository");
+    if !dir.join(".git").exists() {
+        org_git(&dir, &["init", "-q"]);
+    }
+    org_commit(&dir, files, tag);
+}
+
+/// `files` written into the repository at `dir` and committed, and the
+/// commit tagged `tag` where there is one.
+fn org_commit(dir: &Path, files: &[(&str, &str)], tag: Option<&str>) {
+    for (path, text) in files {
+        let at = dir.join(path);
+        std::fs::create_dir_all(at.parent().expect("a parent")).expect("its directory");
+        std::fs::write(at, text).expect("a file");
+    }
+    org_git(dir, &["add", "-A"]);
+    org_git(dir, &["commit", "-q", "-m", "a change"]);
+    if let Some(t) = tag {
+        org_git(dir, &["tag", t]);
+    }
+}
+
+/// A package's manifest, `name` and what it depends on.
+fn org_manifest(name: &str, deps: &str) -> String {
+    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\n{deps}")
+}
+
+/// MeadowBoot's prompt fetches a package of the meadow-lang organisation the
+/// first time an entry `use`s it -- here from local repositories standing in
+/// for the organisation, through the test-only `MEADOWBOOT_TEST_ORG_DIR`,
+/// so that nothing reaches the network. What it fetched stays in its scratch
+/// package and lock, for the next prompt to use with fetching off and the
+/// repositories gone; a package another one depends on comes with it; a
+/// name that is no package, or no package's shape, is said to be so and the
+/// prompt goes on; `:deps`, `:update` and `:drop` keep them; and a prompt
+/// started inside a project leaves the project's manifest alone.
+#[test]
+fn meadowboot_s_prompt_fetches_what_an_entry_uses_from_meadow_lang() {
+    let root = meadow_scratch::scratch!("meadowboot-prompt-org-{}", std::process::id());
+    let _ = std::fs::remove_dir_all(&root);
+    let tmp = root.join("tmp");
+    let home = root.join("home");
+    let org = root.join("org");
+    for d in [&tmp, &home, &org] {
+        std::fs::create_dir_all(d).expect("a directory");
+    }
+    std::fs::write(org.join(".meadowboot-test-org"), "").expect("the marker");
+    let org_url = org.to_string_lossy().replace('\\', "/");
+    org_repo(
+        &org,
+        "Greet",
+        &[
+            ("Meadow.toml", &org_manifest("Greet", "")),
+            (
+                "src/Lib.mw",
+                "@pub fun greet (n : String) : String = \"hello, ${n}\"\n",
+            ),
+        ],
+        Some("v0.1.0"),
+    );
+    let shout = |bang: &str| {
+        format!(
+            "use Greet (greet)\nuse Std.String as S\n\n\
+             @pub fun shout (n : String) : String = S.toUpper (greet n) ++ \"{bang}\"\n"
+        )
+    };
+    let shout_manifest = org_manifest(
+        "Shout",
+        &format!("Greet = {{ git = \"{org_url}/Greet\", version = \"0.1.0\" }}\n"),
+    );
+    org_repo(
+        &org,
+        "Shout",
+        &[("Meadow.toml", &shout_manifest), ("src/Lib.mw", &shout(""))],
+        Some("v0.1.0"),
+    );
+    org_repo(
+        &org,
+        "Untagged",
+        &[
+            ("Meadow.toml", &org_manifest("Untagged", "")),
+            ("src/Lib.mw", "@pub def answer : Int = 42\n"),
+        ],
+        None,
+    );
+    org_repo(
+        &org,
+        "Broken",
+        &[
+            ("Meadow.toml", &org_manifest("Broken", "")),
+            ("src/Lib.mw", "@pub def broken : Int = \"not a number\"\n"),
+        ],
+        Some("v0.1.0"),
+    );
+    org_repo(
+        &org,
+        "Renamed",
+        &[
+            ("Meadow.toml", &org_manifest("Other", "")),
+            ("src/Lib.mw", "@pub def other : Int = 1\n"),
+        ],
+        Some("v0.1.0"),
+    );
+    org_repo(
+        &org,
+        "NotAPackage",
+        &[("README.md", "nothing to build\n")],
+        None,
+    );
+
+    let prompt = |cwd: &Path, extra: &[(&str, &std::ffi::OsStr)], typed: &str| {
+        let mut env: Vec<(&str, &std::ffi::OsStr)> = vec![
+            ("MEADOW_HOME", home.as_os_str()),
+            ("MEADOW_REPL_FETCH", std::ffi::OsStr::new("1")),
+            ("MEADOWBOOT_TEST_ORG_DIR", org.as_os_str()),
+        ];
+        env.extend_from_slice(extra);
+        let started = std::time::Instant::now();
+        let (ended, out, err) = ColdPrompt::started_in(&tmp, cwd, &env).typed(typed.as_bytes());
+        assert!(ended.success(), "{ended:?}\n{out}\n{err}");
+        eprintln!("{typed:?}: {:.1?}", started.elapsed());
+        (out, err)
+    };
+    let scratch = tmp.join("meadowboot-repl");
+    let manifest = || std::fs::read_to_string(scratch.join("Meadow.toml")).unwrap_or_default();
+
+    // The first `use`: fetched at its newest release, with what it depends
+    // on, and said so.
+    let (out, err) = prompt(&tmp, &[], "use Shout\nshout \"meadow\"\n:deps\n:q\n");
+    assert!(
+        err.contains(&format!("fetching Shout 0.1.0 from {org_url}/Shout")),
+        "{err:?}"
+    );
+    assert!(out.contains("HELLO, MEADOW"), "{out:?}\n{err:?}");
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("Shout") && l.contains("0.1.0") && l.contains("/Shout")),
+        "{out:?}"
+    );
+    assert!(
+        manifest().contains(&format!(
+            "Shout = {{ git = \"{org_url}/Shout\", version = \"0.1.0\" }}"
+        )),
+        "{}",
+        manifest()
+    );
+    let lock = std::fs::read_to_string(scratch.join("Meadow.lock")).expect("a lock");
+    assert!(lock.contains("name = \"Greet\""), "{lock}");
+    let fetched = manifest();
+
+    // Two prompts at once: one started before the other fetched a package
+    // uses what that one fetched, without fetching it again, and leaves it
+    // where it is.
+    let both = vec![
+        ("MEADOW_HOME", home.as_os_str()),
+        ("MEADOWBOOT_TEST_ORG_DIR", org.as_os_str()),
+        ("MEADOW_REPL_FETCH", std::ffi::OsStr::new("1")),
+    ];
+    let mut first_prompt = ColdPrompt::started_in(&tmp, &tmp, &both);
+    first_prompt.type_line(b"1 + 1\n");
+    first_prompt.wait_for("= 2");
+    let (_, err) = prompt(&tmp, &[], "use Greet\n:q\n");
+    assert!(err.contains("fetching Greet 0.1.0"), "{err:?}");
+    assert!(manifest().contains("Greet = {"), "{}", manifest());
+    let (ended, out, err) = first_prompt.typed(b"use Greet\ngreet \"b\"\n:deps\n:drop Greet\n:q\n");
+    assert!(ended.success(), "{ended:?}\n{out}\n{err}");
+    assert!(out.contains("hello, b"), "{out:?}\n{err:?}");
+    assert!(!err.contains("fetching Greet"), "{err:?}");
+    assert!(!err.contains("another name"), "{err:?}");
+    assert!(out.contains("(dropped Greet)"), "{out:?}");
+    assert_eq!(manifest(), fetched);
+
+    // What is no package, or no package's name, is said so; nothing is
+    // written; and the prompt goes on.
+    let (out, err) = prompt(
+        &tmp,
+        &[],
+        "use Nope\nuse Nope\nuse Bad'\nuse NotAPackage\nuse Broken\nuse Renamed\n1 + 1\n\
+         :drop ../Evil\n:update Greet\n:q\n",
+    );
+    assert!(err.contains("no package `Nope` in meadow-lang"), "{err:?}");
+    // A name found missing is not looked for again in the session.
+    assert!(
+        err.contains("looked for earlier in this session"),
+        "{err:?}"
+    );
+    // A package that does not build, and one that is named otherwise than
+    // its repository, are taken out again.
+    assert!(err.contains("the packages did not build"), "{err:?}");
+    assert!(err.contains("holds a package with another name"), "{err:?}");
+    // A name the lexer takes for a module's, but no package has.
+    assert!(err.contains("`Bad'` is not a name"), "{err:?}");
+    assert!(
+        err.contains(
+            "no package `NotAPackage` in meadow-lang: its repository has no `Meadow.toml`"
+        ),
+        "{err:?}"
+    );
+    assert!(out.contains("= 2"), "{out:?}\n{err:?}");
+    assert!(out.contains("`../Evil` is not a name"), "{out:?}");
+    assert!(
+        out.contains("`Greet` is not one of the prompt's packages"),
+        "{out:?}"
+    );
+    assert_eq!(
+        manifest(),
+        fetched,
+        "a failed fetch left the manifest changed"
+    );
+
+    // The next prompt uses what was fetched with fetching off and the
+    // repositories gone: nothing is looked up for it.
+    let away = root.join("org-away");
+    std::fs::rename(&org, &away).expect("the repositories moved away");
+    let off = std::ffi::OsStr::new("0");
+    let (out, err) = prompt(
+        &tmp,
+        &[("MEADOW_REPL_FETCH", off)],
+        "use Shout\nshout \"again\"\nuse Untagged\n:q\n",
+    );
+    std::fs::rename(&away, &org).expect("the repositories back");
+    assert!(out.contains("HELLO, AGAIN"), "{out:?}\n{err:?}");
+    assert!(!err.contains("fetching Shout"), "{err:?}");
+    assert!(
+        err.contains("fetching from meadow-lang is off (`MEADOW_REPL_FETCH=0`)"),
+        "{err:?}"
+    );
+
+    // A repository with no release is pinned at its commit.
+    // A lock left by a prompt that ended without giving it back -- its
+    // process is gone -- is taken from it at once.
+    let lock = scratch.join(".packages.lock");
+    std::fs::create_dir_all(&lock).expect("a lock");
+    // This machine's name as the prompt has it (`Org.hostName`).
+    let host = std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|h| h.trim().to_string())
+        .or_else(|| {
+            std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .ok()
+                .map(|h| h.trim().to_string())
+        })
+        .or_else(|| {
+            Command::new("uname")
+                .arg("-n")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        })
+        .unwrap_or_default();
+    std::fs::write(lock.join("owner"), format!("999999999 {host}")).expect("its owner");
+    let first = org_git(&org.join("Untagged"), &["rev-parse", "HEAD"]);
+    let (out, err) = prompt(&tmp, &[], "use Untagged\nanswer\n:q\n");
+    assert!(
+        !err.contains("another prompt"),
+        "a dead prompt's lock was waited for: {err:?}"
+    );
+    assert!(!lock.exists(), "the lock was not given back");
+    assert!(
+        err.contains(&format!("fetching Untagged {} from", &first[..9])),
+        "{err:?}"
+    );
+    assert!(out.contains("= 42"), "{out:?}\n{err:?}");
+    assert!(
+        manifest().contains(&format!("rev = \"{first}\"")),
+        "{}",
+        manifest()
+    );
+
+    // `:update` moves each to its newest, `:drop` takes one out.
+    org_commit(
+        &org.join("Shout"),
+        &[("src/Lib.mw", &shout("!"))],
+        Some("v0.2.0"),
+    );
+    org_commit(
+        &org.join("Untagged"),
+        &[("src/Lib.mw", "@pub def answer : Int = 43\n")],
+        None,
+    );
+    let second = org_git(&org.join("Untagged"), &["rev-parse", "HEAD"]);
+    let (out, err) = prompt(
+        &tmp,
+        &[],
+        "use Shout\n:update Shout\nuse Shout\nshout \"x\"\n:update\nuse Untagged\nanswer\n\
+         :drop Untagged\n:drop Untagged\n:deps\n:q\n",
+    );
+    assert!(
+        out.contains("updated Shout 0.1.0 -> 0.2.0"),
+        "{out:?}\n{err:?}"
+    );
+    assert!(out.contains("the entries so far were forgotten"), "{out:?}");
+    assert!(out.contains("HELLO, X!"), "{out:?}\n{err:?}");
+    assert!(
+        out.contains(&format!(
+            "updated Untagged {} -> {}",
+            &first[..9],
+            &second[..9]
+        )),
+        "{out:?}\n{err:?}"
+    );
+    assert!(out.contains("= 43"), "{out:?}\n{err:?}");
+    assert!(out.contains("(dropped Untagged)"), "{out:?}");
+    assert!(
+        out.contains("`Untagged` is not one of the prompt's packages"),
+        "{out:?}"
+    );
+    let deps: Vec<&str> = out.lines().filter(|l| l.contains(&org_url)).collect();
+    assert!(
+        deps.len() == 1 && deps[0].starts_with("Shout") && deps[0].contains("0.2.0"),
+        "{deps:?}\n{out}"
+    );
+    assert!(!manifest().contains("Untagged"), "{}", manifest());
+
+    // A prompt started inside a project fetches into its own scratch
+    // package, never into the project.
+    let project = root.join("Project");
+    colour_package(&project, "Project", "fun main () = println \"mine\"\n");
+    let before = std::fs::read_to_string(project.join("Meadow.toml")).expect("its manifest");
+    let (out, err) = prompt(&project, &[], "use Shout\nshout \"p\"\nuse Hex\n:q\n");
+    assert!(out.contains("HELLO, P!"), "{out:?}\n{err:?}");
+    assert!(err.contains("no package `Hex` in meadow-lang"), "{err:?}");
+    assert_eq!(
+        std::fs::read_to_string(project.join("Meadow.toml")).expect("its manifest"),
+        before
+    );
+    assert!(!project.join("Meadow.lock").exists());
 }
 
 /// What `meadowboot dap`, told `CLICOLOR_FORCE`, writes for a session that

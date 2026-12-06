@@ -199,7 +199,34 @@ impl Lock {
         if std::fs::read_to_string(&path).is_ok_and(|had| had == text) {
             return Ok(());
         }
-        std::fs::write(path, text)
+        // A lockfile that is a link is written through, as it always was:
+        // putting a file in its place would cut the link.
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return std::fs::write(path, text);
+        }
+        // Written beside it and then put in its place, so that a build reading
+        // it meanwhile -- another prompt sharing the REPL's scratch package,
+        // say -- reads the old lock or the new one, never half of either. The
+        // name is this process's and this save's, since `meadow-host` runs
+        // many builds in one process.
+        static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!("{FILE}.{}.{n}.tmp", std::process::id()));
+        std::fs::write(&tmp, &text)?;
+        match std::fs::rename(&tmp, &path) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                // On Windows a file someone holds open cannot be replaced,
+                // though it can be written: the lock is written in place, as
+                // it was before.
+                if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied {
+                    std::fs::write(&path, text)
+                } else {
+                    Err(e)
+                }
+            }
+        }
     }
 }
 

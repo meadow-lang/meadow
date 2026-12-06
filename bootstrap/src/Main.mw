@@ -522,6 +522,10 @@ fun main () =
     -- the command line lists, as the Rust `meadow` hides it.
     match V.get (Proc.argv ()) 0 with
     | Just "__precompile-std" -> finish (precompileStd (V.drop (Proc.argv ()) 1))
+    -- Nor is `__resolve`, the back end's: the prompt runs it as a program
+    -- of its own to fetch a package an entry `use`s (`Repl.resolvedAt`),
+    -- so that what it says on the way is not written over the prompt.
+    | Just "__resolve" -> handedOn ()
     | Just "--version" -> versionSaid ()
     | Just "-V" -> versionSaid ()
     | _ -> parsedAndRun ())
