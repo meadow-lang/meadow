@@ -179,6 +179,8 @@ fn run_main(entry: extern "C" fn() -> Word) -> (Box<Ctx>, Word) {
         return (c, v);
     }
     let mut c = Ctx::new(0);
+    // On an OS thread of `main`'s size: see the callers.
+    c.segment = sched::MAIN;
     ctx::set(&mut *c);
     // The program runs on this stack until a `handle` starts a segment, and
     // a trace scans it from here down: see `trace::Level`. From inside

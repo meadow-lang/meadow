@@ -67,9 +67,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 
 /// A thread's stack: reserved, and committed as it is touched.
-const THREAD: usize = 256 << 20;
+pub(crate) const THREAD: usize = 256 << 20;
 /// `main`'s: non-tail recursion over a long list is ordinary Meadow.
-const MAIN: usize = 1 << 30;
+pub(crate) const MAIN: usize = 1 << 30;
 
 /// A thread that is not running.
 struct Green {
@@ -745,10 +745,9 @@ pub fn main(entry: impl FnOnce() -> Word + 'static) -> (Box<Ctx>, Word) {
     let co = coroutine(MAIN, entry);
     let mut w = world();
     w.tasks.push(Task::default());
-    w.ready.push_back(Box::new(Green {
-        ctx: Ctx::new(0),
-        co,
-    }));
+    let mut ctx = Ctx::new(0);
+    ctx.segment = MAIN;
+    w.ready.push_back(Box::new(Green { ctx, co }));
     start_workers(&mut w);
     // This thread waits rather than running threads itself: whichever worker
     // `main` finishes on, the program is over then, and a worker still inside

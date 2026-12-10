@@ -786,6 +786,16 @@ last release is under _Unreleased_.
 
 ### Fixed
 
+- On Silo, recursion inside a `handle` goes as deep as it does outside
+  one. The body of a `handle` runs on a stack segment of its own, and every
+  segment was 256 MiB, a quarter of the gigabyte `main` runs on. So a
+  program whose entry ran under a handler, such as one that answers
+  `exit`, overflowed its stack at a quarter of the depth the same program
+  reached without the handler: about 4 million frames of a non-tail sum
+  instead of 16 million. A segment's stack is now as large as its thread's:
+  a gigabyte on `main`, and 256 MiB, as before, on a spawned thread. Each
+  is only reserved, and committed as it is touched.
+
 - `meadowup` no longer takes a tool it has just put in place for one that
   will not run when Linux says the file is busy (`ETXTBSY`). A process
   forked elsewhere in meadowup can hold the handle that wrote the file

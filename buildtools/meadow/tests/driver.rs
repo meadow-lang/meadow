@@ -993,6 +993,58 @@ fn a_handler_in_a_loop_runs_as_long_as_the_loop_on_silo() {
     assert_eq!(answer(&String::from_utf8_lossy(&out.stdout)), "5000000");
 }
 
+/// The body of a `handle` runs on a stack segment of its own, which on Silo
+/// was 256 MiB wherever it was -- a quarter of `main`'s gigabyte. So the same
+/// non-tail recursion that ran unhandled overflowed once a handler was
+/// wrapped around it, as one is around an entry that answers `exit`. A
+/// segment is as large as its thread's stack now: these recurse about twice
+/// as deep as a 256 MiB segment holds, under a handler whose clause is more
+/// than `k e`, with `main` on the OS thread and, once the program spawns, on
+/// the scheduler's.
+#[test]
+fn recursion_under_a_handler_goes_as_deep_as_without_one_on_silo() {
+    let dir = scratch("handled-depth");
+    let body = |n: u64| {
+        format!(
+            "effect Ask {{\n  ask : () -> Int,\n}}\n\n\
+             fun sumTo (n : Int) : Int = if n == 0 then 0 else n + sumTo (n - 1)\n\n\
+             fun deep () = handle sumTo {n} + ask () with {{ ask u k -> k 0 + 0, }}\n\n"
+        )
+    };
+    for (name, uses, depth, main) in [
+        (
+            "handled",
+            "",
+            8_000_000u64,
+            "fun main () = println (show (deep ()))\n",
+        ),
+        (
+            "spawns",
+            "use Std.Thread as Thread\n\n",
+            5_000_000,
+            "fun main () =\n  let t = Thread.spawn (\\() -> 0) in\n  \
+             println (show (Thread.await t + deep ()))\n",
+        ),
+    ] {
+        let root = package(&dir, name, &format!("{uses}{}{main}", body(depth)));
+        let out = Command::new(env!("CARGO_BIN_EXE_meadow"))
+            .current_dir(&root)
+            .args(["run", "--release", "--runtime", "silo", "."])
+            .output()
+            .expect("the meadow binary runs");
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            answer(&String::from_utf8_lossy(&out.stdout)),
+            (depth * (depth + 1) / 2).to_string(),
+            "{name}"
+        );
+    }
+}
+
 /// A Silo program that runs out of stack on Windows says so, and which stack
 /// it was: the process used to end with `0xC00000FD` and not a word, since
 /// Rust's own report is installed by a Rust `main`, and a program of Silo's
