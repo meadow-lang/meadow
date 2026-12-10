@@ -39,9 +39,6 @@ use meadow_rt::Prim;
 use meadow_rt::desc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// A segment's stack: reserved, and committed as it is touched.
-const SEGMENT: usize = 256 << 20;
-
 /// What a segment says when it suspends: an operation wants the continuation
 /// up to the handler whose target is `target`, and `then` is what runs on
 /// that handler's segment, given the continuation.
@@ -177,14 +174,15 @@ pub(crate) fn escaped() -> ! {
 const POOL: usize = 4;
 
 /// A stack for a segment: one kept from a segment that has finished, or a
-/// new one.
-pub(crate) fn take_stack(size: usize) -> DefaultStack {
-    if size == SEGMENT
-        && let Some(s) = cx().stacks.pop()
-    {
+/// new one -- reserved, and committed as it is touched. As large as the
+/// stack of the thread it is on (`Ctx::segment`): the body of a `handle`
+/// around `main`'s work recursed a quarter as deep as the same work
+/// unhandled, when every segment was a green thread's 256 MiB.
+pub(crate) fn take_stack() -> DefaultStack {
+    if let Some(s) = cx().stacks.pop() {
         return s;
     }
-    DefaultStack::new(size)
+    DefaultStack::new(cx().segment)
         .unwrap_or_else(|e| crate::fail(&format!("could not make a stack segment: {e}")))
 }
 
@@ -221,7 +219,7 @@ pub extern "C" fn meadow_enter(target: Word, body: Word) -> Word {
     let record: [i64; 4] = [crate::shadow::head() as i64, 1, after as i64, desc::REF];
     crate::shadow::set(record.as_ptr() as Word);
     LIVE.fetch_add(1, Ordering::Relaxed);
-    let stack = take_stack(SEGMENT);
+    let stack = take_stack();
     let base = corosensei::stack::Stack::base(&stack).get();
     let segment = Coroutine::with_stack(stack, move |y: &Yielder<Down, Up>, _: Down| {
         cx().running.push(y as *const _ as *const ());

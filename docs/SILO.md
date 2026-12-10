@@ -556,7 +556,12 @@ to its handler, `Reattach` where the resumption puts it back, and
 On the native stack those are switches between **stack segments**:
 
 - `Enter` runs the handled body on a segment of its own. When the body returns,
-  the segment is finished and control is back on the handler's.
+  the segment is finished and control is back on the handler's. A segment's
+  stack is as large as that of the thread it is on -- `main`'s gigabyte, or a
+  green thread's 256 MiB -- so recursion goes as deep inside a `handle` as
+  outside one. When every segment was 256 MiB, a program whose entry ran
+  under a handler overflowed at a quarter of the depth it reached without
+  one.
 - `Detach` suspends the body's segment where it is, and runs the rest of the
   operation -- building the resumption, calling the clause -- on the handler's
   segment. The code after it is compiled as a function of its own, which the

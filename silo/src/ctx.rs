@@ -127,6 +127,11 @@ pub struct Ctx {
     /// reserves memory and sets guard pages, which a program full of
     /// handlers would otherwise do at every `handle`.
     pub(crate) stacks: Vec<corosensei::stack::DefaultStack>,
+    /// How large a stack a `handle` on this thread runs its body on: as
+    /// large as the thread's own, `main`'s gigabyte or another thread's
+    /// 256 MiB, so that recursion goes as deep inside a handler as outside
+    /// one. Every stack in `stacks` is of this size.
+    pub(crate) segment: usize,
     /// Where a call puts the arguments that do not fit in registers.
     /// As many words as the emitted module's widest call needs:
     /// `meadow_spill_words`. Never resized: `spill_at` is its address.
@@ -179,6 +184,7 @@ impl Ctx {
             request: None,
             wake: Wake::Nothing,
             stacks: Vec::new(),
+            segment: crate::sched::THREAD,
             // Safety: a constant the emitted module defines.
             spill: vec![0; unsafe { meadow_spill_words }.max(0) as usize],
             tid,
