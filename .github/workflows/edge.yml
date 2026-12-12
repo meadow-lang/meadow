@@ -1,0 +1,78 @@
+# The edge builds: the branch `edge`, built for every platform and published
+# under the tag `edge` each time it is pushed to.
+#
+# `edge` is `master` and whatever is finished and not merged yet, so that it
+# can be tried on any machine before it is: nothing in it has to have been
+# reviewed, and the branch is remade, not merged. Install it with
+# `meadowup install edge`, and again for a newer one; `meadowup default nightly`
+# goes back.
+#
+# The builds are `release.yml`'s, called as `nightly.yml` calls it, with the
+# same checks first. They say `nightly` and so does the release's name, as
+# `meadowup` tells one build of a moving tag from the next by a name of that
+# shape, `nightly <day> <commit>`, and a package's `@!feature(…)` and another
+# language's `requires` are met as a nightly meets them. The commit says which
+# build it is.
+
+name: edge
+
+on:
+  push:
+    branches: [edge]
+
+# Only the newest push is worth building.
+concurrency:
+  group: edge
+  cancel-in-progress: true
+
+# `statuses: read` is for `release.yml`: see `nightly.yml`.
+permissions:
+  contents: write
+  statuses: read
+
+jobs:
+  which:
+    name: which build it is
+    runs-on: ubuntu-latest
+    outputs:
+      date: ${{ steps.look.outputs.date }}
+      commit: ${{ steps.look.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: look
+        run: |
+          echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: which
+    uses: ./.github/workflows/release.yml
+    with:
+      channel: nightly
+      date: ${{ needs.which.outputs.date }}
+      commit: ${{ needs.which.outputs.commit }}
+
+  publish:
+    needs: [which, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: assets
+          path: artifacts
+      # The branch has the tag's name, so the tag is always named in full.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: nightly ${{ needs.which.outputs.date }} ${{ needs.which.outputs.commit }}
+          COMMIT: ${{ needs.which.outputs.commit }}
+        run: |
+          git tag -f edge
+          git push -f origin refs/tags/edge
+          gh release delete edge --repo "$GITHUB_REPOSITORY" --yes || true
+          gh release create edge $(find artifacts -type f) \
+            --repo "$GITHUB_REPOSITORY" \
+            --prerelease \
+            --title "$NAME" \
+            --notes "The branch \`edge\` as of $COMMIT: \`master\` and work that is not merged or reviewed yet. It may be wrong. Install it, or a newer one, with \`meadowup install edge\`; \`meadowup default nightly\` goes back."
