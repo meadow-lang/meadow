@@ -104,6 +104,8 @@ pub fn fail(msg: &str) -> ! {
     use std::io::Write;
     let _ = std::io::stdout().flush();
     eprintln!("{msg}");
+    // (a Windows console keeps the mode a program leaves it in)
+    meadow_rt::terminal::raw(false);
     std::process::exit(1)
 }
 

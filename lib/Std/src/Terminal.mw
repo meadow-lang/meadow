@@ -31,8 +31,9 @@
 -- `withEvents` runs a function with a list of events for its input and no
 -- terminal at all, which is how a program that reads keys is tested.
 --
--- Unix only, so far. On Windows `enterRaw` answers `False`, and a program
--- that asks first can fall back to `Console.readLine`.
+-- On Unix, and on Windows 10 and later. Where a terminal cannot be driven
+-- this way `enterRaw` answers `False`, and a program that asks first can fall
+-- back to `Console.readLine`.
 
 use Std.Console (Console, rawMode, readKey, terminalSize)
 use Std.Collections.Vector as V

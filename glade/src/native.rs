@@ -607,7 +607,11 @@ impl Vm<'_> {
                 Err(e) => Build::error(e.to_string()),
             },
             "exit" => match arg {
-                Value::Int(code) => std::process::exit(code as i32),
+                Value::Int(code) => {
+                    // (a Windows console keeps the mode a program leaves it in)
+                    meadow_rt::terminal::raw(false);
+                    std::process::exit(code as i32)
+                }
                 other => {
                     return err(format!(
                         "Process.exit: expected an Int, got {}",

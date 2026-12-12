@@ -12,8 +12,9 @@
 //! A key crosses to the program as three words, `(code, text, modifiers)`,
 //! which `Std.Terminal` makes a `Key` of: see [`code`] and [`modifier`].
 //!
-//! Unix only, so far: on Windows [`raw`] answers that it could not, and a
-//! program falls back to reading lines.
+//! On Unix and on Windows, whose console writes keys as a terminal's bytes
+//! when asked. Elsewhere [`raw`] answers that it could not, and a program
+//! falls back to reading lines.
 
 /// What was pressed, as `Std.Terminal` numbers it.
 pub mod code {
@@ -345,7 +346,341 @@ mod sys {
     }
 }
 
-#[cfg(not(unix))]
+/// A Windows console. Asked to ("virtual terminal input"), it writes what is
+/// typed as the same bytes a terminal on Unix sends, escape sequences and
+/// all, so [`decode`] reads both. What differs is how they are asked for: as
+/// records, one a key, among them a change of the window's size, which no
+/// byte says. A console too old for that, before Windows 10, says no to the
+/// mode, and `raw` to whoever asked.
+#[cfg(windows)]
+mod sys {
+    use super::{Event, code, decode};
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+
+    /// Ctrl-C is a signal; input waits for a line; and is echoed.
+    const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
+    const ENABLE_LINE_INPUT: u32 = 0x0002;
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    /// A change of size is a record.
+    const ENABLE_WINDOW_INPUT: u32 = 0x0008;
+    const ENABLE_MOUSE_INPUT: u32 = 0x0010;
+    const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+
+    const KEY_EVENT: u16 = 0x0001;
+    const WINDOW_BUFFER_SIZE_EVENT: u16 = 0x0004;
+    const VK_MENU: u16 = 0x12;
+    const VK_SPACE: u16 = 0x20;
+    const CTRL_PRESSED: u32 = 0x0004 | 0x0008;
+
+    const WAIT_OBJECT_0: u32 = 0;
+    const INFINITE: u32 = u32::MAX;
+
+    /// `INPUT_RECORD`, whose union is a key's: the largest there is.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct InputRecord {
+        kind: u16,
+        _pad: u16,
+        down: i32,
+        repeat: u16,
+        virtual_key: u16,
+        scan_code: u16,
+        unit: u16,
+        control: u32,
+    }
+
+    /// `CONSOLE_SCREEN_BUFFER_INFO`: coordinates, and the window last but
+    /// two of them.
+    #[repr(C)]
+    #[derive(Default)]
+    struct ScreenInfo {
+        size: [i16; 2],
+        cursor: [i16; 2],
+        attributes: u16,
+        /// left, top, right, bottom
+        window: [i16; 4],
+        largest: [i16; 2],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn GetConsoleMode(console: *mut c_void, mode: *mut u32) -> i32;
+        fn SetConsoleMode(console: *mut c_void, mode: u32) -> i32;
+        fn GetConsoleScreenBufferInfo(console: *mut c_void, info: *mut ScreenInfo) -> i32;
+        fn ReadConsoleInputW(
+            console: *mut c_void,
+            records: *mut InputRecord,
+            len: u32,
+            read: *mut u32,
+        ) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+    }
+
+    unsafe extern "C" {
+        fn atexit(then: extern "C" fn()) -> i32;
+    }
+
+    /// The console's mode as it was before [`raw`] changed it, while it is
+    /// changed.
+    static WAS: Mutex<Option<u32>> = Mutex::new(None);
+    /// What has been typed and not yet made events of.
+    static PENDING: Mutex<Typed> = Mutex::new(Typed {
+        bytes: Vec::new(),
+        half: None,
+    });
+    static RESIZED: AtomicBool = AtomicBool::new(false);
+    static HOOKED: AtomicBool = AtomicBool::new(false);
+
+    /// Bytes typed, and the first half of a character UTF-16 writes in two,
+    /// whose second has not come.
+    struct Typed {
+        bytes: Vec<u8>,
+        half: Option<u16>,
+    }
+
+    impl Typed {
+        /// What one record types, if anything, as UTF-8.
+        fn push(&mut self, r: &InputRecord) {
+            // A character written with Alt and the numeric keypad comes as
+            // Alt is let go; every other as its key goes down.
+            if r.down == 0 && !(r.virtual_key == VK_MENU && r.unit != 0) {
+                return;
+            }
+            // A key that types nothing is sent as 0, as Ctrl-Space is.
+            if r.unit == 0 && !(r.virtual_key == VK_SPACE && r.control & CTRL_PRESSED != 0) {
+                return;
+            }
+            for _ in 0..r.repeat.max(1) {
+                let units = [self.half.take().unwrap_or(0), r.unit];
+                let units = if units[0] == 0 {
+                    &units[1..]
+                } else {
+                    &units[..]
+                };
+                if units.len() == 1 && (0xd800..0xdc00).contains(&r.unit) {
+                    self.half = Some(r.unit);
+                    continue;
+                }
+                for c in char::decode_utf16(units.iter().copied()) {
+                    let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
+                    self.bytes
+                        .extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+            }
+        }
+    }
+
+    extern "C" fn restore() {
+        leave();
+    }
+
+    fn leave() -> bool {
+        let Some(was) = WAS.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+            return true;
+        };
+        // Pastes are plain input again, and the console is as it was.
+        write(b"\x1b[?2004l");
+        // Safety: standard input, and the mode it said it had.
+        unsafe { SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), was) != 0 }
+    }
+
+    fn write(bytes: &[u8]) {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(bytes);
+        let _ = out.flush();
+    }
+
+    pub fn raw(on: bool) -> bool {
+        if !on {
+            return leave();
+        }
+        let mut was = WAS.lock().unwrap_or_else(|p| p.into_inner());
+        if was.is_some() {
+            return true;
+        }
+        // What is drawn while keys are read is drawn with escapes.
+        if !crate::console::ansi() {
+            return false;
+        }
+        // Safety: standard input, asked its mode and set as the console API
+        // documents; one that is not a console fails the first call.
+        unsafe {
+            let input = GetStdHandle(STD_INPUT_HANDLE);
+            let mut mode = 0;
+            if input.is_null() || GetConsoleMode(input, &mut mode) == 0 {
+                return false;
+            }
+            let keys = mode
+                & !(ENABLE_PROCESSED_INPUT
+                    | ENABLE_LINE_INPUT
+                    | ENABLE_ECHO_INPUT
+                    | ENABLE_MOUSE_INPUT)
+                | ENABLE_WINDOW_INPUT
+                | ENABLE_VIRTUAL_TERMINAL_INPUT;
+            if SetConsoleMode(input, keys) == 0 {
+                return false;
+            }
+            *was = Some(mode);
+            if !HOOKED.swap(true, Ordering::Relaxed) {
+                // A console keeps its mode when a program ends.
+                atexit(restore);
+            }
+        }
+        drop(was);
+        // A paste arrives marked as one, so its newlines are text.
+        write(b"\x1b[?2004h");
+        true
+    }
+
+    pub fn size() -> (i64, i64) {
+        for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let mut info = ScreenInfo::default();
+            // Safety: a standard handle, which declines if it is no console.
+            if unsafe { GetConsoleScreenBufferInfo(GetStdHandle(which), &mut info) } != 0 {
+                let [left, top, right, bottom] = info.window.map(i64::from);
+                return (right - left + 1, bottom - top + 1);
+            }
+        }
+        (0, 0)
+    }
+
+    /// Read what has been typed, waiting `ms` for something if nothing has:
+    /// whether there was anything, a change of size included, or `None` at
+    /// the end of input.
+    fn read(typed: &mut Typed, ms: u32) -> Option<bool> {
+        let had = typed.bytes.len();
+        loop {
+            let mut records = [InputRecord::default(); 64];
+            let mut n = 0;
+            // Safety: standard input, waited for and then read into as many
+            // records as it is told there are.
+            unsafe {
+                let input = GetStdHandle(STD_INPUT_HANDLE);
+                if WaitForSingleObject(input, ms) != WAIT_OBJECT_0 {
+                    return if ms == INFINITE { None } else { Some(false) };
+                }
+                if ReadConsoleInputW(input, records.as_mut_ptr(), records.len() as u32, &mut n) == 0
+                {
+                    return None;
+                }
+            }
+            for r in &records[..n as usize] {
+                match r.kind {
+                    KEY_EVENT => typed.push(r),
+                    WINDOW_BUFFER_SIZE_EVENT => RESIZED.store(true, Ordering::Relaxed),
+                    _ => {}
+                }
+            }
+            // (a key let go is a record, and nothing typed)
+            if typed.bytes.len() > had || RESIZED.load(Ordering::Relaxed) {
+                return Some(true);
+            }
+        }
+    }
+
+    pub fn read_key() -> Event {
+        // What was written before the program waits is what whoever types is
+        // waiting for.
+        write(b"");
+        let mut pending = PENDING.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if RESIZED.swap(false, Ordering::Relaxed) {
+                return (code::RESIZE, String::new(), 0);
+            }
+            if !pending.bytes.is_empty() {
+                // An escape sequence arrives in one piece or very nearly: a
+                // moment with nothing more is the Escape key itself.
+                let wait = if pending.bytes[0] == 0x1b { 30 } else { 0 };
+                let alone = read(&mut pending, wait) != Some(true);
+                if let Some((event, taken)) = decode(&pending.bytes, alone) {
+                    pending.bytes.drain(..taken);
+                    return event;
+                }
+            }
+            if read(&mut pending, INFINITE).is_none() {
+                return (code::END, String::new(), 0);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn typed(records: &[InputRecord]) -> String {
+            let mut t = Typed {
+                bytes: Vec::new(),
+                half: None,
+            };
+            records.iter().for_each(|r| t.push(r));
+            String::from_utf8(t.bytes).expect("UTF-8")
+        }
+
+        fn key(unit: u16) -> InputRecord {
+            InputRecord {
+                kind: KEY_EVENT,
+                down: 1,
+                repeat: 1,
+                unit,
+                ..InputRecord::default()
+            }
+        }
+
+        fn up(r: InputRecord) -> InputRecord {
+            InputRecord { down: 0, ..r }
+        }
+
+        #[test]
+        fn a_key_is_typed_once_as_it_goes_down() {
+            let a = key(u16::from(b'a'));
+            assert_eq!(typed(&[a, up(a)]), "a");
+            assert_eq!(typed(&[InputRecord { repeat: 3, ..a }]), "aaa");
+            // Shift, on its own, types nothing.
+            assert_eq!(typed(&[key(0), up(key(0))]), "");
+        }
+
+        #[test]
+        fn a_character_in_two_halves_is_one() {
+            let units: Vec<InputRecord> = "→😀".encode_utf16().map(key).collect();
+            assert_eq!(typed(&units), "→😀");
+            // Each half's key is let go before the next goes down.
+            let both: Vec<InputRecord> = units.iter().flat_map(|r| [*r, up(*r)]).collect();
+            assert_eq!(typed(&both), "→😀");
+        }
+
+        #[test]
+        fn ctrl_space_and_the_keypad_are_typed() {
+            let ctrl_space = InputRecord {
+                virtual_key: VK_SPACE,
+                control: 0x0008,
+                ..key(0)
+            };
+            assert_eq!(typed(&[ctrl_space]), "\0");
+            let keypad = InputRecord {
+                virtual_key: VK_MENU,
+                ..up(key(0xe9))
+            };
+            assert_eq!(typed(&[keypad]), "é");
+        }
+
+        #[test]
+        fn records_are_laid_out_as_windows_has_them() {
+            assert_eq!(std::mem::size_of::<InputRecord>(), 20);
+            assert_eq!(std::mem::offset_of!(InputRecord, unit), 14);
+            assert_eq!(std::mem::size_of::<ScreenInfo>(), 22);
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod sys {
     use super::{Event, code};
 

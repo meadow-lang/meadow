@@ -561,6 +561,8 @@ fn process(op: &str, arg: Val) -> Option<Build> {
                 crate::prims::report();
                 crate::cycles::report();
                 crate::trace::report();
+                // (a Windows console keeps the mode a program leaves it in)
+                meadow_rt::terminal::raw(false);
                 std::process::exit(code as i32)
             }
             other => fail(format!(
