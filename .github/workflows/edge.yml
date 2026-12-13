@@ -4,7 +4,7 @@
 # `edge` is `master` and whatever is finished and not merged yet, so that it
 # can be tried on any machine before it is: nothing in it has to have been
 # reviewed, and the branch is remade, not merged. Install it with
-# `meadowup install edge`, and again for a newer one; `meadowup default nightly`
+# `meadowup install edge`, and again for a newer one; `meadowup install nightly`
 # goes back.
 #
 # The builds are `release.yml`'s, called as `nightly.yml` calls it, with the
@@ -75,4 +75,4 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --prerelease \
             --title "$NAME" \
-            --notes "The branch \`edge\` as of $COMMIT: \`master\` and work that is not merged or reviewed yet. It may be wrong. Install it, or a newer one, with \`meadowup install edge\`; \`meadowup default nightly\` goes back."
+            --notes "The branch \`edge\` as of $COMMIT: \`master\` and work that is not merged or reviewed yet. It may be wrong. Install it, or a newer one, with \`meadowup install edge\`; \`meadowup install nightly\` goes back."
