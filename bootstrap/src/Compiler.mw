@@ -878,15 +878,31 @@ fun checkedOf
                   (declsOf src))
           sources
       in
+      let paramsRefused =
+        V.concatMap
+          (\s ->
+            match s with
+            | (_, (src : Source)) ->
+                V.concatMap
+                  (\x ->
+                    match x with
+                    | (attrs, d) -> exportParamsRefused src attrs d r.exports done.schemes)
+                  (declsOf src))
+          sources
+      in
       let refused =
         V.concatMap
           (\(c : CExport) ->
-            if V.elem c.result passable then []
-            else
-              ["`@export` of `${c.name}`: what it answers is not something C can take, a number or `()`"])
+            V.append
+              (if V.elem c.result passable then []
+               else
+                 ["`@export` of `${c.name}`: what it answers is not something C can take, a number, a `Std.Ffi.Ptr` or `()`"])
+              (if V.elem c.name hostFunctions then
+                 ["`@export` of `${c.name}`: every library has a C function of that name for its host, so this one needs another (`@export(name)`)"]
+               else []))
           cExported
       in
-      let problems = V.append problems refused in
+      let problems = V.append problems (V.append refused paramsRefused) in
       let m3c = mark "checked" in
       -- A test is never part of what the unit exports, whatever it says of
       -- itself: nothing but test code may call one.
@@ -1280,7 +1296,13 @@ fun linkAt
               read
           in match writeString (
                Path.join (linkOut l) "program.cut",
-               concatStrings (V.toArray (V.concat [[withExports before exports], texts, [after]]))
+               concatStrings
+                 (V.toArray
+                    (V.concat [
+                       [withExports before exports],
+                       texts,
+                       [after, exportWrappers exports]
+                     ]))
              ) with
              | Ok _ -> Ok ()
              | Err why -> Err "the program could not be written: ${why}\n")
@@ -1644,9 +1666,31 @@ fun cfgTest (a : AstArena) (at : AstAttr) : Bool =
     and V.map (\n -> astNameText a n) (astAttrArgs a at) == ["test"]
 
 -- The representations a value crosses into C as: numbers of each width,
--- and `()` for `void`.
+-- `()` for `void`, and `cptr` for a `Std.Ffi.Ptr`, an address.
 def passable : [String] =
-  ["i64", "f64", "f32", "i8", "i16", "i32", "u8", "u16", "u32", "u64", "bool", "char", "unit"]
+  [
+    "i64", "f64", "f32", "i8", "i16", "i32", "u8", "u16", "u32", "u64", "bool", "char", "unit",
+    "cptr"
+  ]
+
+-- The representation a value of type `t` crosses into C as: Cut's, or
+-- `cptr` for a `Std.Ffi.Ptr`, which Cut holds as a constructor of an `i64`
+-- and C as the address alone (see `withExports`).
+fun cRepOf (t : Type) : String =
+  match t with
+  | Con name args -> if name == ffiPtr and V.isEmpty args then "cptr" else Seq.repOf t
+  | _ -> Seq.repOf t
+
+-- The type `Std.Ffi.Ptr`, as core names it.
+def ffiPtr : String = "Std.Ffi.Ptr"
+
+-- Its one constructor, as Cut names it.
+def ffiPtrCtor : String = "meadow:Std/Std.Ffi.Ptr.Ptr"
+
+-- The C functions every library has for its host, beside its exports: how
+-- the latest call into it ended, and whether a failure is said on standard
+-- error (`docs/NATIVE.md`). No `@export` may take their names.
+def hostFunctions : [String] = ["meadow_failed", "meadow_failure_message", "meadow_failures_quiet"]
 
 -- The function declaration `d` of `src` exports to C, if its attributes say
 -- so: `@export` under its own name, `@export(cName)` under another.
@@ -1657,6 +1701,50 @@ fun exportOf
     (exports : [Export])
     (schemes : HashMap Int Scheme)
     : [CExport] =
+  V.map
+    (\x ->
+      match x with
+      | (called, binder, ty) ->
+          CExport {
+            name = called,
+            binder = binder,
+            params = V.map cRepOf (parameters ty),
+            result = cRepOf (answered ty)
+          })
+    (exportedTyped src attrs d exports schemes)
+
+-- What C could not pass to the functions `d` of `src` exports: each of
+-- their parameters that is not a number, as the export's name, where it is,
+-- and what it is.
+fun exportParamsRefused
+    (src : Source)
+    (attrs : [AstAttr])
+    (d : AstDecl)
+    (exports : [Export])
+    (schemes : HashMap Int Scheme)
+    : [String] =
+  V.concatMap
+    (\x ->
+      match x with
+      | (called, _, ty) ->
+          (let reps = V.map cRepOf (parameters ty) in
+           V.concatMap
+             (\(i, rep) ->
+               if V.elem rep passable then []
+               else
+                 ["`@export` of `${called}`: its parameter ${i + 1} is not something C can pass, a number, a `Std.Ffi.Ptr` or `()`"])
+             (V.zip (V.range 0 (V.len reps)) reps)))
+    (exportedTyped src attrs d exports schemes)
+
+-- The function declaration `d` of `src` exports to C, if its attributes say
+-- so: the name C calls it by, its binder and its type.
+fun exportedTyped
+    (src : Source)
+    (attrs : [AstAttr])
+    (d : AstDecl)
+    (exports : [Export])
+    (schemes : HashMap Int Scheme)
+    : [(String, Int, Type)] =
   match src.ast with
   | AstProgram a _ ->
       (match V.find (\at -> astNameText a (astAttrName a at) == "export") attrs with
@@ -1679,17 +1767,19 @@ fun exportOf
                            M.unwrapOr
                              Error
                              (M.map (\(sc : Scheme) -> sc.ty) (H.lookup e.binder schemes))
-                         in [CExport {
-                               name = called,
-                               binder = e.binder,
-                               result = Seq.repOf (answered ty)
-                             }]))))
+                         in [(called, e.binder, ty)]))))
 
 -- What a function of type `t` answers, all its parameters given.
 fun answered (t : Type) : Type =
   match t with
   | Fun _ result _ -> answered result
   | other -> other
+
+-- The types of a function of type `t`'s parameters, in order.
+fun parameters (t : Type) : [Type] =
+  match t with
+  | Fun ps result _ -> V.append ps (parameters result)
+  | _ -> []
 
 -- A program's opening with a line for each of `exports`, a function C may call: each
 -- names the function's definition of all its parameters (`Seq.directly`).
@@ -1701,10 +1791,53 @@ fun withExports (opening : String) (exports : [(String, CExport)]) : String =
          (\x ->
            match x with
            | (pkg, (c : CExport)) ->
-               "export " ++ show c.name ++ " = ${defSymbol pkg c.binder}f -> ${c.result}\n")
+               if crossesPtr c then
+                 "export " ++ show c.name ++ " = ${defSymbol pkg c.binder}c -> ${cutRep c.result}\n"
+               else "export " ++ show c.name ++ " = ${defSymbol pkg c.binder}f -> ${c.result}\n")
          exports)
   in if S.startsWith "cut 0\n" opening then "cut 0\n" ++ lines ++ S.drop opening 6
      else lines ++ opening
+
+-- The definitions C calls in place of those of `exports` a `Std.Ffi.Ptr`
+-- crosses into or out of: see `ptrWrapper`.
+fun exportWrappers (exports : [(String, CExport)]) : String =
+  S.join
+    ""
+    (V.map
+       (\x ->
+         match x with
+         | (pkg, (c : CExport)) -> if crossesPtr c then ptrWrapper pkg c else "")
+       exports)
+
+-- Whether a `Std.Ffi.Ptr` crosses into or out of `c`.
+fun crossesPtr (c : CExport) : Bool = c.result == "cptr" or V.elem "cptr" c.params
+
+-- What Cut holds a value C passes as `rep` in: a `Std.Ffi.Ptr`'s address
+-- as an `i64`, until it is made one.
+fun cutRep (rep : String) : String = if rep == "cptr" then "i64" else rep
+
+-- The definition C calls in place of `c`'s, where a `Std.Ffi.Ptr` crosses:
+-- it takes each such argument as its address and makes it a `Ptr`, calls
+-- `c`'s, and answers a `Ptr` it is answered as its address. The rest go
+-- through as they are.
+fun ptrWrapper (pkg : String) (c : CExport) : String =
+  let sym = defSymbol pkg c.binder in
+  let n = V.len c.params in
+  let binders =
+    S.join ", " (V.map (\i -> "a${i}: ${cutRep (V.getOr "unit" c.params i)}") (V.range 0 n))
+  in
+  let args =
+    S.join
+      ", "
+      (V.map
+         (\i -> if V.getOr "" c.params i == "cptr" then "${ffiPtrCtor}(a${i})" else "a${i}")
+         (V.range 0 n))
+  in
+  let answer =
+    if c.result == "cptr" then
+      "μ̃ r: ptr. <r | case { ${ffiPtrCtor}(at: i64) => <at | k>; _ => error \"not a Std.Ffi.Ptr\" }>"
+    else "k"
+  in "\ndef ${sym}c (${binders}; k: ptr) =\n  ${sym}f(${args}; ${answer})\n"
 
 -- The symbols reached from `todo`, through what each mentions.
 fun reach (mentions : HashMap String [String]) (todo : [String]) (seen : HashMap String Bool)

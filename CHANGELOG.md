@@ -319,6 +319,18 @@ last release is under _Unreleased_.
   like, and one an earlier `meadowup` installed as `nightly-<day>-<commit>` is
   renamed. It meets an Idyll's `meadow nightly <day>` as a nightly of its day
   would. `meadowup tui` lists each tool's newest edge build, and offers it.
+- A library of `@export` functions tells the C program that loads it how a
+  call ended: `meadow_failed ()` says whether the latest call the thread made
+  into it failed, `meadow_failure_message (buf, cap)` why, and
+  `meadow_failures_quiet (1)` stops a failure being written to standard
+  error, for a host -- an engine, say -- that logs it itself. A failed call
+  still answers zero and leaves the host running; until now only Meadow code,
+  through `Std.Ffi.failure`, could tell it from a call that answered zero.
+  Every library has the three, on Glade and on Silo, and no `@export` may
+  take their names. See `docs/NATIVE.md`.
+- An `@export` function may take and answer a `Std.Ffi.Ptr`, which C passes
+  as the address it is (`void *`): a host hands a Meadow function a buffer,
+  and Meadow reads and writes it through `Std.Ffi`.
 - The REPL can `use` any package of the meadow-lang organisation on GitHub
   without a project: the first time an entry names a package it does not
   have, as in `use Semver`, it looks the repository up with
@@ -795,6 +807,10 @@ last release is under _Unreleased_.
 
 ### Fixed
 
+- An `@export` function with a parameter C cannot pass -- a `String`, say
+  -- is refused, naming it and the parameter. It was left out of the
+  library without a word, so a host only learnt of it when looking the
+  function up failed.
 - On Silo, recursion inside the handlers around a program's work goes as
   deep as it does outside them. The body of a `handle` runs on a stack
   segment of its own, and every segment was 256 MiB, a quarter of the

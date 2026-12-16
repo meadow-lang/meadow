@@ -285,6 +285,59 @@ pub extern "C" fn meadow_export_run(
     sched::export_run(body, env)
 }
 
+/// Copy `message` to the `cap` bytes at `buf` as C text: as much of it as
+/// fits, cut at a character, and a NUL after it. Answers its whole length in
+/// bytes, so that a buffer too small can be made large enough.
+///
+/// # Safety
+///
+/// `buf` must be writable for `cap` bytes, or `cap` 0.
+unsafe fn copy_c_text(message: &str, buf: *mut c_char, cap: usize) -> usize {
+    if cap > 0 && !buf.is_null() {
+        let mut n = message.len().min(cap - 1);
+        while !message.is_char_boundary(n) {
+            n -= 1;
+        }
+        // Safety: the caller's; `n + 1 <= cap`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(message.as_ptr(), buf.cast::<u8>(), n);
+            *buf.add(n) = 0;
+        }
+    }
+    message.len()
+}
+
+/// Whether the latest call this OS thread made into the library failed: 1 if
+/// it did, 0 if it returned or none was made. The library's own
+/// `meadow_failed`, emitted beside its exports, answers this: see
+/// `docs/NATIVE.md`.
+#[unsafe(no_mangle)]
+pub extern "C" fn meadow_silo_failed() -> i32 {
+    sched::with_last_failure(|f| i32::from(f.is_some()))
+}
+
+/// Why the latest call this OS thread made into the library failed, copied
+/// to `buf` as C text (see [`copy_c_text`]): its length in bytes, or 0 where
+/// it did not fail. It stays until the thread's next call, however often it
+/// is asked. The library's own `meadow_failure_message`.
+///
+/// # Safety
+///
+/// `buf` must be writable for `cap` bytes, or `cap` 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn meadow_silo_failure_message(buf: *mut c_char, cap: usize) -> usize {
+    // Safety: the caller's.
+    sched::with_last_failure(|f| f.map_or(0, |why| unsafe { copy_c_text(why, buf, cap) }))
+}
+
+/// With `quiet` nonzero, a call into the library that fails no longer says
+/// why on standard error -- for a host that reports it itself; with 0, it
+/// does again. For every thread. The library's own `meadow_failures_quiet`.
+#[unsafe(no_mangle)]
+pub extern "C" fn meadow_silo_failures_quiet(quiet: i32) {
+    sched::set_failures_quiet(quiet != 0);
+}
+
 /// Run one test of a test executable: the entry of `tests` numbered by the
 /// first argument. A test passes by returning -- status 0 -- and fails by
 /// failing, with its message on stderr, as `Test.fail` makes it.
