@@ -602,6 +602,34 @@ pub fn tag_for(wanted: &str) -> String {
     }
 }
 
+/// The program called `name` a shell finds first on `path` (a `PATH`), when it
+/// is not the one in `bin`: another of that name earlier on the `PATH` -- an
+/// Idyll built from source into `~/.idyll/bin`, say -- runs in its place, and
+/// what meadowup installs is never run. `None` where the first is `bin`'s, or
+/// there is none at all (then `bin` is not on the `PATH` yet, which is said
+/// elsewhere).
+pub fn hidden_by(path: &std::ffi::OsStr, bin: &Path, name: &str) -> Option<PathBuf> {
+    let same = |dir: &Path| {
+        dir == bin
+            || matches!(
+                (dir.canonicalize(), bin.canonicalize()),
+                (Ok(a), Ok(b)) if a == b
+            )
+    };
+    for dir in std::env::split_paths(path) {
+        // An empty entry is the current directory, which no shell is meant
+        // to find a toolchain in.
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let found = dir.join(name);
+        if found.is_file() {
+            return (!same(&dir)).then_some(found);
+        }
+    }
+    None
+}
+
 /// Where the binaries go, and what joins the `PATH`.
 pub fn bin_dir(home: &Path) -> PathBuf {
     home.join("bin")
@@ -1539,6 +1567,31 @@ pub fn put_on_path_with(
 #[cfg(test)]
 mod provenance_tests {
     use super::*;
+
+    #[test]
+    fn a_program_earlier_on_the_path_is_found_to_hide_bins() {
+        let root = scratch_dir("meadowup-hidden").unwrap();
+        let (bin, other, empty) = (root.join("bin"), root.join("other"), root.join("empty"));
+        for d in [&bin, &other, &empty] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(bin.join("idyll"), "ours").unwrap();
+        std::fs::write(other.join("idyll"), "theirs").unwrap();
+        let path = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+        // Another earlier: it hides ours.
+        assert_eq!(
+            hidden_by(&path(&[&empty, &other, &bin]), &bin, "idyll"),
+            Some(other.join("idyll"))
+        );
+        // Ours first, or alone: nothing is hidden.
+        assert_eq!(hidden_by(&path(&[&bin, &other]), &bin, "idyll"), None);
+        assert_eq!(hidden_by(&path(&[&empty, &bin]), &bin, "idyll"), None);
+        // Ours reached by another spelling of its path is still ours.
+        let dotted = bin.join("..").join("bin");
+        assert_eq!(hidden_by(&path(&[&dotted, &other]), &bin, "idyll"), None);
+        // None of that name at all: not this check's to say.
+        assert_eq!(hidden_by(&path(&[&empty]), &bin, "idyll"), None);
+    }
 
     #[test]
     fn a_home_follows_stable_until_it_is_told_otherwise() {

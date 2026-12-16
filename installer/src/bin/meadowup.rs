@@ -437,6 +437,8 @@ fn default(lang: Lang, which: Option<String>, opts: &Options) -> Result<(), Stri
     let mut note = sayer();
     let mut m = Manager::new(opts.home.clone(), target, &github, &mut note);
     m.set_default(lang, &which)?;
+    drop(m);
+    warn_if_hidden(lang, &opts.home);
     Ok(())
 }
 
@@ -498,7 +500,37 @@ fn install(
     for line in after_install(lang, &out, &was, updating, opts, &mut fx)? {
         println!("{line}");
     }
+    warn_if_hidden(lang, &opts.home);
     Ok(())
+}
+
+/// What is said where the `lang` a shell would run is not the one in `home`'s
+/// `bin` (see [`meadowup::hidden_by`]): `None` where it is, or `PATH` is not
+/// set.
+fn hidden_note(lang: Lang, home: &Path) -> Option<String> {
+    let bin = bin_dir(home);
+    let path = std::env::var_os("PATH")?;
+    let other = meadowup::hidden_by(&path, &bin, &lang.exe())?;
+    let said = version_of(&other)
+        .map(|v| format!(", which says it is {v}"))
+        .unwrap_or_default();
+    Some(format!(
+        "the `{name}` your shell runs is {}{said}: it comes before {} on your PATH, so \
+         it is not the {name} meadowup installs and updates. Remove it, or put {} first \
+         on your PATH",
+        other.display(),
+        bin.display(),
+        bin.display(),
+        name = lang.name()
+    ))
+}
+
+/// Warn where the `lang` a shell would run is not the one meadowup put in
+/// `bin`: an update would seem to have changed nothing.
+fn warn_if_hidden(lang: Lang, home: &Path) {
+    if let Some(note) = hidden_note(lang, home) {
+        ui::warn(note);
+    }
 }
 
 /// What `install` saw before it put anything in place.
@@ -745,6 +777,11 @@ fn bundle(wanted: Option<String>, opts: &Options) -> Result<(), String> {
         println!("{line}");
     }
     println!();
+    for lang in Lang::tools() {
+        if bin_dir(&opts.home).join(lang.exe()).is_file() {
+            warn_if_hidden(lang, &opts.home);
+        }
+    }
     let failed: Vec<&str> = done.failed().iter().map(|l| l.name()).collect();
     match failed.as_slice() {
         [] => Ok(()),
@@ -956,6 +993,11 @@ fn show(opts: &Options) -> Result<(), String> {
             // Only meadow and meadowup are always there.
             None if component != "meadow" && component != "meadowup" => {}
             None => println!("{component} (not installed)"),
+        }
+    }
+    for lang in Lang::tools() {
+        if bin.join(lang.exe()).is_file() {
+            warn_if_hidden(lang, &opts.home);
         }
     }
     let all = toolchains::list(&opts.home);
