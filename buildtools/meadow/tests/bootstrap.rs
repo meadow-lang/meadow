@@ -5408,12 +5408,15 @@ fn exports_are_called_from_c(runtime: &str, hosts: &[&[&str]]) {
     .expect("a manifest");
     std::fs::write(
         lib.join("src").join("Main.mw"),
-        "use Std.Ffi as Ffi\nuse Std.Ffi (Arg)\n\n\
+        "use Std.Ffi as Ffi\nuse Std.Ffi (Arg)\nuse Std.Collections.Vector as V\n\n\
          @export\nfun twice (x : Int32) : Int32 = x * 2\n\n\
          @export(lib_half)\nfun half (x : Float) : Float = x * 0.5\n\n\
          @export\nfun same32 (x : Float32) : Float32 = x\n\n\
          @export\nfun add (a : Int) (b : Int) : Int = a + b\n\n\
          @export\nfun broken (x : Int) : Int = x / (x - x)\n\n\
+         @export\nfun second (p : Ffi.Ptr) : Ffi.Ptr = Ffi.offset p 8\n\n\
+         @export\nfun summed (n : Int) (p : Ffi.Ptr) : Int ! Process =\n  \
+         match Ffi.readInts p 8 n with | Ok xs -> V.sum xs | Err _ -> 0 - 1\n\n\
          @export\nfun guarded (x : Int) : Int ! Process =\n  \
          match Ffi.own () with\n  \
          | Err _ -> 0\n  \
@@ -5511,6 +5514,180 @@ fn exports_are_called_from_c(runtime: &str, hosts: &[&[&str]]) {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    #[cfg(unix)]
+    c_host_is_told_why_a_call_failed(&root, &library);
+}
+
+/// An `@export` C could not call is refused by name: one answering what C
+/// cannot take, one taking what C cannot pass, and one under a name every
+/// library keeps for its host.
+#[test]
+fn an_export_c_cannot_take_or_under_a_hosts_name_is_refused() {
+    let root = meadow_scratch::scratch!("meadowboot-exports-refused-{}", std::process::id());
+    let lib = root.join("Lib");
+    std::fs::create_dir_all(lib.join("src")).expect("a package directory");
+    std::fs::write(
+        lib.join("Meadow.toml"),
+        "[package]\nname = \"Lib\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("a manifest");
+    std::fs::write(
+        lib.join("src").join("Main.mw"),
+        "@export\nfun meadow_failed () : Int = 1\n\n\
+         @export(meadow_failure_message)\nfun message (x : Int) : Int = x\n\n\
+         @export\nfun named () : String = \"no\"\n\n\
+         @export\nfun takes (n : Int) (s : String) : Int = n\n\n\
+         @export(fine)\nfun ok (x : Int) : Int = x\n",
+    )
+    .expect("the library's source");
+    let built = plain_command(meadowboot_exe())
+        .arg("build")
+        .arg(&lib)
+        .env("MEADOWBOOT_STD", repo().join("lib").join("Std"))
+        .env("MEADOW", meadow())
+        .env_remove("MEADOWBOOT_EXPANSIONS")
+        .output()
+        .expect("MeadowBoot runs");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+    assert!(!built.status.success(), "{said}");
+    for name in ["meadow_failed", "meadow_failure_message"] {
+        assert!(
+            said.contains(&format!(
+                "`@export` of `{name}`: every library has a C function of that name for its host"
+            )),
+            "{said}"
+        );
+    }
+    assert!(
+        said.contains("`@export` of `named`: what it answers is not something C can take"),
+        "{said}"
+    );
+    // A parameter C cannot pass is refused too, where it was left out of
+    // the library without a word.
+    assert!(
+        said.contains("`@export` of `takes`: its parameter 2 is not something C can pass"),
+        "{said}"
+    );
+    assert!(!said.contains("parameter 1"), "{said}");
+    assert!(!said.contains("`fine`"), "{said}");
+}
+
+/// What a C host such as an engine does with a library of Meadow functions:
+/// load it, call a function that fails, and ask the library -- not the Meadow
+/// code in it -- whether the call failed and why, through the C functions
+/// every library has for its host; then have failures not said on standard
+/// error, as a host that logs them itself would.
+#[cfg(unix)]
+fn c_host_is_told_why_a_call_failed(root: &Path, library: &Path) {
+    let source = root.join("host.c");
+    std::fs::write(
+        &source,
+        r#"#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef int64_t (*int_fn)(int64_t);
+typedef int64_t (*int2_fn)(int64_t, int64_t);
+typedef int32_t (*failed_fn)(void);
+typedef size_t (*message_fn)(char *, size_t);
+typedef void (*quiet_fn)(int32_t);
+typedef void *(*ptr_fn)(void *);
+typedef int64_t (*sum_fn)(int64_t, void *);
+
+int main(int argc, char **argv) {
+    void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!lib) { printf("no library: %s\n", dlerror()); return 1; }
+    int_fn broken = (int_fn)dlsym(lib, "broken");
+    int2_fn add = (int2_fn)dlsym(lib, "add");
+    failed_fn failed = (failed_fn)dlsym(lib, "meadow_failed");
+    message_fn message = (message_fn)dlsym(lib, "meadow_failure_message");
+    quiet_fn quiet = (quiet_fn)dlsym(lib, "meadow_failures_quiet");
+    if (!broken || !add || !failed || !message || !quiet) { printf("missing\n"); return 1; }
+
+    /* A pointer goes in as the address it is, and comes back as one. */
+    ptr_fn second = (ptr_fn)dlsym(lib, "second");
+    sum_fn summed = (sum_fn)dlsym(lib, "summed");
+    if (!second || !summed) { printf("missing pointers\n"); return 1; }
+    int64_t xs[3] = {40, 1, 1};
+    printf("pointers %d %lld\n", second(&xs[0]) == (void *)&xs[1], (long long)summed(3, xs));
+
+    printf("before %d\n", failed());
+    int64_t r = broken(7);
+    size_t n = message(NULL, 0);
+    char whole[512];
+    char small[8];
+    size_t m = message(whole, sizeof whole);
+    message(small, sizeof small);
+    printf("broken %lld failed %d same %d whole %s small %zu %s\n", (long long)r, failed(),
+           n == m && n == strlen(whole), whole, strlen(small), small);
+    /* Asked again, it is still there: it lasts until the next call. */
+    printf("again %d\n", failed());
+    /* A call that returns says it did not fail. */
+    r = add(40, 2);
+    printf("add %lld failed %d length %zu\n", (long long)r, failed(), message(NULL, 0));
+    fflush(stdout);
+    /* Quiet: a failure is not on stderr, and is still told. */
+    quiet(1);
+    r = broken(7);
+    printf("quiet %lld failed %d\n", (long long)r, failed());
+    return 0;
+}
+"#,
+    )
+    .expect("the C host's source");
+    let exe = root.join("host");
+    let built = Command::new("cc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&exe)
+        .arg("-ldl")
+        .output()
+        .expect("cc runs");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let out = Command::new(&exe)
+        .arg(library)
+        .output()
+        .expect("the C host runs");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let line = |start: &str| {
+        said.lines()
+            .find(|l| l.starts_with(start))
+            .unwrap_or_else(|| panic!("no `{start}` line in:\n{said}{err}"))
+            .to_string()
+    };
+    // Meadow read the C array through the pointer, and gave back the
+    // address of its second element.
+    assert_eq!(line("pointers"), "pointers 1 42", "{said}{err}");
+    assert_eq!(line("before"), "before 0", "{said}{err}");
+    let broken = line("broken");
+    assert!(
+        broken.starts_with("broken 0 failed 1 same 1 whole "),
+        "{broken}\n{err}"
+    );
+    let whole = broken
+        .split_once(" whole ")
+        .and_then(|(_, w)| w.split_once(" small "))
+        .map(|(w, _)| w.to_string())
+        .unwrap();
+    assert!(!whole.is_empty(), "{broken}");
+    // Cut to fit seven bytes and a NUL.
+    let small: String = whole.chars().take(7).collect();
+    assert!(broken.ends_with(&format!(" small 7 {small}")), "{broken}");
+    assert_eq!(line("again"), "again 1");
+    assert_eq!(line("add"), "add 42 failed 0 length 0");
+    assert_eq!(line("quiet"), "quiet 0 failed 1");
+    // Said on stderr once, before the host made failures quiet.
+    assert_eq!(err.matches(whole.as_str()).count(), 1, "{err}");
 }
 
 /// What a program prints when it is asked for help, on either stream.

@@ -450,6 +450,15 @@ fn coff(arch: Arch, code: &[u8], data: &[u8]) -> Vec<u8> {
     o.0
 }
 
+/// The C functions every library has for its host, beside its exports: how
+/// the latest call this thread made into it ended, and whether a failure is
+/// said on standard error (`docs/NATIVE.md`). Silo's libraries have the same.
+pub const HOST_FUNCTIONS: [&str; 3] = [
+    "meadow_failed",
+    "meadow_failure_message",
+    "meadow_failures_quiet",
+];
+
 /// The symbol only a runtime library built from these sources defines -- see
 /// `build.rs`.
 pub fn runtime_symbol() -> String {
@@ -532,11 +541,21 @@ pub fn library_c(exports: &[CExport]) -> Result<String, String> {
          extern int meadow_glade_export(const unsigned char *code, const unsigned char *data,\n\
          \x20                              uint32_t def, const uint64_t *args,\n\
          \x20                              const unsigned char *kinds, uint32_t n, uint64_t *out);\n\
+         extern int32_t meadow_glade_failed(void);\n\
+         extern size_t meadow_glade_failure_message(char *buf, size_t cap);\n\
+         extern void meadow_glade_failures_quiet(int32_t quiet);\n\
          #ifdef _WIN32\n\
          #define MEADOW_EXPORT __declspec(dllexport)\n\
          #else\n\
          #define MEADOW_EXPORT __attribute__((visibility(\"default\")))\n\
-         #endif\n"
+         #endif\n\
+         \n\
+         /* What every library has for its host: see docs/NATIVE.md. */\n\
+         MEADOW_EXPORT int32_t meadow_failed(void) {{ return meadow_glade_failed(); }}\n\
+         MEADOW_EXPORT size_t meadow_failure_message(char *buf, size_t cap) {{\n\
+         \x20   return meadow_glade_failure_message(buf, cap);\n\
+         }}\n\
+         MEADOW_EXPORT void meadow_failures_quiet(int32_t quiet) {{ meadow_glade_failures_quiet(quiet); }}\n"
     );
     for e in exports {
         let named = e
@@ -550,6 +569,13 @@ pub fn library_c(exports: &[CExport]) -> Result<String, String> {
         if !named {
             return Err(format!(
                 "`{}` is not a name C can call a function by",
+                e.name
+            ));
+        }
+        if HOST_FUNCTIONS.contains(&&*e.name) {
+            return Err(format!(
+                "`{}` is a name every library keeps for its host's C function of it: \
+                 export this one under another",
                 e.name
             ));
         }
@@ -624,7 +650,27 @@ pub fn library_c(exports: &[CExport]) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Format;
+    use super::{CExport, Format, HOST_FUNCTIONS, library_c};
+
+    /// Every library has its host's three functions, and no export may take
+    /// one of their names.
+    #[test]
+    fn a_library_has_its_hosts_functions_and_no_export_takes_their_names() {
+        let export = |name: &str| CExport {
+            name: name.to_string(),
+            def: 0,
+            params: vec![crate::aot::kind::INT],
+            result: crate::aot::kind::INT,
+        };
+        let c = library_c(&[export("twice")]).unwrap();
+        for f in HOST_FUNCTIONS {
+            assert!(c.contains(&format!(" {f}(")), "{f} in:\n{c}");
+        }
+        for f in HOST_FUNCTIONS {
+            let refused = library_c(&[export(f)]).unwrap_err();
+            assert!(refused.contains("keeps for its host"), "{refused}");
+        }
+    }
 
     /// Android is ELF, but not glibc: asking its linker for `gcc_s` fails the
     /// link, which is how the first native build on a phone went.

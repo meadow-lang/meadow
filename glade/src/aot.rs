@@ -240,6 +240,60 @@ thread_local! {
     /// Why the last call C made into the library on this thread failed, until
     /// `Std.Ffi.failure` asks.
     static FAILURE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// How the latest call C made into the library on this thread ended: why
+    /// it failed, or `None` where it returned. What a host asks of it
+    /// ([`meadow_glade_failure_message`]); kept until the thread's next call.
+    static LAST: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Whether a call into the library that fails says so on standard error.
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the latest call this OS thread made into the library failed: 1 if
+/// it did, 0 if it returned or none was made. The library's own
+/// `meadow_failed` answers this (`codegen::object::library_c`).
+#[unsafe(no_mangle)]
+pub extern "C" fn meadow_glade_failed() -> i32 {
+    LAST.with(|l| i32::from(l.borrow().is_some()))
+}
+
+/// Why the latest call this OS thread made into the library failed, copied
+/// to the `cap` bytes at `buf` as C text -- as much as fits, cut at a
+/// character, and a NUL -- answering its whole length in bytes, or 0 where it
+/// did not fail. It stays until the thread's next call. The library's own
+/// `meadow_failure_message`.
+///
+/// # Safety
+///
+/// `buf` must be writable for `cap` bytes, or `cap` 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn meadow_glade_failure_message(buf: *mut c_char, cap: usize) -> usize {
+    LAST.with(|l| {
+        let l = l.borrow();
+        let Some(why) = l.as_deref() else {
+            return 0;
+        };
+        if cap > 0 && !buf.is_null() {
+            let mut n = why.len().min(cap - 1);
+            while !why.is_char_boundary(n) {
+                n -= 1;
+            }
+            // Safety: the caller's; `n + 1 <= cap`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(why.as_ptr(), buf.cast::<u8>(), n);
+                *buf.add(n) = 0;
+            }
+        }
+        why.len()
+    })
+}
+
+/// With `quiet` nonzero, a call into the library that fails no longer says
+/// why on standard error; with 0, it does again. For every thread. The
+/// library's own `meadow_failures_quiet`.
+#[unsafe(no_mangle)]
+pub extern "C" fn meadow_glade_failures_quiet(quiet: i32) {
+    QUIET.store(quiet != 0, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Why the last call C made into this library on this OS thread failed, once.
@@ -336,6 +390,7 @@ pub unsafe extern "C" fn meadow_glade_export(
             crate::sched::run_export(l.program, Some(l.native), entry, given).map_err(|e| e.msg)?;
         word_of(answer)
     });
+    LAST.with(|l| *l.borrow_mut() = called.as_ref().err().cloned());
     match called {
         Ok(w) => {
             // Safety: the caller's.
@@ -345,9 +400,11 @@ pub unsafe extern "C" fn meadow_glade_export(
         Err(why) => {
             // Safety: the caller's.
             unsafe { *out = 0 };
-            use std::io::Write;
-            let _ = std::io::stdout().flush();
-            eprintln!("{why}");
+            if !QUIET.load(std::sync::atomic::Ordering::SeqCst) {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                eprintln!("{why}");
+            }
             FAILURE.with(|f| *f.borrow_mut() = Some(why));
             1
         }

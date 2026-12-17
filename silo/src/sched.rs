@@ -1826,6 +1826,25 @@ thread_local! {
     /// What the last call into the library that failed on this OS thread
     /// failed with, until `Std.Ffi.failure` asks.
     static FAILURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// How the latest call into the library on this OS thread ended: why it
+    /// failed, or `None` where it returned. What a C host asks of it
+    /// ([`crate::export_failure`]); kept until the thread's next call.
+    static LAST: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether a call into the library that fails says so on standard error: a
+/// host that reports failures itself turns that off (`meadow_failures_quiet`).
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// Have a call into the library that fails say so on standard error, or not.
+pub fn set_failures_quiet(quiet: bool) {
+    QUIET.store(quiet, Ordering::SeqCst);
+}
+
+/// Why the latest call into the library on this OS thread failed, or `None`
+/// where it returned (or none was made), as `with` is given it.
+pub fn with_last_failure<T>(with: impl FnOnce(Option<&str>) -> T) -> T {
+    LAST.with(|l| with(l.borrow().as_deref()))
 }
 
 /// Run `body` of `env` -- a call C made into a library, its arguments in
@@ -1895,12 +1914,15 @@ pub fn export_run(body: extern "C" fn(*mut std::ffi::c_void), env: *mut std::ffi
         c.txn = None;
     }
     crate::shadow::set(shadow);
+    LAST.with(|l| l.borrow_mut().clone_from(&failed));
     match failed {
         None => 0,
         Some(why) => {
-            use std::io::Write;
-            let _ = std::io::stdout().flush();
-            eprintln!("{why}");
+            if !QUIET.load(Ordering::SeqCst) {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                eprintln!("{why}");
+            }
             FAILURE.with(|f| *f.borrow_mut() = Some(why));
             1
         }

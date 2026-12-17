@@ -2816,6 +2816,14 @@ impl<'p> Module<'p> {
                 let (get, arg) = self.entry_ctx();
                 let mut made = Vec::new();
                 for e in &exports {
+                    if HOST_FUNCTIONS.contains(&&*e.name) {
+                        let _ = writeln!(
+                            out,
+                            "; `{}` is a name every library keeps for its host",
+                            e.name
+                        );
+                        continue;
+                    }
                     let callee = self.label_fn(e.label);
                     let cc = self.cc.to_string();
                     match export_fn(
@@ -2835,6 +2843,7 @@ impl<'p> Module<'p> {
                     }
                 }
                 export_table(&mut out, &made, exports.len());
+                out.push_str(HOST_API);
             }
         }
         out
@@ -2899,6 +2908,9 @@ const RUNTIME: &str = "\
 declare i64 @meadow_acquire(i64, i64)
 declare void @meadow_export_enter(ptr, i64)
 declare i32 @meadow_export_run(ptr, ptr)
+declare i32 @meadow_silo_failed()
+declare i64 @meadow_silo_failure_message(ptr, i64)
+declare void @meadow_silo_failures_quiet(i32)
 declare void @meadow_free(i64, i64)
 declare void @meadow_clean(i64, i64)
 declare void @meadow_fail(ptr, i64) noreturn
@@ -3308,6 +3320,34 @@ fn c_type(rep: meadow_axcut::Rep) -> Option<(&'static str, &'static str)> {
         _ => return None,
     })
 }
+
+/// The C functions every library has for its host, beside its exports: how
+/// the latest call this thread made into it ended, and whether a failure is
+/// said on standard error. `docs/NATIVE.md` says what each does; the runtime
+/// does it (`silo/src/lib.rs`). Glade's libraries have the same.
+pub const HOST_FUNCTIONS: [&str; 3] = [
+    "meadow_failed",
+    "meadow_failure_message",
+    "meadow_failures_quiet",
+];
+
+const HOST_API: &str = "\
+define dllexport i32 @meadow_failed() {
+  %r = call i32 @meadow_silo_failed()
+  ret i32 %r
+}
+
+define dllexport i64 @meadow_failure_message(ptr %buf, i64 %cap) {
+  %r = call i64 @meadow_silo_failure_message(ptr %buf, i64 %cap)
+  ret i64 %r
+}
+
+define dllexport void @meadow_failures_quiet(i32 %quiet) {
+  call void @meadow_silo_failures_quiet(i32 %quiet)
+  ret void
+}
+
+";
 
 /// `@meadow_exports`: each of the library's C functions by its name, which
 /// each hands the runtime as it is entered, so that `Std.Ffi.own ()` finds
