@@ -2559,6 +2559,37 @@ fn native_process(op: &str, arg: Value) -> Result<Value, RuntimeError> {
             let read = unsafe { ffi::read_floats(as_int(&t[0])?, as_int(&t[1])?, as_int(&t[2])?) };
             answered(read.map(|xs| vector_value(xs.into_iter().map(Value::Float).collect())))
         }
+        "ffiWriteBytes" => {
+            let t = tuple(&arg, 2)?;
+            let Value::Array(items) = &t[1] else {
+                return err(format!(
+                    "Process.ffiWriteBytes: expected an array of bytes, got {}",
+                    t[1]
+                ));
+            };
+            let mut bytes = Vec::with_capacity(items.len());
+            for b in items.iter() {
+                match b {
+                    Value::Word(num::Width::U8, x) => bytes.push(*x as u8),
+                    Value::Int(n) if (0..=255).contains(n) => bytes.push(*n as u8),
+                    other => return err(format!("Process.ffiWriteBytes: not a byte: {other}")),
+                }
+            }
+            // Safety: as above.
+            answered(unsafe { ffi::write_bytes(as_int(&t[0])?, &bytes) }.map(|()| Value::Unit))
+        }
+        "ffiReadBytes" => {
+            let t = tuple(&arg, 2)?;
+            // Safety: as above.
+            let read = unsafe { ffi::read_bytes(as_int(&t[0])?, as_int(&t[1])?) };
+            answered(read.map(|b| {
+                Value::Array(Rc::new(
+                    b.into_iter()
+                        .map(|x| Value::Word(num::Width::U8, u64::from(x)))
+                        .collect(),
+                ))
+            }))
+        }
         "ffiReadText" => {
             let t = tuple(&arg, 2)?;
             // Safety: as above.

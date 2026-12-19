@@ -66,6 +66,10 @@ use Std.Collections.Vector (Vector)
   -- What the last call C made into this library failed with, once; empty
   -- when none did.
   ffiFailure : () -> String,
+  -- A whole `#[UInt8]` copied to C's memory, and so many bytes copied out of
+  -- it: one call where `ffiWriteInts` and `ffiReadInts` take one per byte.
+  ffiWriteBytes : (Int, #[UInt8]) -> Result String (),
+  ffiReadBytes : (Int, Int) -> Result String #[UInt8],
 }
 
 @pub fun command (program : a) : (a, [b], Maybe c, [d]) = (program, V.empty, None, V.empty)

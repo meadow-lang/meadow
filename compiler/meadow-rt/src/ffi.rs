@@ -719,6 +719,34 @@ pub unsafe fn read_floats(at: i64, width: i64, count: i64) -> Result<Vec<f64>, S
     Ok(out)
 }
 
+/// Copy `bytes` to `at`, all at once: what `write_ints` with a width of 1
+/// does a value at a time.
+///
+/// # Safety
+///
+/// `at` must be the address of that many bytes the program may write.
+pub unsafe fn write_bytes(at: i64, bytes: &[u8]) -> Result<(), String> {
+    not_null(at)?;
+    // Safety: the caller's; a Meadow array is never C's memory, so the two
+    // do not overlap.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+    Ok(())
+}
+
+/// The `count` bytes at `at`, copied out.
+///
+/// # Safety
+///
+/// `at` must be the address of that many bytes the program may read.
+pub unsafe fn read_bytes(at: i64, count: i64) -> Result<Vec<u8>, String> {
+    not_null(at)?;
+    if count < 0 {
+        return Err(format!("{count} bytes"));
+    }
+    // Safety: the caller's.
+    Ok(unsafe { std::slice::from_raw_parts(at as *const u8, count as usize) }.to_vec())
+}
+
 /// The `count` bytes at `at`, as text: what is not UTF-8 is replaced.
 ///
 /// # Safety
@@ -802,6 +830,13 @@ mod tests {
             assert_eq!(read_ints(at, 1, true, 3).unwrap(), vec![104, 105, -1]);
             assert_eq!(read_text(at, 2), "hi");
             assert!(write_ints(at, 3, &[1]).is_err());
+            write_bytes(at, &[1, 2, 250]).unwrap();
+            assert_eq!(read_bytes(at, 3).unwrap(), vec![1, 2, 250]);
+            assert_eq!(read_ints(at, 1, false, 3).unwrap(), vec![1, 2, 250]);
+            assert_eq!(read_bytes(at, 0).unwrap(), Vec::<u8>::new());
+            assert!(read_bytes(at, -1).is_err());
+            assert!(write_bytes(0, &[1]).is_err());
+            assert!(read_bytes(0, 1).is_err());
         }
         free(at);
     }

@@ -330,6 +330,14 @@ last release is under _Unreleased_.
 
 ### Added
 
+- `Std.Ffi.writeBytes` and `Std.Ffi.readBytes` copy a whole `#[UInt8]` to C's
+  memory and so many bytes back out of it, in one call, on every runtime --
+  Glade's interpreter, JIT and native executables, Silo, and the CEK machine.
+  `writeInts p 1` and `readUnsigned p 1` took a `Vector Int` a byte at a
+  time: a 12 MB round trip that took around 18 seconds that way takes
+  40 milliseconds. `Std.Ffi.withText` copies its text this way now. Under
+  them are two new `Process` operations, `ffiWriteBytes` and `ffiReadBytes`.
+
 - `meadowup` installs Idyll on Android (Termux on a phone), as it does Meadow,
   from a release that carries a build for it. Android is an experimental
   target of Idyll's: a release without one says so, rather than Idyll being
@@ -825,6 +833,22 @@ last release is under _Unreleased_.
 
 ### Fixed
 
+- A Glade program making large objects faster than its old generation's
+  marking freed them could stop with "the old generation has used up its
+  address space" with little of it alive: a 12 MB round trip through
+  `Std.Ffi.writeInts` and `readUnsigned` did. Past half its addresses every
+  collection is a whole cycle, and that kind of collection gave back no empty
+  blocks, which are all a large object can be put in; and the generation
+  counted itself half full by its table of blocks, which never shrinks, so
+  once there it stayed. It now gives the empty blocks back, and counts the
+  blocks it holds.
+- `Vector.fromArray` -- and so `vecFromArray`, what a `[…]` literal is -- is
+  no longer quadratic in the number of 32-element pieces of the array on
+  Glade, which copies an array to push to it. A vector of 1.2 million
+  elements took a second and 5.8 GiB of garbage to build, and one of 12
+  million was most of the 531 GiB and 16 minutes that round trip took once
+  it no longer ran out; the first now takes a quarter of a second and
+  650 MiB, and the round trip 40 seconds on the interpreter.
 - On Silo, recursion inside the handlers around a program's work goes as
   deep as it does outside them. The body of a `handle` runs on a stack
   segment of its own, and every segment was 256 MiB, a quarter of the

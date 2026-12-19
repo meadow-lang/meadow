@@ -763,6 +763,19 @@ impl Vm<'_> {
                             )
                         }))
                     }
+                    "ffiWriteBytes" => {
+                        let t = self.tuple_arg(&what, arg, 2)?;
+                        let at = int(self, t[0])?;
+                        let bytes = self.bytes(t[1], &what)?;
+                        // Safety: as above.
+                        answered(unsafe { ffi::write_bytes(at, &bytes) }.map(|()| Build::unit()))
+                    }
+                    "ffiReadBytes" => {
+                        let t = self.tuple_arg(&what, arg, 2)?;
+                        // Safety: as above.
+                        let read = unsafe { ffi::read_bytes(int(self, t[0])?, int(self, t[1])?) };
+                        answered(read.map(Build::Bytes))
+                    }
                     "ffiReadText" => {
                         let t = self.tuple_arg(&what, arg, 2)?;
                         // Safety: as above.

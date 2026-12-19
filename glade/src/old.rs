@@ -610,9 +610,12 @@ impl Old {
 
     /// Has the generation used half the addresses it can ever have? Past
     /// here a program allocating faster than the marker frees would run out
-    /// -- see `Heap::overdue`.
+    /// -- see `Heap::overdue`. Counted in blocks with memory behind them: an
+    /// entry given back is an address to use again, and the table's length,
+    /// which never shrinks, once past half kept every later collection a
+    /// whole cycle.
     pub fn half_full(&self) -> bool {
-        2 * self.blocks.len() > MAX_BLOCKS
+        2 * self.real_blocks > MAX_BLOCKS
     }
 
     pub fn epoch(&self) -> u32 {

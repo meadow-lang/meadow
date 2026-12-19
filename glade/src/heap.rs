@@ -1480,6 +1480,15 @@ impl Heap {
             self.finish_cycle(roots);
         }
         self.evacuate(roots, None);
+        // Short of addresses, give back every block the cycle left empty, as
+        // a pause between cycles gives back a few. A large object takes
+        // blocks nobody else has, so it is only blocks given back that it can
+        // be put in: without this, a program on its way out of addresses --
+        // every collection then this one -- collected all it liked, freed
+        // nothing a large object could use, and ran out regardless.
+        if self.marking.is_none() && self.old.half_full() {
+            self.old.release(usize::MAX);
+        }
     }
 
     /// Move survivors out of sparse old blocks, within `budget` -- see

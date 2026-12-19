@@ -679,6 +679,17 @@ fn process(op: &str, arg: Val) -> Option<Build> {
                         Build::Vector(xs.into_iter().map(|x| Build::At(Val::Float(x))).collect())
                     }))
                 }
+                "ffiWriteBytes" => {
+                    let t = tuple(arg, 2, &what);
+                    let bytes = crate::prims::byte_array(t[1], &what);
+                    // Safety: as above.
+                    answered(unsafe { ffi::write_bytes(int(t[0]), &bytes) }.map(|()| Build::unit()))
+                }
+                "ffiReadBytes" => {
+                    let t = tuple(arg, 2, &what);
+                    // Safety: as above.
+                    answered(unsafe { ffi::read_bytes(int(t[0]), int(t[1])) }.map(Build::Bytes))
+                }
                 "ffiReadText" => {
                     let t = tuple(arg, 2, &what);
                     // Safety: as above.

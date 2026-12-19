@@ -44,13 +44,14 @@
 -- the runtime. Memory C is to fill is `alloc`ed and `free`d by hand, or lent
 -- for the length of a function by `withBuffer`, and numbers are written to
 -- it and read back as so many bytes each: `writeFloats p 4 xs` writes each
--- as a C `float`.
+-- as a C `float`. Bytes go in bulk: `writeBytes` copies a whole `#[UInt8]` to
+-- C's memory and `readBytes` copies so many back, each in one call.
 --
 -- On Unix, and on Windows on x86-64.
 
 use Std.Process (
   Process, ffiOpen, ffiSymbol, ffiCall, ffiAlloc, ffiFree, ffiWriteInts, ffiReadInts,
-  ffiWriteFloats, ffiReadFloats, ffiReadText, ffiFailure
+  ffiWriteFloats, ffiReadFloats, ffiReadText, ffiFailure, ffiWriteBytes, ffiReadBytes
 )
 use Std.Collections.Vector as V
 use Std.Collections.Vector (vecFromArray)
@@ -212,6 +213,15 @@ fun invoke (f : Function) (answer : Int) (args : [Arg])
     : Result String [Float] ! { Process | e } =
   ffiReadFloats (address p, width, count)
 
+-- Copy `bytes` to `p` on, all at once: what `writeInts p 1` does for a
+-- vector of integers, without one value at a time.
+@pub fun writeBytes (p : Ptr) (bytes : #[UInt8]) : Result String () ! { Process | e } =
+  ffiWriteBytes (address p, bytes)
+
+-- The `count` bytes at `p`, copied out at once.
+@pub fun readBytes (p : Ptr) (count : Int) : Result String #[UInt8] ! { Process | e } =
+  ffiReadBytes (address p, count)
+
 -- The `bytes` bytes at `p`, as text.
 @pub fun readText (p : Ptr) (bytes : Int) : String ! { Process | e } =
   ffiReadText (address p, bytes)
@@ -220,8 +230,8 @@ fun invoke (f : Function) (answer : Int) (args : [Arg])
 -- is, for a function that takes a pointer and a length. A NUL follows it, for
 -- one that wants that instead; it is freed after.
 @pub fun withText (text : String) (body : Ptr -> Int -> a ! { Process | e }) : a ! { Process | e } =
-  let bytes = V.map toInt64 (vecFromArray (stringToBytes text)) in
-  withBuffer (V.len bytes + 1) (\p -> (let _ = writeInts p 1 bytes in body p (V.len bytes)))
+  let bytes = stringToBytes text in
+  withBuffer (arrayLen bytes + 1) (\p -> (let _ = writeBytes p bytes in body p (arrayLen bytes)))
 
 -- --- C's types, and where a struct's fields are ---------------------------------
 
@@ -442,6 +452,29 @@ fun mathFunction (name : String) =
              "no such function"
   else ()
 
+@test fun bytesAreCopiedInBulk () =
+  if hasC () then
+    let got =
+      withBuffer 8 (\p ->
+        let _ = writeBytes p #[1, 2, 255, 0] in
+        let _ = writeBytes (offset p 4) (stringToBytes "hi") in
+        (readBytes p 6, readUnsigned p 1 4, readText (offset p 4) 2, readBytes p 0))
+    in assertEq
+         got
+         (Ok #[1, 2, 255, 0, 104, 105], Ok [1, 2, 255, 0], "hi", Ok #[])
+         "the same bytes as writeInts and readUnsigned see"
+  else ()
+
+@test fun aMegabyteRoundTripsInOneCall () =
+  if hasC () then
+    let n = 1048576 in
+    let bytes =
+      stringToBytes (concatStrings (V.toArray (V.map (\_ -> "meadow!\n") (V.range 0 (n / 8)))))
+    in
+    let got = withBuffer n (\p -> (let _ = writeBytes p bytes in readBytes p n)) in
+    assertTrue (got == Ok bytes) "every byte back"
+  else ()
+
 @test fun aLibraryThatIsNotThereIsAnError () =
   assertTrue
     (match open "/no/such/library.dylib" with
@@ -453,6 +486,8 @@ fun mathFunction (name : String) =
   let nowhere = Ptr 0 in
   let _ = assertEq (writeInts nowhere 4 [1, 2]) (Err "the null address") "not written" in
   let _ = assertEq (readInts nowhere 4 2) (Err "the null address") "not read" in
+  let _ = assertEq (writeBytes nowhere #[1]) (Err "the null address") "nor bytes written" in
+  let _ = assertEq (readBytes nowhere 1) (Err "the null address") "nor read" in
   assertEq (readText nowhere 8) "" "and no text is there"
 
 @test fun aFloatGoesInAndComesBackAsAFloat () =

@@ -121,23 +121,31 @@ fun vNodeUpdate shift node i x =
 
 -- --- bulk build ------------------------------------------------------
 
-fun vLeavesOf xs =
-  let n = arrayLen xs in
-  let rec go i acc =
-    if i >= n then acc
-    else
-      let j = if i + vWidth < n then i + vWidth else n in
-      go j (arrayPush acc (Leaf (arraySlice xs i j)))
-  in go 0 #[]
+-- `#[f from, …, f (to - 1)]`, built by halves joined: each element is copied
+-- once per halving. Pushing them one at a time copies everything pushed so
+-- far each time, on a runtime that copies an array to push to it -- which
+-- made a vector built from an array of millions take minutes, and hundreds of
+-- gigabytes of garbage, in its array of leaves alone.
+fun vaTabulate f from to =
+  if to - from <= 0 then #[]
+  else if to - from == 1 then #[f from]
+  else
+    let mid = (from + to) / 2 in
+    arrayConcat (vaTabulate f from mid) (vaTabulate f mid to)
 
-fun vGroup nodes =
-  let n = arrayLen nodes in
-  let rec go i acc =
-    if i >= n then acc
-    else
-      let j = if i + vWidth < n then i + vWidth else n in
-      go j (arrayPush acc (Branch None (arraySlice nodes i j)))
-  in go 0 #[]
+-- The `vWidth`-wide pieces of `xs`, the last perhaps shorter, each made by
+-- `wrap`.
+fun vChunks wrap xs =
+  let n = arrayLen xs in
+  vaTabulate
+    (\k ->
+      (let i = k * vWidth in wrap (arraySlice xs i (if i + vWidth < n then i + vWidth else n))))
+    0
+    ((n + vWidth - 1) / vWidth)
+
+fun vLeavesOf xs = vChunks (\c -> Leaf c) xs
+
+fun vGroup nodes = vChunks (\c -> Branch None c) nodes
 
 -- returns (shift, node); `xs` must be non-empty
 fun vBuildTree xs =
